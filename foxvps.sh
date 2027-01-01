@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.21 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.22 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.21"
+VERSION="2.5.22"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -6754,9 +6754,9 @@ cmd_mirror() {
   os_id="$(. /etc/os-release 2>/dev/null && printf '%s' "${ID:-}" || true)"
   codename="$(. /etc/os-release 2>/dev/null && printf '%s' "${VERSION_CODENAME:-}" || true)"
   arch="$(dpkg --print-architecture 2>/dev/null || uname -m)"
-  if [ "$os_id" = "debian" ] && [ -f /etc/apt/sources.list.d/debian.sources ]; then
+  if [ "$os_id" = "debian" ] && [ -f /etc/apt/sources.list.d/debian.sources ] && [ -n "$(extract_deb822_uris /etc/apt/sources.list.d/debian.sources)" ]; then
     fmt="DEB822 (/etc/apt/sources.list.d/debian.sources)"
-  elif [ "$os_id" = "ubuntu" ] && [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+  elif [ "$os_id" = "ubuntu" ] && [ -f /etc/apt/sources.list.d/ubuntu.sources ] && [ -n "$(extract_deb822_uris /etc/apt/sources.list.d/ubuntu.sources)" ]; then
     fmt="DEB822 (/etc/apt/sources.list.d/ubuntu.sources)"
   fi
 
@@ -6890,7 +6890,7 @@ cmd_mirror() {
       mirror_has_future=1
     fi
     if [ -n "$mirror_host_pat" ] \
-      && LC_ALL=C MIRROR_HOST_PAT="$mirror_host_pat" awk '$0 ~ ("^[EW]:[[:space:]]+(Failed to fetch[[:space:]]+|The repository '\''?)https?://" ENVIRON["MIRROR_HOST_PAT"]) {hit=1} END{exit !hit}' <<< "$apt_err"; then
+      && LC_ALL=C MIRROR_HOST_PAT="$mirror_host_pat" awk '$0 ~ ("^[EW]:[[:space:]]+(Failed to fetch[[:space:]]+|The repository[[:space:]]+'\''?)https?://" ENVIRON["MIRROR_HOST_PAT"]) {hit=1} END{exit !hit}' <<< "$apt_err"; then
       mirror_has_fetch=1
     fi
     if [ "$mirror_has_exp" -eq 1 ]; then
@@ -7340,8 +7340,11 @@ cmd_rollback() {
   if [ -f "$SNAPSHOT" ]; then
     # shellcheck disable=SC1090
     source "$SNAPSHOT"
-    if [ "$ufw_will_disable" -eq 1 ] && command -v ufw >/dev/null 2>&1; then
-      if ufw --force disable >/dev/null 2>&1; then
+    if [ "$ufw_will_disable" -eq 1 ]; then
+      if ! command -v ufw >/dev/null 2>&1; then
+        rm -f "$UFW_OWNED"
+        warn "未检测到 ufw 命令（可能已被手动卸载），无法执行 ufw disable，已清理过期的托管标记"
+      elif ufw --force disable >/dev/null 2>&1; then
         rm -f "$UFW_OWNED"
         info "已关闭由 Foxvps 开启的 UFW 防火墙"
       else
