@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.13 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.14 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.13"
+VERSION="2.5.14"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -108,16 +108,19 @@ apt_update_once() {
     if LC_ALL=C awk '/^E:/ && $0 !~ /^E:[[:space:]]+Release file for (https?|mirror\+file):\/\/[^[:space:]]+ is (expired \(invalid since [^)]+\)|not valid yet \(invalid for another [^)]+\))\. Updates for this repository will not be applied\.$/ {bad=1} END{exit !bad}' <<< "$apt_err"; then
       die "apt-get update 失败"
     fi
+    if [ "$err_has_exp" -eq 1 ] && LC_ALL=C awk '/^E:[[:space:]]+Release file for (https?|mirror\+file):\/\/[^[:space:]]*((-security\/)|security\.(debian\.org|ubuntu\.com)\/)[^[:space:]]* is expired \(invalid since / {hit=1} END{exit !hit}' <<< "$apt_err"; then
+      die "检测到安全更新仓库 (-security) 的 Release 文件已过期，为防安全更新回滚已拒绝放宽校验（请检查镜像源或运行 foxvps mirror 换源）"
+    fi
     local -a retry_opts=()
     if [ "$err_has_future" -eq 1 ]; then
       warn "检测到系统时钟落后于镜像站 Release 文件时间戳（is not valid yet），请尽快核对 NTP 对时（如 timedatectl set-ntp true）"
       retry_opts+=(-o Acquire::Max-FutureTime=86400)
     fi
     if [ "$err_has_exp" -eq 1 ]; then
-      warn "检测到镜像站 Release 文件已过期（常见于云商镜像站同步延迟），将保持 GPG 校验并仅在 14 天有限窗口内重试（建议尽快换源）"
-      retry_opts+=(-o Acquire::Min-ValidTime=1209600)
+      warn "检测到非 security 仓库 Release 文件已过期（常见于镜像站同步延迟），将保持 GPG 校验并临时将最小有效窗口设为自 Release Date 起 10 天（Acquire::Min-ValidTime=864000；若仓库原 Valid-Until 已超过 10 天或过期过久仍会拒绝，建议尽快换源）"
+      retry_opts+=(-o Acquire::Min-ValidTime=864000)
     fi
-    warn "保持 GPG 签名校验与有界时间戳窗口（Max-FutureTime=86400 / Min-ValidTime=1209600）重试 apt-get update..."
+    warn "保持 GPG 签名校验与有界时间戳窗口（Max-FutureTime=86400 / Min-ValidTime=864000）重试 apt-get update..."
     LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get "${APT_NET_OPTS[@]}" "${retry_opts[@]}" update -qq 9>&- \
       || die "apt-get update 仍然失败，请核对系统时间（timedatectl set-ntp true）与 /etc/apt/sources.list"
     APT_UPDATED=1
@@ -446,6 +449,17 @@ is_custom_shaper_qdisc() {
   esac
 }
 
+iface_has_custom_shaper() {
+  local iface="$1" q
+  [ -n "$iface" ] && command -v tc >/dev/null 2>&1 || return 1
+  while IFS= read -r q; do
+    is_custom_shaper_qdisc "$q" && return 0
+  done < <(LC_ALL=C tc qdisc show dev "$iface" 2>/dev/null | awk '
+    $1=="qdisc" && $2!="ingress" && $2!="clsact" && $0 !~ /parent ffff:/ {print $2}
+  ')
+  return 1
+}
+
 detect_ram_mb() {
   LC_ALL=C awk '/MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 0
 }
@@ -643,7 +657,10 @@ sync_fail2ban_sshd_ports() {
     return 1
   fi
   rm -f "$tmp"
-  systemctl reload fail2ban 9>&- 2>/dev/null || systemctl restart fail2ban 9>&- 2>/dev/null || return 1
+  if systemctl is-active --quiet fail2ban 2>/dev/null; then
+    systemctl reload fail2ban 9>&- 2>/dev/null || systemctl restart fail2ban 9>&- 2>/dev/null || return 1
+  fi
+  return 0
 }
 
 active_non_zram_swap() {
@@ -856,12 +873,13 @@ is_distro_apt_line() {
       ot_l="$(ascii_lower "$ot")"
       if [[ "$ot_l" == arch=* ]]; then
         arch_val="${ot#*=}"
+        if [[ "$arch_val" == ,* ]] || [[ "$arch_val" == *, ]] || [[ "$arch_val" == *,,* ]]; then
+          return 1
+        fi
         IFS=',' read -r -a arch_toks <<< "$arch_val"
         [ "${#arch_toks[@]}" -ge 1 ] || return 1
         if [ -n "$host_arch" ]; then
           for a_tok in "${arch_toks[@]}"; do
-            a_tok="${a_tok#+}"
-            a_tok="${a_tok#-}"
             [ -n "$a_tok" ] && [ "$a_tok" = "$host_arch" ] || return 1
           done
         fi
@@ -869,6 +887,9 @@ is_distro_apt_line() {
         has_signed=1
         sb_val="${ot#*=}"
         [ -n "$sb_val" ] || return 1
+        if [[ "$sb_val" == ,* ]] || [[ "$sb_val" == *, ]] || [[ "$sb_val" == *,,* ]]; then
+          return 1
+        fi
         IFS=',' read -r -a sb_paths <<< "$sb_val"
         [ "${#sb_paths[@]}" -ge 1 ] || return 1
         for sb_p in "${sb_paths[@]}"; do
@@ -1090,7 +1111,7 @@ _scan_deb822_file() {
       return 0
     }
     function reset_stanza() {
-      st_uri_cnt = 0; st_host_cnt = 0; st_suite_match = 0; st_suite_bad = 0; st_third_party = 0; st_has_signed = 0; st_trusted_signed = 0; st_inline_signed = 0; st_in_pgp_block = 0; st_disabled = 0; st_has_deb = 0; st_has_deb_src = 0; st_bad_type = 0; st_bad_arch = 0; cur_field = ""; st_line_cnt = 0
+      st_uri_cnt = 0; st_host_cnt = 0; st_suite_match = 0; st_suite_bad = 0; st_third_party = 0; st_has_signed = 0; st_trusted_signed = 0; st_inline_signed = 0; st_in_pgp_block = 0; st_disabled = 0; st_has_deb = 0; st_has_deb_src = 0; st_bad_type = 0; st_bad_arch = 0; st_seen_en = 0; st_seen_ty = 0; st_seen_ar = 0; st_seen_ur = 0; st_seen_sb = 0; st_seen_su = 0; st_seen_co = 0; cur_field = ""; st_line_cnt = 0
     }
     function flush_stanza(    i, st_bad) {
       st_bad = 0
@@ -1230,6 +1251,13 @@ _scan_deb822_file() {
       if ($0 ~ /^[A-Za-z][A-Za-z0-9-]*:[[:space:]]*/) {
         colon = index($0, ":")
         cur_field = tolower(substr($0, 1, colon - 1))
+        if (cur_field == "enabled") { if (st_seen_en) st_third_party = 1; st_seen_en = 1 }
+        else if (cur_field == "types") { if (st_seen_ty) st_third_party = 1; st_seen_ty = 1 }
+        else if (cur_field == "architectures") { if (st_seen_ar) st_third_party = 1; st_seen_ar = 1 }
+        else if (cur_field == "uris") { if (st_seen_ur) st_third_party = 1; st_seen_ur = 1 }
+        else if (cur_field == "signed-by") { if (st_seen_sb) st_third_party = 1; st_seen_sb = 1 }
+        else if (cur_field == "suites") { if (st_seen_su) st_third_party = 1; st_seen_su = 1 }
+        else if (cur_field == "components") { if (st_seen_co) st_third_party = 1; st_seen_co = 1 }
         val = substr($0, colon + 1)
         sub(/^[[:space:]]+/, "", val)
         check_field(cur_field, val)
@@ -1311,6 +1339,22 @@ detect_apt_mirror_summary() {
     | sort -u \
     | paste -sd, - \
     | sed 's/,/, /g' || true)"
+  if [ -z "$hosts" ]; then
+    uris=""
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/ubuntu.sources; do
+      [ -f "$f" ] || continue
+      case "$f" in
+        *.sources) uris+=$'\n'"$(extract_deb822_uris "$f")" ;;
+        *)         uris+=$'\n'"$(extract_list_uris "$f" 1)" ;;
+      esac
+    done
+    hosts="$(printf '%s\n' "$uris" \
+      | grep -oE 'https?://[^/[:space:]]+' \
+      | sed -E 's|^https?://||' \
+      | sort -u \
+      | paste -sd, - \
+      | sed 's/,/, /g' || true)"
+  fi
   [ -n "$hosts" ] && echo "$hosts" || echo "未检测到"
 }
 
@@ -1602,7 +1646,7 @@ cmd_auto() {
   ssh_password_auth_enabled && do_f2b=1
   local cur_def_qdisc=""
   cur_def_qdisc="$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "")"
-  if [ "$is_ctr" -eq 0 ] && { [ "$cur_cc" != "bbr" ] || [ "$cur_def_qdisc" != "fq" ] || { ! iface_uses_fq "$iface" && ! is_custom_shaper_qdisc "$cur_qdisc"; }; }; then
+  if [ "$is_ctr" -eq 0 ] && { [ "$cur_cc" != "bbr" ] || [ "$cur_def_qdisc" != "fq" ] || { ! iface_uses_fq "$iface" && ! iface_has_custom_shaper "$iface"; }; }; then
     do_bbr=1
   fi
   if [ "$ram_mb" -le 1200 ] && [ "$skip_upgrade" -eq 0 ]; then
@@ -1641,7 +1685,7 @@ cmd_auto() {
     printf '  6. 网络加速: 容器虚拟化 (%s) 不支持修改内核 BBR，跳过\n' "$(detect_virt)"
   elif [ "$do_bbr" -eq 1 ]; then
     printf '  6. 网络加速: 启用原生 BBR + fq（并立即切换 %s 队列）\n' "${iface:-主网卡}"
-  elif is_custom_shaper_qdisc "$cur_qdisc"; then
+  elif iface_has_custom_shaper "$iface"; then
     printf '  6. 网络加速: 已启用 BBR，检测到自定义流控队列 (%s)，跳过\n' "$cur_qdisc"
   else
     printf '  6. 网络加速: 已启用 BBR + fq，跳过\n'
@@ -1952,6 +1996,11 @@ _ufw_first_blocking_num() {
       if (tl ~ /\./ || (tl ~ /:/ && !is_port_spec(tl))) return 0
       return port_matches_spec(tl, tp)
     }
+    function is_single_host_src(s) {
+      if (s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/32)?$/) return 1
+      if (s ~ /:/ && s != "::/0" && (s !~ /\// || s ~ /\/128$/)) return 1
+      return 0
+    }
     {
       if (!match($0, /^\[[[:space:]]*[0-9]+\]/)) next
       rnum = substr($0, 2, RLENGTH - 2)
@@ -2000,46 +2049,82 @@ _ufw_first_blocking_num() {
       } else if (!from_is_any && from_l !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/ && from_l !~ /:/) {
         from_has_src_port_or_app = 1
       }
-      if (act == "ALLOW") {
+      if (act == "ALLOW" || act == "LIMIT") {
         if (!to_has_iface && !from_has_iface && from_is_any_unrestricted && is_unrestricted_allow_to(to_part, p)) {
           print rnum "|ALLOW|any"
         }
       } else if (act == "DENY" || act == "REJECT") {
-        if (is_f2b_comment && !from_is_any) next
         if (!from_has_src_port_or_app && port_matches_spec(to_part, p)) {
-          print rnum "|DENY|" (from_is_any ? "any" : from_tok)
+          if (is_f2b_comment && is_single_host_src(from_l)) {
+            print rnum "|F2B|" from_tok
+          } else {
+            print rnum "|DENY|" (from_is_any ? "any" : from_tok)
+          }
         }
       }
     }
   ')"
   [ -n "$events" ] || return 1
+  local blk_num="" seen_allow=0 f2b_after_blk=0
   while IFS='|' read -r rnum ract rsrc; do
     [ -n "$rnum" ] || continue
-    if [ "$ract" = "ALLOW" ]; then
-      return 1
+    if [ "$ract" = "F2B" ]; then
+      if [ "$match_any_src" -eq 0 ] && [ "$seen_allow" -eq 0 ] && [ -n "$cip" ] && ufw_src_matches_ip "$cip" "$rsrc"; then
+        printf 'SELF_F2B:%s\n' "$rnum"
+        return 3
+      fi
+      if [ -n "$blk_num" ]; then
+        f2b_after_blk=1
+      fi
+    elif [ "$ract" = "ALLOW" ]; then
+      seen_allow=1
+      if [ -z "$blk_num" ]; then
+        return 1
+      fi
+      break
     elif [ "$ract" = "DENY" ]; then
-      if [ "$match_any_src" -eq 1 ]; then
-        if [ "$rsrc" != "any" ]; then
-          printf '%s\n' "$rnum"
-          return 0
+      if [ -z "$blk_num" ]; then
+        if [ "$match_any_src" -eq 1 ]; then
+          if [ "$rsrc" != "any" ]; then
+            printf '%s\n' "$rnum"
+            return 0
+          fi
+        elif ufw_src_matches_ip "$cip" "$rsrc"; then
+          blk_num="$rnum"
         fi
-      elif ufw_src_matches_ip "$cip" "$rsrc"; then
-        printf '%s\n' "$rnum"
-        return 0
       fi
     fi
   done <<< "$events"
+  if [ -n "$blk_num" ]; then
+    if [ "$f2b_after_blk" -eq 1 ]; then
+      printf 'UNSAFE_F2B:%s\n' "$blk_num"
+      return 2
+    fi
+    printf '%s\n' "$blk_num"
+    return 0
+  fi
   return 1
 }
 
 ufw_has_blocking_rule() {
-  local port="$1" family="${2:-any}" match_any_src="${3:-0}" cip="" events="" rfam ract rsrc
+  local port="$1" family="${2:-any}" match_any_src="${3:-0}" cip="" events="" rfam ract rsrc rc=0
   local v4_allowed=0 v4_blocked=0 v6_allowed=0 v6_blocked=0
   if ufw_is_active; then
     case "$family" in
-      v4) [ -n "$(_ufw_first_blocking_num "$port" v4 "$match_any_src")" ] ;;
-      v6) [ -n "$(_ufw_first_blocking_num "$port" v6 "$match_any_src")" ] ;;
-      *)  [ -n "$(_ufw_first_blocking_num "$port" v4 "$match_any_src")" ] || [ -n "$(_ufw_first_blocking_num "$port" v6 "$match_any_src")" ] ;;
+      v4)
+        rc=0; _ufw_first_blocking_num "$port" v4 "$match_any_src" >/dev/null || rc=$?
+        [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]
+        ;;
+      v6)
+        rc=0; _ufw_first_blocking_num "$port" v6 "$match_any_src" >/dev/null || rc=$?
+        [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]
+        ;;
+      *)
+        rc=0; _ufw_first_blocking_num "$port" v4 "$match_any_src" >/dev/null || rc=$?
+        if [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then return 0; fi
+        rc=0; _ufw_first_blocking_num "$port" v6 "$match_any_src" >/dev/null || rc=$?
+        [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]
+        ;;
     esac
     return $?
   fi
@@ -2070,14 +2155,21 @@ ufw_has_blocking_rule() {
         }
         return 0
       }
-      function emit_fam(rf, act, allow_ok, port_hit, src_out) {
+      function emit_fam(rf, act, allow_ok, port_hit, src_out, is_f2b_ban) {
         if (fam != "any" && rf != fam) return
         if (!port_hit) return
-        if (act == "allow") {
+        if (act == "allow" || act == "limit") {
           if (allow_ok) print rf "|ALLOW|any"
+        } else if (is_f2b_ban) {
+          print rf "|F2B|" src_out
         } else {
           print rf "|DENY|" src_out
         }
+      }
+      function is_single_host_src(s) {
+        if (s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/32)?$/) return 1
+        if (s ~ /:/ && s != "::/0" && (s !~ /\// || s ~ /\/128$/)) return 1
+        return 0
       }
       {
         raw_l = tolower($0)
@@ -2092,7 +2184,7 @@ ufw_has_blocking_rule() {
         sub(/[[:space:]]+comment[[:space:]]+.*$/, "", line)
         sub(/[[:space:]]*#.*$/, "", line)
         line = trim(line)
-        if (line !~ /^ufw[[:space:]]+(allow|deny|reject)[[:space:]]+/) next
+        if (line !~ /^ufw[[:space:]]+(allow|limit|deny|reject)[[:space:]]+/) next
         n = split(line, t, /[[:space:]]+/)
         act = t[2]
         src = ""; dst = ""; proto = ""; port_spec = ""; app_name = ""
@@ -2135,7 +2227,7 @@ ufw_has_blocking_rule() {
         if (is_v4_addr(src) || is_v4_addr(dst)) applies_v6 = 0
         if (is_v6_addr(src) || is_v6_addr(dst)) applies_v4 = 0
         src_is_any = (src == "" || src == "any" || src == "0.0.0.0/0" || src == "::/0")
-        if (is_f2b_comment && (act == "deny" || act == "reject") && !src_is_any) next
+        is_f2b_ban = (is_f2b_comment && (act == "deny" || act == "reject") && is_single_host_src(src)) ? 1 : 0
         dst_is_any = (dst == "" || dst == "any" || dst == "0.0.0.0/0" || dst == "::/0")
         port_hit = 0
         if (port_spec != "") {
@@ -2156,9 +2248,9 @@ ufw_has_blocking_rule() {
         allow_ok = (!has_iface && src_is_any && dst_is_any && src_port_spec == "" && src_app == "") ? 1 : 0
         src_unrestricted = (src_port_spec == "" && src_app == "") ? 1 : 0
         src_out = src_is_any ? "any" : src
-        if (act == "allow" || src_unrestricted) {
-          if (applies_v4) emit_fam("v4", act, allow_ok, port_hit, src_out)
-          if (applies_v6) emit_fam("v6", act, allow_ok, port_hit, src_out)
+        if (act == "allow" || act == "limit" || src_unrestricted) {
+          if (applies_v4) emit_fam("v4", act, allow_ok, port_hit, src_out, is_f2b_ban)
+          if (applies_v6) emit_fam("v6", act, allow_ok, port_hit, src_out, is_f2b_ban)
         }
       }
     ')"
@@ -2171,6 +2263,14 @@ ufw_has_blocking_rule() {
         v4_allowed=1
       elif [ "$rfam" = "v6" ] && [ "$v6_blocked" -eq 0 ]; then
         v6_allowed=1
+      fi
+    elif [ "$ract" = "F2B" ]; then
+      if [ "$match_any_src" -eq 0 ] && [ -n "$cip" ] && ufw_src_matches_ip "$cip" "$rsrc"; then
+        if [ "$rfam" = "v4" ] && [ "$v4_allowed" -eq 0 ]; then
+          v4_blocked=1
+        elif [ "$rfam" = "v6" ] && [ "$v6_allowed" -eq 0 ]; then
+          v6_blocked=1
+        fi
       fi
     elif [ "$ract" = "DENY" ]; then
       if [ "$match_any_src" -eq 1 ]; then
@@ -2282,6 +2382,18 @@ else:
     target_rules = r4
     offset = 0
 
+def is_single_host_src(rsrc):
+    sl = rsrc.lower()
+    if sl in ("", "any", "anywhere", "0.0.0.0/0", "::/0"):
+        return False
+    try:
+        net = ipaddress.ip_network(rsrc, strict=False)
+        return net.prefixlen == net.max_prefixlen
+    except (ValueError, TypeError):
+        return False
+
+blk_idx = None
+f2b_after_blk = False
 for idx, (tmp, comment_txt) in enumerate(target_rules, 1):
     action_raw = tmp[0].lower()
     if ":" in action_raw:
@@ -2302,25 +2414,45 @@ for idx, (tmp, comment_txt) in enumerate(target_rules, 1):
     src = tmp[5]
     sapp = tmp[7] if len(tmp) >= 8 else "-"
     src_is_any = src.lower() in ("", "any", "anywhere", "0.0.0.0/0", "::/0")
-    if comment_txt and action in ("deny", "reject") and not src_is_any and re.match(r"^\s*by\s+fail2ban(?:\s|$)", comment_txt, re.I):
-        continue
-    if action == "allow":
+    is_f2b_ban = bool(comment_txt and action in ("deny", "reject") and is_single_host_src(src) and re.match(r"^\s*by\s+fail2ban(?:\s|$)", comment_txt, re.I))
+    if action in ("allow", "limit"):
         dst_any = dst in ("any", "0.0.0.0/0", "::/0")
         if not has_iface and dst_any and src_is_any and sport == "any" and sapp == "-" and port_matches(dport, port):
-            sys.exit(1)
+            if blk_idx is None:
+                sys.exit(1)
+            break
     elif action in ("deny", "reject"):
-        if sport == "any" and sapp == "-" and port_matches(dport, port) and src_matches(cip, src):
-            print(offset + idx)
-            sys.exit(0)
+        if sport == "any" and sapp == "-" and port_matches(dport, port):
+            if is_f2b_ban:
+                if blk_idx is None and cip and src_matches(cip, src):
+                    print(f"SELF_F2B:{offset + idx}")
+                    sys.exit(3)
+                if blk_idx is not None:
+                    f2b_after_blk = True
+            elif blk_idx is None and src_matches(cip, src):
+                blk_idx = offset + idx
+if blk_idx is not None:
+    if f2b_after_blk:
+        print(f"UNSAFE_F2B:{blk_idx}")
+        sys.exit(2)
+    print(blk_idx)
+    sys.exit(0)
 sys.exit(1)
 PY
 }
 
 _ufw_insert_or_update_allow() {
-  local port="$1" fam="$2" src_cidr="0.0.0.0/0" blk=""
+  local port="$1" fam="$2" src_cidr="0.0.0.0/0" blk="" blk_rc=0
   [ "$fam" = "v6" ] && src_cidr="::/0"
   if ufw_is_active; then
-    blk="$(_ufw_first_blocking_num "$port" "$fam" || true)"
+    blk="$(_ufw_first_blocking_num "$port" "$fam")" || blk_rc=$?
+    if [ "$blk_rc" -eq 2 ]; then
+      warn "检测到 UFW 规则 [#${blk#UNSAFE_F2B:}] 阻挡 ${port}/tcp（${fam}）且其下方存在 Fail2ban 封禁规则；直接前置放行 ${src_cidr} 会绕过既有封禁，已中止操作（请先删除或调整规则 #${blk#UNSAFE_F2B:} 后重试）"
+      return 1
+    elif [ "$blk_rc" -eq 3 ]; then
+      warn "检测到 UFW 规则 [#${blk#SELF_F2B:}] 中存在匹配当前 SSH 来源 IP 的 Fail2ban 封禁规则，为防断连或绕过封禁已中止操作（请先解除当前 IP 封禁后重试）"
+      return 1
+    fi
     [[ "$blk" =~ ^[1-9][0-9]*$ ]] || return 1
     ufw insert "$blk" allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
     if ufw_has_blocking_rule "$port" "$fam"; then
@@ -2328,28 +2460,46 @@ _ufw_insert_or_update_allow() {
     fi
     if ufw_has_blocking_rule "$port" "$fam"; then
       ufw delete allow proto tcp from "$src_cidr" to any port "$port" >/dev/null 2>&1 || true
-      blk="$(_ufw_first_blocking_num "$port" "$fam" || true)"
-      [[ "$blk" =~ ^[1-9][0-9]*$ ]] || return 1
+      blk_rc=0; blk="$(_ufw_first_blocking_num "$port" "$fam")" || blk_rc=$?
+      if [ "$blk_rc" -ne 0 ] || [[ ! "$blk" =~ ^[1-9][0-9]*$ ]]; then
+        warn "重算 UFW 插入位置失败（${blk:-none}），已中止以免绕过既有 Fail2ban 封禁"
+        return 1
+      fi
       ufw insert "$blk" allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
       ufw_has_blocking_rule "$port" "$fam" && return 1
     fi
     return 0
   fi
 
-  blk="$(_ufw_inactive_first_blocking_num "$port" "$fam" || true)"
-  if [[ "$blk" =~ ^[1-9][0-9]*$ ]]; then
+  blk_rc=0; blk="$(_ufw_inactive_first_blocking_num "$port" "$fam")" || blk_rc=$?
+  if [ "$blk_rc" -eq 2 ]; then
+    warn "检测到 UFW 离线规则 [#${blk#UNSAFE_F2B:}] 阻挡 ${port}/tcp（${fam}）且其下方存在 Fail2ban 封禁规则；直接前置放行 ${src_cidr} 会绕过既有封禁，已中止操作（请先删除或调整该规则后重试）"
+    return 1
+  elif [ "$blk_rc" -eq 3 ]; then
+    warn "检测到 UFW 离线规则 [#${blk#SELF_F2B:}] 中存在匹配当前 SSH 来源 IP 的 Fail2ban 封禁规则，为防断连或绕过封禁已中止操作（请先解除当前 IP 封禁后重试）"
+    return 1
+  fi
+  if [ "$blk_rc" -eq 0 ] && [[ "$blk" =~ ^[1-9][0-9]*$ ]]; then
     ufw insert "$blk" allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
     if ufw_has_blocking_rule "$port" "$fam"; then
       ufw allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || true
     fi
     if ufw_has_blocking_rule "$port" "$fam"; then
       ufw delete allow proto tcp from "$src_cidr" to any port "$port" >/dev/null 2>&1 || true
-      blk="$(_ufw_inactive_first_blocking_num "$port" "$fam" || true)"
-      [[ "$blk" =~ ^[1-9][0-9]*$ ]] || return 1
+      blk_rc=0; blk="$(_ufw_inactive_first_blocking_num "$port" "$fam")" || blk_rc=$?
+      if [ "$blk_rc" -ne 0 ] || [[ ! "$blk" =~ ^[1-9][0-9]*$ ]]; then
+        warn "重算 UFW 离线插入位置失败（${blk:-none}），已中止以免绕过既有 Fail2ban 封禁"
+        return 1
+      fi
       ufw insert "$blk" allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
       ufw_has_blocking_rule "$port" "$fam" && return 1
     fi
     return 0
+  fi
+
+  if LC_ALL=C ufw show added 2>/dev/null | LC_ALL=C grep -qiE "(comment[[:space:]]+['\"][[:space:]]*by[[:space:]]+fail2ban|^ufw[[:space:]]+limit[[:space:]])"; then
+    warn "未能解析 UFW 离线规则编号，且检测到既有 Fail2ban 封禁或 LIMIT 限速规则；为防 prepend 置顶放行绕过既有规则，已中止操作（请检查 ufw show added 或手动放行后重试）"
+    return 1
   fi
 
   if [ "$fam" = "v6" ]; then
@@ -2686,7 +2836,11 @@ ufw_has_anywhere_allow() {
       if (trim(line) == "") next
       rfam = (line ~ /\(v6\)/) ? "v6" : "v4"
       if (rfam != fam) next
-      if (!match(line, /[[:space:]]+ALLOW([[:space:]]+(IN|OUT|FWD))?[[:space:]]+/)) next
+      if (exact == 1) {
+        if (!match(line, /[[:space:]]+ALLOW([[:space:]]+(IN|OUT|FWD))?[[:space:]]+/)) next
+      } else {
+        if (!match(line, /[[:space:]]+(ALLOW|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+/)) next
+      }
       to_part = substr(line, 1, RSTART - 1)
       act_str = trim(substr(line, RSTART, RLENGTH))
       from_part = substr(line, RSTART + RLENGTH)
@@ -3075,7 +3229,7 @@ EOF
   fi
   unset -f _rollback_ssh_port_attempt
 
-  if systemctl is-active --quiet fail2ban 2>/dev/null; then
+  if systemctl is-active --quiet fail2ban 2>/dev/null || systemctl is-enabled --quiet fail2ban 2>/dev/null; then
     local synced_ports
     synced_ports="$(detect_ssh_ports | tr ' ' ',')"
     synced_ports="${synced_ports:-$port}"
@@ -3219,6 +3373,19 @@ _ak_expiry_is_valid_future() {
     ts="${raw}00"
   elif [[ "$raw" =~ ^[0-9]{14}$ ]]; then
     ts="$raw"
+  else
+    return 1
+  fi
+  local fmt_dt="${ts:0:4}-${ts:4:2}-${ts:6:2} ${ts:8:2}:${ts:10:2}:${ts:12:2}" parsed=""
+  if LC_ALL=C date -u -d "2000-01-01 00:00:00" +%Y >/dev/null 2>&1; then
+    if [ "$use_utc" -eq 1 ]; then
+      parsed="$(LC_ALL=C date -u -d "$fmt_dt" +%Y%m%d%H%M%S 2>/dev/null || true)"
+    else
+      parsed="$(LC_ALL=C date -d "$fmt_dt" +%Y%m%d%H%M%S 2>/dev/null || true)"
+    fi
+    [ "$parsed" = "$ts" ] || return 1
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import datetime, sys; datetime.datetime.strptime(sys.argv[1], "%Y%m%d%H%M%S")' "$ts" >/dev/null 2>&1 || return 1
   else
     return 1
   fi
@@ -4288,8 +4455,8 @@ apply_fq_to_default_iface() {
     return 0
   fi
   cur="$(detect_root_qdisc "$iface")"
-  if is_custom_shaper_qdisc "$cur"; then
-    warn "检测到网卡 ${iface} 已配置自定义流控/限速队列 (${cur})，已跳过即时覆盖为 fq 以免破坏现有规则（仅写入 default_qdisc=fq）"
+  if iface_has_custom_shaper "$iface"; then
+    warn "检测到网卡 ${iface} 已配置自定义流控/限速队列（根队列: ${cur}，可能位于根或 mq 子队列），已跳过即时覆盖为 fq 以免破坏现有规则（仅写入 default_qdisc=fq）"
     return 0
   fi
   if [ "$cur" = "mq" ]; then
@@ -4420,7 +4587,14 @@ cmd_docker() {
       *) die "未知参数: $1" ;;
     esac
   done
-  [[ "$registry" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]] || die "--registry 格式无效: ${registry}"
+  local reg_host="$registry" reg_port=""
+  if [[ "$registry" == *:* ]]; then
+    reg_host="${registry%:*}"
+    reg_port="${registry##*:}"
+    is_valid_port "$reg_port" || die "--registry 端口无效: ${registry}"
+  fi
+  [[ "$reg_host" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$ ]] \
+    || die "--registry 仅支持域名[:端口]格式（不含协议与路径）: ${registry}"
   case "$region" in
     auto|global|cn|aliyun) ;;
     *) die "--region 仅支持 auto / global / cn / aliyun" ;;
@@ -4443,6 +4617,10 @@ cmd_docker() {
     region="$(detect_docker_region)"
     info "自动识别软件源地区: $([ "$region" = "cn" ] && echo "大陆（使用 LinuxMirrors）" || echo "海外（使用 get.docker.com）")"
   fi
+
+  local docker_src_url="https://get.docker.com"
+  [ "$region" = "cn" ] && docker_src_url="https://linuxmirrors.cn/docker.sh"
+  require_confirm "将从上游下载并以 root 执行 Docker 安装脚本（${docker_src_url}；不熟悉时可先手动 curl -o 下载审查），是否继续？" y "$yes"
 
   local tmp_dir tmp_script rc=0
   tmp_dir="$(mktemp -d)" || die "创建临时目录失败"
@@ -4489,9 +4667,9 @@ cmd_docker() {
           --ignore-backup-tips 9>&- || rc=$?
       else
         if [ "$registry_explicit" -eq 1 ]; then
-          bash "$tmp_script" --close-firewall false --source-registry "$registry" 9>&- || rc=$?
+          bash "$tmp_script" --protocol https --close-firewall false --source-registry "$registry" 9>&- || rc=$?
         else
-          bash "$tmp_script" --close-firewall false 9>&- || rc=$?
+          bash "$tmp_script" --protocol https --close-firewall false 9>&- || rc=$?
         fi
       fi
       rm -rf "$tmp_dir"; trap - EXIT INT TERM
@@ -4534,6 +4712,7 @@ cmd_tools() {
   case "$name" in
     bench)
       info "来源: https://github.com/teddysun/across (bench.sh)"
+      require_confirm "将从上游下载并执行 bench.sh（https://raw.githubusercontent.com/teddysun/across/master/bench.sh），是否继续？" y "$yes"
       tmp_dir="$(mktemp -d)" || die "创建临时目录失败"
       tmp_script="${tmp_dir}/run.sh"
       (umask 077; : > "$tmp_script") || { rm -rf "$tmp_dir"; die "创建临时文件失败"; }
@@ -4713,7 +4892,7 @@ mirror_label() {
 }
 
 write_apt_sources() {
-  local os_id="$1" codename="$2" arch="$3" mirror_key="$4" scheme="$5"
+  local os_id="$1" codename="$2" arch="$3" mirror_key="$4" scheme="$5" check_dir="${6:-}"
   local main_uri="" sec_uri="" comps="" signed_by="" target_deb822=""
   local ubuntu_path="ubuntu" host="" extra_f
 
@@ -4834,6 +5013,21 @@ write_apt_sources() {
         printf '\n# Preserved non-distro/disabled stanzas\n\n%s\n' "$preserved_stanzas"
       fi
     } > "$wr_tmp"
+    if [ -n "$check_dir" ]; then
+      {
+        printf 'Types: %s\n' "$deb_types"
+        printf 'URIs: %s\n' "$main_uri"
+        printf 'Suites: %s %s-updates %s-backports\n' "$codename" "$codename" "$codename"
+        printf 'Components: %s\n' "$comps"
+        [ -n "$signed_by" ] && printf 'Signed-By: %s\n' "$signed_by"
+        printf '\n'
+        printf 'Types: %s\n' "$deb_types"
+        printf 'URIs: %s\n' "$sec_uri"
+        printf 'Suites: %s-security\n' "$codename"
+        printf 'Components: %s\n' "$comps"
+        [ -n "$signed_by" ] && printf 'Signed-By: %s\n' "$signed_by"
+      } > "${check_dir}/foxvps-mirror.sources"
+    fi
     if [ -n "$preserved_stanzas" ]; then
       warn "检测到 ${target_deb822} 包含非发行版或已禁用源段，已原样保留；如为旧自定义镜像请手动清理"
     fi
@@ -4885,8 +5079,12 @@ deb-src ${main_uri} ${codename}-backports ${comps}
 deb-src ${sec_uri} ${codename}-security ${comps}
 EOF
     fi
+    if [ -n "$check_dir" ]; then
+      cp -f "$wr_tmp" "${check_dir}/foxvps-mirror.list"
+    fi
     if [ -n "$preserved" ]; then
       printf '\n# Preserved non-distro entries\n%s' "$preserved" >> "$wr_tmp"
+      warn "检测到 /etc/apt/sources.list 包含非标准发行版或第三方条目，已原样保留；如为多架构或旧自定义镜像请检查是否与新源重复"
     fi
     chmod 644 "$wr_tmp" 2>/dev/null || true
     mv -f "$wr_tmp" /etc/apt/sources.list || { rm -f "$wr_tmp"; _MIRROR_STAGE_TMP=""; die "写入 /etc/apt/sources.list 失败"; }
@@ -4982,8 +5180,13 @@ cmd_mirror() {
   if [ "$use_http" -eq 1 ]; then
     scheme="http"
   elif ! apt_https_ready; then
+    warn "未检测到可用 HTTPS CA 证书（/etc/ssl/certs/ca-certificates.crt），默认拒绝静默降级为明文 HTTP 源"
+    if [ "$yes" -eq 1 ]; then
+      die "非交互模式请先安装 ca-certificates，或显式传入 --http 确认使用明文 HTTP 源"
+    fi
+    [ -t 0 ] || die "非交互模式请先安装 ca-certificates，或显式传入 --http 确认使用明文 HTTP 源"
+    confirm "仍要确认降级使用明文 HTTP 源（仍保持 APT GPG 签名校验）吗？" n || die "已取消"
     scheme="http"
-    warn "未检测到可用 HTTPS CA 证书（/etc/ssl/certs/ca-certificates.crt），自动回退为明文 HTTP 源（仍保持 APT GPG 签名校验；建议安装 ca-certificates 后切回 HTTPS）"
   fi
   label="$(mirror_label "$target")"
   case "$target" in
@@ -5020,7 +5223,8 @@ cmd_mirror() {
     die "保存原始软件源备份失败，未修改系统软件源"
   fi
   apt_mutated=1
-  write_apt_sources "$os_id" "$codename" "$arch" "$target" "$scheme"
+  mkdir -p "${tmp_prev}/check.d"
+  write_apt_sources "$os_id" "$codename" "$arch" "$target" "$scheme" "${tmp_prev}/check.d"
 
   info "正在使用新源校验 apt-get update..."
   if apt_err="$(LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get "${APT_NET_OPTS[@]}" update -qq 2>&1 9>&-)"; then
@@ -5046,19 +5250,12 @@ cmd_mirror() {
       if LC_ALL=C awk '/^E:/ && $0 !~ /^E:[[:space:]]+Release file for (https?|mirror\+file):\/\/[^[:space:]]+ is (expired \(invalid since [^)]+\)|not valid yet \(invalid for another [^)]+\))\. Updates for this repository will not be applied\.$/ {bad=1} END{exit !bad}' <<< "$apt_err"; then
         warn "apt-get update 存在除日期/过期外的其他错误，将自动还原"
       else
-        local -a retry_opts=()
-        if [ "$err_has_future" -eq 1 ] && [ "$err_has_exp" -eq 0 ]; then
-          warn "检测到保留的第三方仓库时间戳超前（is not valid yet），保持 GPG 校验并放宽 Max-FutureTime=86400 重试校验新源..."
-          retry_opts+=(-o Acquire::Max-FutureTime=86400)
-        elif [ "$err_has_exp" -eq 1 ] && [ "$err_has_future" -eq 0 ]; then
-          warn "检测到保留的第三方仓库 Release 文件已过期，保持 GPG 校验并放宽 Min-ValidTime=1209600（14 天上限）重试校验新源..."
-          retry_opts+=(-o Acquire::Min-ValidTime=1209600)
-        else
-          warn "检测到保留的第三方仓库同时存在过期与时间戳超前错误，保持 GPG 校验并放宽 Max-FutureTime=86400 / Min-ValidTime=1209600（14 天上限）重试校验新源..."
-          retry_opts+=(-o Acquire::Max-FutureTime=86400 -o Acquire::Min-ValidTime=1209600)
-        fi
+        warn "检测到保留的第三方仓库存在日期/过期错误，改为严格独立校验新切换的 ${label} 系统源（不放宽 Check-Date / Valid-Until）..."
         LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get "${APT_NET_OPTS[@]}" \
-          "${retry_opts[@]}" update -qq 9>&- && apt_ok=1 || apt_ok=0
+          -o Dir::Etc::sourcelist=/dev/null \
+          -o Dir::Etc::sourceparts="${tmp_prev}/check.d" \
+          -o APT::Get::List-Cleanup=0 \
+          update -qq 9>&- && apt_ok=1 || apt_ok=0
       fi
     fi
   fi
@@ -5177,26 +5374,36 @@ cmd_rollback() {
     info "检测到无托管标记的 ${JOURNAL_CONF}（可能为手动配置），未自动删除"
   fi
 
-  local f2b_restored_from_backup=0
+  local f2b_restored_from_backup=0 f2b_should_sync_svc=0
+  local snap_f2b_active="" snap_f2b_enabled=""
+  if [ -f "$SNAPSHOT" ]; then
+    snap_f2b_active="$( (source "$SNAPSHOT"; printf '%s' "${F2B_WAS_ACTIVE:-}") 2>/dev/null || true )"
+    snap_f2b_enabled="$( (source "$SNAPSHOT"; printf '%s' "${F2B_WAS_ENABLED:-}") 2>/dev/null || true )"
+  fi
   if [ -f "$F2B_BACKUP" ] || [ -L "$F2B_BACKUP" ]; then
     if restore_file_atomic "$F2B_BACKUP" "$F2B_CONF" && rm -f "$F2B_BACKUP" "$F2B_OWNED"; then
       f2b_restored_from_backup=1
-      systemctl is-active --quiet fail2ban 2>/dev/null && systemctl restart fail2ban 9>&- 2>/dev/null || true
+      f2b_should_sync_svc=1
     else
       warn "恢复原 ${F2B_CONF} 失败（保留原备份）"
     fi
   elif [ -f "$F2B_OWNED" ]; then
-    local snap_f2b_active="" snap_f2b_enabled=""
-    if [ -f "$SNAPSHOT" ]; then
-      snap_f2b_active="$( (source "$SNAPSHOT"; printf '%s' "${F2B_WAS_ACTIVE:-}") 2>/dev/null || true )"
-      snap_f2b_enabled="$( (source "$SNAPSHOT"; printf '%s' "${F2B_WAS_ENABLED:-}") 2>/dev/null || true )"
-    fi
     rm -f "$F2B_CONF" "$F2B_OWNED"
+    f2b_should_sync_svc=1
+  elif [ -f "$F2B_CONF" ] || [ -L "$F2B_CONF" ]; then
+    info "检测到无托管标记的 ${F2B_CONF}（可能为手动配置），未自动删除"
+  fi
+  if [ "$f2b_should_sync_svc" -eq 1 ]; then
     if [ "$snap_f2b_active" = "0" ] && [ "$snap_f2b_enabled" = "0" ]; then
       if systemctl is-active --quiet fail2ban 2>/dev/null || systemctl is-enabled --quiet fail2ban 2>/dev/null; then
         systemctl stop fail2ban 9>&- 2>/dev/null || true
         systemctl disable fail2ban 9>&- >/dev/null 2>&1 || true
         info "已停止并禁用由 Foxvps 启用的 fail2ban"
+      fi
+    elif [ "$snap_f2b_active" = "0" ] && [ "$snap_f2b_enabled" = "1" ]; then
+      if systemctl is-active --quiet fail2ban 2>/dev/null; then
+        systemctl stop fail2ban 9>&- 2>/dev/null || true
+        info "已停止 fail2ban（按基线快照保留开机自启状态）"
       fi
     else
       local f2b_cfg_ok=0
@@ -5208,21 +5415,19 @@ cmd_rollback() {
       if [ "$f2b_cfg_ok" -eq 1 ]; then
         if systemctl is-active --quiet fail2ban 2>/dev/null; then
           if systemctl restart fail2ban 9>&- 2>/dev/null; then
-            info "已移除 ${F2B_CONF} 并重载既有 fail2ban 服务"
+            info "已恢复 ${F2B_CONF} 状态并重载既有 fail2ban 服务"
           else
             systemctl stop fail2ban 9>&- 2>/dev/null || true
             systemctl disable fail2ban 9>&- >/dev/null 2>&1 || true
-            warn "移除 ${F2B_CONF} 后 fail2ban 配置校验/重启失败，已停止并禁用 fail2ban"
+            warn "恢复 ${F2B_CONF} 状态后 fail2ban 配置校验/重启失败，已停止并禁用 fail2ban"
           fi
         fi
       elif systemctl is-active --quiet fail2ban 2>/dev/null || systemctl is-enabled --quiet fail2ban 2>/dev/null; then
         systemctl stop fail2ban 9>&- 2>/dev/null || true
         systemctl disable fail2ban 9>&- >/dev/null 2>&1 || true
-        warn "移除 ${F2B_CONF} 后 fail2ban 配置校验/重启失败，已停止并禁用 fail2ban"
+        warn "恢复 ${F2B_CONF} 状态后 fail2ban 配置校验/重启失败，已停止并禁用 fail2ban"
       fi
     fi
-  elif [ -f "$F2B_CONF" ] || [ -L "$F2B_CONF" ]; then
-    info "检测到无托管标记的 ${F2B_CONF}（可能为手动配置），未自动删除"
   fi
 
   if [ -f "$APT_OWNED" ] && [ -d "$APT_BACKUP_DIR" ]; then
@@ -5265,7 +5470,8 @@ cmd_rollback() {
     else
       local rb_ssh_tmp="" had_cur_port=0 had_cur_auth=0 had_cur_sock=0 had_cur_leg=0
       local rb_port_acted=0 rb_auth_acted=0 rb_sock_acted=0 rb_stage_ok=1
-      local rb_ufw_ok=1 ssh_restart_attempted=0
+      local rb_ufw_ok=1 ssh_restart_attempted=0 pre_rb_ports="" rb_ufw_added_v4="" rb_ufw_added_v6=""
+      pre_rb_ports=" $(detect_ssh_ports) "
       rb_ssh_tmp="$(mktemp -d)" || { warn "创建 SSH 回滚临时目录失败，已跳过 SSH 回滚（保留备份）"; rb_stage_ok=0; }
       if [ "$rb_stage_ok" -eq 1 ] && { [ -f "$SSH_PORT_CONF" ] || [ -L "$SSH_PORT_CONF" ]; }; then
         had_cur_port=1
@@ -5306,6 +5512,20 @@ cmd_rollback() {
           if [ "$had_cur_leg" -eq 1 ]; then
             restore_file_atomic "${rb_ssh_tmp}/sock_leg.conf" "$SSH_SOCKET_DROPIN_LEGACY" || warn "恢复暂存 ${SSH_SOCKET_DROPIN_LEGACY} 失败"
           fi
+          if ufw_is_active; then
+            local _rbu_p _rbu_v4 _rbu_v6
+            for _rbu_p in $rb_ufw_added_v4 $rb_ufw_added_v6; do
+              is_valid_port "$_rbu_p" || continue
+              _rbu_v4=0; _rbu_v6=0
+              [[ " ${rb_ufw_added_v4} " == *" ${_rbu_p} "* ]] && _rbu_v4=1
+              [[ " ${rb_ufw_added_v6} " == *" ${_rbu_p} "* ]] && _rbu_v6=1
+              if [ "$_rbu_v4" -eq 1 ] && { [ "$_rbu_v6" -eq 1 ] || ! ufw_ipv6_enabled; }; then
+                ufw delete allow "${_rbu_p}/tcp" >/dev/null 2>&1 || true
+              fi
+              [ "$_rbu_v4" -eq 1 ] && { ufw delete allow proto tcp from 0.0.0.0/0 to any port "$_rbu_p" >/dev/null 2>&1 || true; }
+              [ "$_rbu_v6" -eq 1 ] && { ufw delete allow proto tcp from ::/0 to any port "$_rbu_p" >/dev/null 2>&1 || true; }
+            done
+          fi
           systemctl daemon-reload 9>&- 2>/dev/null || true
         }
         local rb_sock_was_active=0
@@ -5333,11 +5553,21 @@ cmd_rollback() {
         rb_ports="$(detect_ssh_ports)"
         if ufw_is_active && [ "$ufw_will_disable" -eq 0 ]; then
           for rb_p in $rb_ports; do
-            if is_valid_port "$rb_p" && ! ufw_allow_ssh_port "$rb_p"; then
+            is_valid_port "$rb_p" || continue
+            local rb_add_v4=0 rb_add_v6=0
+            if [[ "$pre_rb_ports" != *" ${rb_p} "* ]]; then
+              ufw_has_anywhere_allow "$rb_p" v4 || rb_add_v4=1
+              if ufw_ipv6_enabled; then
+                ufw_has_anywhere_allow "$rb_p" v6 || rb_add_v6=1
+              fi
+            fi
+            if ! ufw_allow_ssh_port "$rb_p"; then
               warn "回滚前 UFW 放行 SSH 端口 ${rb_p}/tcp 失败，已中止 SSH 回滚并还原现场"
               rb_ufw_ok=0
               break
             fi
+            [ "$rb_add_v4" -eq 1 ] && [[ " ${rb_ufw_added_v4} " != *" ${rb_p} "* ]] && rb_ufw_added_v4+=" ${rb_p}"
+            [ "$rb_add_v6" -eq 1 ] && [[ " ${rb_ufw_added_v6} " != *" ${rb_p} "* ]] && rb_ufw_added_v6+=" ${rb_p}"
           done
         fi
         mkdir -p /run/sshd 2>/dev/null || true
@@ -5407,7 +5637,7 @@ cmd_rollback() {
               [ "$rb_sock_acted" -eq 1 ] && rm -f "$SSH_SOCKET_BACKUP"
               [ "$rb_sock_acted" -eq 2 ] && rm -f "${SSH_SOCKET_BACKUP}.absent"
               info "已还原 SSH 配置并重启（监听端口: ${final_ports}）"
-              if [ "$f2b_restored_from_backup" -eq 0 ] && systemctl is-active --quiet fail2ban 2>/dev/null; then
+              if [ "$f2b_restored_from_backup" -eq 0 ] && { systemctl is-active --quiet fail2ban 2>/dev/null || systemctl is-enabled --quiet fail2ban 2>/dev/null; }; then
                 if [ -f "$F2B_OWNED" ] && [ -f "$F2B_CONF" ]; then
                   if sync_fail2ban_sshd_ports "$(printf '%s' "$final_ports" | tr ' ' ',')"; then
                     info "已同步 Fail2ban [sshd] 端口为 $(printf '%s' "$final_ports" | tr ' ' ',')"
@@ -5530,9 +5760,6 @@ cmd_rollback() {
   fi
 
   reapply_managed_sysctls
-  if { [ -f "$SYSCTL_TCP" ] || [ -f "$SYSCTL_BBR" ]; } && [ "$(sysctl -n net.core.default_qdisc 2>/dev/null || true)" = "fq" ]; then
-    apply_fq_to_default_iface
-  fi
 
   cleanup_snapshot_if_idle
   ok "回滚完成"
@@ -5686,8 +5913,8 @@ menu_tools() {
     read -r -p "请选择: " c || return 0
     case "$c" in
       1) (cmd_tools bench) || true; pause_key ;;
-      2) (cmd_tools nexttrace --yes) || true; pause_key ;;
-      3) (cmd_tools nodequality --yes) || true; pause_key ;;
+      2) (cmd_tools nexttrace) || true; pause_key ;;
+      3) (cmd_tools nodequality) || true; pause_key ;;
       0|q|Q) return 0 ;;
       *) warn "无效选项: ${c}" ;;
     esac

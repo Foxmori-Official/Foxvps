@@ -379,10 +379,11 @@ sysctl -w vm.swappiness=60 vm.page-cluster=3
 ### 方案 B：传统磁盘 SWAP（以 2GB 为例）
 
 ```bash
-fallocate -l 2G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=progress
-chmod 600 /swapfile
-mkswap /swapfile
-swapon /swapfile
+install -m 600 /dev/null /swapfile \
+  && (fallocate -l 2G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=progress) \
+  && chmod 600 /swapfile \
+  && mkswap /swapfile \
+  && swapon /swapfile
 
 grep -qE '^/swapfile[[:space:]]' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
 
