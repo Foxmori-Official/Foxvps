@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.4 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.5 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -15,7 +15,7 @@ if [ -n "${LC_ALL:-}" ]; then
 fi
 export LC_MESSAGES=C
 
-VERSION="2.5.4"
+VERSION="2.5.5"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -518,10 +518,9 @@ extract_deb822_uris() {
     /^[[:space:]]*#/ { next }
     /^[[:space:]]*$/ { flush_uris(); next }
     /^[[:space:]]+/ {
-      if (cur_field == "uris") {
-        v = $0; sub(/^[[:space:]]+/, "", v)
-        add_uri_val(v)
-      }
+      v = $0; sub(/^[[:space:]]+/, "", v)
+      if (cur_field == "uris") add_uri_val(v)
+      else if (cur_field == "enabled" && tolower(v) ~ /^no[[:space:]]*$/) st_disabled = 1
       next
     }
     {
@@ -537,6 +536,45 @@ extract_deb822_uris() {
     }
     END { flush_uris() }
   ' "$f" 2>/dev/null || true)
+}
+
+extract_list_uris() {
+  local f="$1" only_deb="${2:-0}" line rest uri mf
+  [ -f "$f" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"
+    line="${line%$'\r'}"
+    if [ "$only_deb" -eq 1 ]; then
+      [[ "$line" =~ ^[[:space:]]*deb[[:space:]]+(.+)$ ]] || continue
+      if printf '%s\n' "$line" | grep -qE 'docker|nodesource|cloudflare|tailscale'; then
+        continue
+      fi
+    else
+      [[ "$line" =~ ^[[:space:]]*deb(-src)?[[:space:]]+(.+)$ ]] || continue
+    fi
+    if [ "$only_deb" -eq 1 ]; then
+      rest="${BASH_REMATCH[1]}"
+    else
+      rest="${BASH_REMATCH[2]}"
+    fi
+    if [[ "$rest" =~ ^\[[^]]+\][[:space:]]+(.+)$ ]]; then
+      rest="${BASH_REMATCH[1]}"
+    fi
+    rest="${rest#"${rest%%[![:space:]]*}"}"
+    uri="${rest%%[[:space:]]*}"
+    [ -n "$uri" ] || continue
+    case "$uri" in
+      mirror+file:*)
+        mf="${uri#mirror+file:}"
+        if [ -r "$mf" ]; then
+          sed -E 's/#.*$//' "$mf" 2>/dev/null | grep -oE 'https?://[^[:space:]]+' || true
+        fi
+        ;;
+      *)
+        printf '%s\n' "$uri"
+        ;;
+    esac
+  done < "$f"
 }
 
 active_apt_uris() {
@@ -555,7 +593,7 @@ active_apt_uris() {
         extract_deb822_uris "$f"
         ;;
       *)
-        grep -E '^[[:space:]]*deb(-src)?[[:space:]]' "$f" 2>/dev/null | sed -E 's/#.*$//' || true
+        extract_list_uris "$f" 0
         ;;
     esac
   done
@@ -580,18 +618,22 @@ is_known_distro_mirror_host() {
 
 is_distro_mirror_file() {
   local mf="$1" has_signed="$2" trusted_keyring="$3"
-  local url host count=0
+  local line tok host count=0
   [ -f "$mf" ] && [ -r "$mf" ] || return 1
   [ "$has_signed" -eq 1 ] && [ "$trusted_keyring" -ne 1 ] && return 1
-  while IFS= read -r url || [ -n "$url" ]; do
-    [ -n "$url" ] || continue
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    [ -n "$line" ] || continue
+    tok="${line%%[[:space:]]*}"
     count=$(( count + 1 ))
-    [[ "$url" =~ ^https?://([^/[:space:]]+)/(debian|debian-security|ubuntu|ubuntu-ports)/?$ ]] || return 1
+    [[ "$tok" =~ ^https?://([^/[:space:]]+)/(debian|debian-security|ubuntu|ubuntu-ports)/?$ ]] || return 1
     host="${BASH_REMATCH[1]}"
     if [ "$has_signed" -eq 0 ] && ! is_known_distro_mirror_host "$host"; then
       return 1
     fi
-  done < <(sed -E 's/#.*$//' "$mf" 2>/dev/null | grep -oE 'https?://[^[:space:]]+' || true)
+  done < "$mf"
   [ "$count" -ge 1 ]
 }
 
@@ -685,6 +727,7 @@ is_distro_sources_file() {
           while ((getline mline < mf) > 0) {
             sub(/#.*$/, "", mline)
             sub(/\r$/, "", mline)
+            sub(/^[[:space:]]+/, "", mline)
             mn = split(mline, marr, /[[:space:]]+/)
             if (mn < 1 || marr[1] == "") continue
             if (marr[1] !~ /^https?:\/\/[^\/[:space:]]+\/(debian|debian-security|ubuntu|ubuntu-ports)\/?$/) {
@@ -812,7 +855,7 @@ detect_apt_mirror_summary() {
         uris+=$'\n'"$(extract_deb822_uris "$f")"
         ;;
       *)
-        uris+=$'\n'"$(grep -E '^[[:space:]]*deb[[:space:]]' "$f" 2>/dev/null | sed -E 's/#.*$//' | grep -vE 'docker|nodesource|cloudflare|tailscale' || true)"
+        uris+=$'\n'"$(extract_list_uris "$f" 1)"
         ;;
     esac
   done < <(list_distro_apt_files)
@@ -864,6 +907,7 @@ take_snapshot() {
 }
 
 cleanup_snapshot_if_idle() {
+  [ "${FOXVPS_IN_ROLLBACK:-0}" -eq 1 ] && return 0
   local remaining_owned="" remaining_bak=""
   [ -d "$STATE_DIR" ] || return 0
   remaining_owned="$(find "$STATE_DIR" -maxdepth 1 -name '*.owned' -print -quit 2>/dev/null || true)"
@@ -1165,8 +1209,7 @@ cmd_auto() {
   require_confirm "确认按上述方案自动执行（全程不再重复询问）？" y "$yes"
 
   take_snapshot
-
-  _auto_run_mem() {
+  trap 'cleanup_snapshot_if_idle' EXIT
     local avail_now need_mb
     case "$mem_plan" in
       zram)
@@ -1230,6 +1273,8 @@ cmd_auto() {
     (cmd_bbr) || { warn "启用 BBR 失败，请检查内核支持"; auto_warns=$(( auto_warns + 1 )); }
   fi
 
+  trap - EXIT
+  cleanup_snapshot_if_idle
   if [ "$auto_warns" -gt 0 ]; then
     printf '\n%s=== 一键初始化已完成（有 %s 项警告，请查看上方日志）===%s\n' "$_c_yellow" "$auto_warns" "$_c_reset"
   else
@@ -1262,7 +1307,6 @@ cmd_init() {
   esac
   [[ "$tz" =~ ^[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)*$ ]] && [[ "$tz" != *..* ]] || die "时区格式无效: ${tz}"
 
-  take_snapshot
   apt_update_once
   if [ "$skip_upgrade" -eq 0 ]; then
     info "升级现有软件包（apt-get upgrade）..."
@@ -1281,6 +1325,7 @@ cmd_init() {
     apt_install sudo curl wget ca-certificates ufw
   fi
 
+  take_snapshot
   info "设置时区为 ${tz}..."
   if (command -v timedatectl >/dev/null 2>&1 && timedatectl set-timezone "$tz" 2>/dev/null); then
     mkdir -p "$STATE_DIR"; : > "$INIT_OWNED"
@@ -1304,6 +1349,7 @@ cmd_init() {
       warn "写入 /etc/hosts 失败（可能是只读或受限挂载），已跳过主机名补齐"
     fi
   fi
+  [ ! -f "$INIT_OWNED" ] && cleanup_snapshot_if_idle
 
   ok "基础环境初始化完成"
 }
@@ -1531,6 +1577,7 @@ ufw_has_blocking_rule() {
         n = split(line, t, /[[:space:]]+/)
         act = t[2]
         src = ""; dst = ""; proto = ""; port_spec = ""; app_name = ""
+        src_port_spec = ""; src_app = ""; sec = ""
         has_iface = 0; skip_rule = 0; port_tok_cnt = 0; free_tok = ""
         i = 3
         while (i <= n) {
@@ -1539,10 +1586,26 @@ ufw_has_blocking_rule() {
           if (w == "in" || w == "log" || w == "log-all") { i++; continue }
           if (w == "on") { has_iface = 1; i += 2; continue }
           if (w == "proto") { proto = (i + 1 <= n ? t[i + 1] : ""); i += 2; continue }
-          if (w == "from") { src = (i + 1 <= n ? t[i + 1] : ""); i += 2; continue }
-          if (w == "to") { dst = (i + 1 <= n ? t[i + 1] : ""); i += 2; continue }
-          if (w == "port") { port_spec = (i + 1 <= n ? t[i + 1] : ""); port_tok_cnt++; i += 2; continue }
-          if (w == "app") { app_name = (i + 1 <= n ? t[i + 1] : ""); port_tok_cnt++; i += 2; continue }
+          if (w == "from") { sec = "from"; src = (i + 1 <= n ? t[i + 1] : ""); i += 2; continue }
+          if (w == "to") { sec = "to"; dst = (i + 1 <= n ? t[i + 1] : ""); i += 2; continue }
+          if (w == "port") {
+            if (sec == "from") {
+              src_port_spec = (i + 1 <= n ? t[i + 1] : "")
+            } else {
+              port_spec = (i + 1 <= n ? t[i + 1] : "")
+              port_tok_cnt++
+            }
+            i += 2; continue
+          }
+          if (w == "app") {
+            if (sec == "from") {
+              src_app = (i + 1 <= n ? t[i + 1] : "")
+            } else {
+              app_name = (i + 1 <= n ? t[i + 1] : "")
+              port_tok_cnt++
+            }
+            i += 2; continue
+          }
           free_tok = (free_tok == "" ? w : free_tok " " w)
           port_tok_cnt++
           i++
@@ -1570,7 +1633,7 @@ ufw_has_blocking_rule() {
             port_hit = port_matches_spec(clean_ft, p)
           }
         }
-        allow_ok = (!has_iface && src_is_any && dst_is_any) ? 1 : 0
+        allow_ok = (!has_iface && src_is_any && dst_is_any && src_port_spec == "" && src_app == "") ? 1 : 0
         src_out = src_is_any ? "any" : src
         if (applies_v4) emit_fam("v4", act, allow_ok, port_hit, src_out)
         if (applies_v6) emit_fam("v6", act, allow_ok, port_hit, src_out)
@@ -1696,8 +1759,13 @@ cmd_ufw() {
     esac
   done
 
+  if [ -n "$extra_ports" ]; then
+    case "$extra_ports" in
+      *$'\n'*|*$'\r'*) die "--ports 不能包含换行符" ;;
+    esac
+  fi
+
   command -v ufw >/dev/null 2>&1 || apt_install ufw
-  take_snapshot
 
   local was_active=0
   ufw_is_active && was_active=1
@@ -1713,6 +1781,7 @@ cmd_ufw() {
   fi
 
   require_confirm "将先放行 SSH 端口 (${ssh_ports}) 再启用 UFW，是否继续？" y "$yes"
+  take_snapshot
 
   for p in $ssh_ports; do
     if is_valid_port "$p"; then
@@ -1737,9 +1806,6 @@ cmd_ufw() {
   fi
 
   if [ -n "$extra_ports" ]; then
-    case "$extra_ports" in
-      *$'\n'*|*$'\r'*) die "--ports 不能包含换行符" ;;
-    esac
     local -a port_list=()
     local IFS=','
     read -r -a port_list <<< "$extra_ports"
@@ -1759,7 +1825,10 @@ cmd_ufw() {
     done
   fi
 
-  ufw --force enable >/dev/null || die "UFW 启用失败"
+  if ! ufw --force enable >/dev/null; then
+    [ "$was_active" -eq 0 ] && cleanup_snapshot_if_idle
+    die "UFW 启用失败"
+  fi
   if [ "$was_active" -eq 0 ]; then
     mkdir -p "$STATE_DIR"; : > "$UFW_OWNED"
   fi
@@ -2086,10 +2155,16 @@ cmd_ssh_port() {
   [ "$had_leg_sock" -eq 1 ] && rm -f "$SSH_SOCKET_DROPIN_LEGACY"
   if [ "$need_sock_dropin" -eq 1 ]; then
     mkdir -p "$(dirname "$SSH_SOCKET_DROPIN")"
-    local sock_cur cur_bv6="" sock_has_any_dual=0 sock_has_v4_wild=0 sock_has_v6_only_wild=0 sock_ips="" sline stok ip_part
+    local sock_cur cur_bv6="" sys_v6only="0" v6_is_only=0
+    local sock_has_any_dual=0 sock_has_v4_wild=0 sock_has_v6_only_wild=0
+    local sock_v4_ips="" sock_v6_ips="" sline stok ip_part
     local -a sock_toks=()
     sock_cur="$(LC_ALL=C systemctl show -p Listen --value ssh.socket 2>/dev/null || true)"
     cur_bv6="$(LC_ALL=C systemctl show -p BindIPv6Only --value ssh.socket 2>/dev/null || true)"
+    [ -r /proc/sys/net/ipv6/bindv6only ] && sys_v6only="$(tr -d '[:space:]' < /proc/sys/net/ipv6/bindv6only 2>/dev/null || echo 0)"
+    if [ "$cur_bv6" = "ipv6-only" ] || { [ "$cur_bv6" != "both" ] && [ "$sys_v6only" = "1" ]; }; then
+      v6_is_only=1
+    fi
     while IFS= read -r sline || [ -n "$sline" ]; do
       [ -n "$sline" ] || continue
       read -r -a sock_toks <<< "$sline"
@@ -2100,51 +2175,57 @@ cmd_ssh_port() {
         elif [[ "$stok" =~ ^0\.0\.0\.0:[0-9]+$ ]]; then
           sock_has_v4_wild=1
         elif [[ "$stok" =~ ^\[::\]:[0-9]+$ ]]; then
-          if [ "$cur_bv6" = "ipv6-only" ]; then
+          if [ "$v6_is_only" -eq 1 ]; then
             sock_has_v6_only_wild=1
           else
             sock_has_any_dual=1
           fi
-        elif [[ "$stok" =~ ^(.+):[0-9]+$ ]]; then
+        elif [[ "$stok" =~ ^(\[.+\]):[0-9]+$ ]]; then
           ip_part="${BASH_REMATCH[1]}"
-          sock_ips+="${ip_part}"$'\n'
+          sock_v6_ips+="${ip_part}"$'\n'
+        elif [[ "$stok" =~ ^([^:]+):[0-9]+$ ]]; then
+          ip_part="${BASH_REMATCH[1]}"
+          sock_v4_ips+="${ip_part}"$'\n'
         fi
       done
     done <<< "$sock_cur"
-    if [ "$sock_has_v4_wild" -eq 1 ] && [ "$sock_has_any_dual" -eq 0 ] && [ "$sock_has_v6_only_wild" -eq 0 ] && [ -z "$sock_ips" ]; then
-      cat > "$SSH_SOCKET_DROPIN" << EOF
-[Socket]
-ListenStream=
-ListenStream=0.0.0.0:${port}
-EOF
-    elif [ "$sock_has_v6_only_wild" -eq 1 ] && [ "$sock_has_any_dual" -eq 0 ] && [ "$sock_has_v4_wild" -eq 0 ] && [ -z "$sock_ips" ]; then
-      cat > "$SSH_SOCKET_DROPIN" << EOF
-[Socket]
-BindIPv6Only=ipv6-only
-ListenStream=
-ListenStream=[::]:${port}
-EOF
-    elif [ "$sock_has_any_dual" -eq 0 ] && [ "$sock_has_v4_wild" -eq 0 ] && [ "$sock_has_v6_only_wild" -eq 0 ] && [ -n "$sock_ips" ]; then
-      {
-        printf '[Socket]\n'
-        printf 'ListenStream=\n'
-        while IFS= read -r ip_part; do
-          [ -n "$ip_part" ] && printf 'ListenStream=%s:%s\n' "$ip_part" "$port"
-        done < <(printf '%s' "$sock_ips" | awk '!seen[$0]++')
-      } > "$SSH_SOCKET_DROPIN"
-    elif [ -d /proc/sys/net/ipv6 ]; then
-      cat > "$SSH_SOCKET_DROPIN" << EOF
+    if [ "$sock_has_any_dual" -eq 1 ] || { [ "$sock_has_v4_wild" -eq 0 ] && [ "$sock_has_v6_only_wild" -eq 0 ] && [ -z "$sock_v4_ips" ] && [ -z "$sock_v6_ips" ]; }; then
+      if [ -d /proc/sys/net/ipv6 ]; then
+        cat > "$SSH_SOCKET_DROPIN" << EOF
 [Socket]
 BindIPv6Only=both
 ListenStream=
 ListenStream=${port}
 EOF
-    else
-      cat > "$SSH_SOCKET_DROPIN" << EOF
+      else
+        cat > "$SSH_SOCKET_DROPIN" << EOF
 [Socket]
 ListenStream=
 ListenStream=0.0.0.0:${port}
 EOF
+      fi
+    else
+      {
+        printf '[Socket]\n'
+        if [ "$sock_has_v6_only_wild" -eq 1 ]; then
+          printf 'BindIPv6Only=ipv6-only\n'
+        fi
+        printf 'ListenStream=\n'
+        if [ "$sock_has_v4_wild" -eq 1 ]; then
+          printf 'ListenStream=0.0.0.0:%s\n' "$port"
+        elif [ -n "$sock_v4_ips" ]; then
+          while IFS= read -r ip_part; do
+            [ -n "$ip_part" ] && printf 'ListenStream=%s:%s\n' "$ip_part" "$port"
+          done < <(printf '%s' "$sock_v4_ips" | awk '!seen[$0]++')
+        fi
+        if [ "$sock_has_v6_only_wild" -eq 1 ]; then
+          printf 'ListenStream=[::]:%s\n' "$port"
+        elif [ -n "$sock_v6_ips" ]; then
+          while IFS= read -r ip_part; do
+            [ -n "$ip_part" ] && printf 'ListenStream=%s:%s\n' "$ip_part" "$port"
+          done < <(printf '%s' "$sock_v6_ips" | awk '!seen[$0]++')
+        fi
+      } > "$SSH_SOCKET_DROPIN"
     fi
   elif [ "$had_sock" -eq 1 ]; then
     rm -f "$SSH_SOCKET_DROPIN"
@@ -3005,10 +3086,11 @@ cmd_zram() {
     zram_size_expr="$(( 10#$size_arg ))"
   fi
 
-  need_apt; take_snapshot
+  need_apt
   if [ "$(dpkg-query -W -f='${Status}' systemd-zram-generator 2>/dev/null || true)" != "install ok installed" ]; then
     apt_install systemd-zram-generator
   fi
+  take_snapshot
 
   local was_zram_owned=0 created_zram_bak=0 zram_prev_tmp="" zram_mutated=0
   local had_prev_zram_conf=0 had_prev_mem_conf=0
@@ -3849,11 +3931,11 @@ cmd_mirror() {
   fi
   label="$(mirror_label "$target")"
   case "$target" in
-    official) mirror_host_pat='deb\.debian\.org|archive\.ubuntu\.com|security\.ubuntu\.com|ports\.ubuntu\.com' ;;
-    aliyun)   mirror_host_pat='mirrors\.aliyun\.com' ;;
-    tuna)     mirror_host_pat='mirrors\.tuna\.tsinghua\.edu\.cn' ;;
-    ustc)     mirror_host_pat='mirrors\.ustc\.edu\.cn' ;;
-    tencent)  mirror_host_pat='mirrors\.cloud\.tencent\.com' ;;
+    official) mirror_host_pat='(deb\.debian\.org|archive\.ubuntu\.com|security\.ubuntu\.com|ports\.ubuntu\.com)/(debian|debian-security|ubuntu|ubuntu-ports)/' ;;
+    aliyun)   mirror_host_pat='mirrors\.aliyun\.com/(debian|debian-security|ubuntu|ubuntu-ports)/' ;;
+    tuna)     mirror_host_pat='mirrors\.tuna\.tsinghua\.edu\.cn/(debian|debian-security|ubuntu|ubuntu-ports)/' ;;
+    ustc)     mirror_host_pat='mirrors\.ustc\.edu\.cn/(debian|debian-security|ubuntu|ubuntu-ports)/' ;;
+    tencent)  mirror_host_pat='mirrors\.cloud\.tencent\.com/(debian|debian-security|ubuntu|ubuntu-ports)/' ;;
   esac
 
   require_confirm "将系统软件源切换为 ${label}（${scheme}，保留第三方源如 docker.sources），是否继续？" y "$yes"
@@ -3961,7 +4043,7 @@ cmd_rollback() {
   [ -f "$INIT_OWNED" ] && touched_init=1
 
   if [ -f "$ZRAM_OWNED" ] || [ -f "$ZRAM_BACKUP" ]; then
-    (cmd_zram --off) || warn "关闭 ZRAM 时出现警告，继续回滚其余项"
+    (FOXVPS_IN_ROLLBACK=1 cmd_zram --off) || warn "关闭 ZRAM 时出现警告，继续回滚其余项"
   else
     [ -f "$ZRAM_CONF" ] && info "检测到无托管标记的 ${ZRAM_CONF}（可能为手动配置），未自动删除"
     if [ -f "$SYSCTL_MEM" ] && [ "$keep_swap_sysctl" -eq 0 ] && [ "$touched_mem" -eq 0 ]; then
@@ -3970,7 +4052,7 @@ cmd_rollback() {
   fi
 
   if [ "$purge_swap" -eq 1 ] && [ -f "$SWAP_OWNED" ]; then
-    (cmd_swap --off) || warn "关闭 Swap 时出现警告，继续回滚其余项"
+    (FOXVPS_IN_ROLLBACK=1 cmd_swap --off) || warn "关闭 Swap 时出现警告，继续回滚其余项"
   elif [ -f "$SWAP_OWNED" ]; then
     info "已保留 Foxvps 创建的 /swapfile（如需一并删除请加 --purge-swap）"
   fi
