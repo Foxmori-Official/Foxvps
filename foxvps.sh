@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.6 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.7 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -15,7 +15,7 @@ if [ -n "${LC_ALL:-}" ]; then
 fi
 export LC_MESSAGES=C
 
-VERSION="2.5.6"
+VERSION="2.5.7"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -29,8 +29,10 @@ LOCK_HELD=0
 
 # 托管配置文件路径（99-zz- 晚于 Debian 12 的 99-sysctl.conf；00- 早于 50-cloud-init.conf；zz- 晚于 addresses.conf/override.conf）
 SYSCTL_BBR="/etc/sysctl.d/99-zz-foxvps-bbr.conf"
+SYSCTL_BBR_BACKUP="${BACKUP_DIR}/99-zz-foxvps-bbr.orig"
 SYSCTL_TCP="/etc/sysctl.d/99-zz-foxvps-tcp.conf"
 SYSCTL_MEM="/etc/sysctl.d/99-zz-foxvps-memory.conf"
+SYSCTL_MEM_BACKUP="${BACKUP_DIR}/99-zz-foxvps-memory.orig"
 ZRAM_CONF="/etc/systemd/zram-generator.conf"
 ZRAM_BACKUP="${BACKUP_DIR}/zram-generator.conf.orig"
 JOURNAL_CONF="/etc/systemd/journald.conf.d/99-foxvps.conf"
@@ -720,11 +722,6 @@ is_distro_apt_line() {
 
 is_distro_sources_file() {
   local f="$1" os_id="$2" codename="$3"
-  local base
-  base="$(basename "$f")"
-  case "$base" in
-    debian.sources|ubuntu.sources) return 0 ;;
-  esac
   case "$f" in
     *.sources)
       LC_ALL=C awk -v os_id="$os_id" -v codename="$codename" '
@@ -857,6 +854,133 @@ is_distro_sources_file() {
       ;;
   esac
   return 1
+}
+
+_extract_nondistro_deb822_stanzas() {
+  local f="$1" os_id="$2" codename="$3"
+  [ -f "$f" ] || return 0
+  LC_ALL=C awk -v os_id="$os_id" -v codename="$codename" '
+    function is_known_host(h) {
+      h = tolower(h)
+      if (h ~ /^(deb|security|archive|cdn-fastly\.deb|cdn-aws\.deb|ftp\.[a-z0-9-]+)\.debian\.org$/) return 1
+      if (h ~ /^([a-z0-9-]+\.)*(archive|security|ports|changelogs)\.ubuntu\.com$/) return 1
+      if (h ~ /^(mirrors?|repo|deb)\.(aliyun\.com|aliyuncs\.com|cloud\.aliyuncs\.com|tuna\.tsinghua\.edu\.cn|ustc\.edu\.cn|cloud\.tencent\.com|tencentyun\.com|huaweicloud\.com|myhuaweicloud\.com|163\.com|bfsu\.edu\.cn|sjtu\.edu\.cn|zju\.edu\.cn|nju\.edu\.cn|pku\.edu\.cn|lzu\.edu\.cn|iscas\.ac\.cn|volces\.com|jdcloud\.com|ucloud\.cn|ksyun\.com|hetzner\.(com|de)|digitalocean\.com|linode\.com|vultr\.com|ovh\.(net|com)|scaleway\.com|leaseweb\.(net|com)|xtom\.(com|jp|de|hk|nl|us)|edge\.kernel\.org|rackspace\.com|yandex\.ru|cloudfront\.net|fastly\.net)$/) return 1
+      if (h ~ /^[a-z0-9-]+\.mirrors?\.(ovh\.(net|com)|hetzner\.(com|de)|digitalocean\.com|linode\.com|vultr\.com|scaleway\.com|leaseweb\.(net|com)|aliyun\.com|aliyuncs\.com|tencent\.com|tencentyun\.com|huaweicloud\.com|myhuaweicloud\.com)$/) return 1
+      return 0
+    }
+    function reset_stanza() {
+      st_uri_cnt = 0; st_host_cnt = 0; st_suite_match = 0; st_suite_bad = 0; st_third_party = 0; st_has_signed = 0; st_trusted_signed = 0; st_disabled = 0; cur_field = ""; st_line_cnt = 0
+    }
+    function flush_stanza(    i, st_bad) {
+      st_bad = 0
+      if (st_third_party) st_bad = 1
+      if (!st_disabled && st_uri_cnt > 0) {
+        if (st_suite_bad) st_bad = 1
+        if (codename != "" && !st_suite_match) st_bad = 1
+        if (st_has_signed && !st_trusted_signed) st_bad = 1
+        if (!st_has_signed) {
+          for (i = 1; i <= st_host_cnt; i++) {
+            if (!is_known_host(st_hosts[i])) st_bad = 1
+          }
+        }
+      }
+      if (st_bad && st_uri_cnt > 0) {
+        if (out_cnt > 0) print ""
+        for (i = 1; i <= st_line_cnt; i++) print st_lines[i]
+        out_cnt++
+      }
+      reset_stanza()
+    }
+    function check_mirror_file(mf,    mline, mn, marr, m_cnt, h) {
+      m_cnt = 0
+      while ((getline mline < mf) > 0) {
+        sub(/#.*$/, "", mline)
+        sub(/\r$/, "", mline)
+        sub(/^[[:space:]]+/, "", mline)
+        mn = split(mline, marr, /[[:space:]]+/)
+        if (mn < 1 || marr[1] == "") continue
+        if (marr[1] !~ /^https?:\/\/[^\/[:space:]]+\/(debian|debian-security|ubuntu|ubuntu-ports)\/?$/) {
+          st_third_party = 1
+          continue
+        }
+        m_cnt++
+        h = marr[1]; sub(/^https?:\/\//, "", h); sub(/\/.*/, "", h)
+        st_host_cnt++; st_hosts[st_host_cnt] = h
+      }
+      close(mf)
+      if (m_cnt == 0) st_third_party = 1
+    }
+    function check_field(field, val,    n, arr, i, h) {
+      if (field == "enabled") {
+        if (tolower(val) ~ /^(no|false|off|disable|without|0)[[:space:]]*$/) st_disabled = 1
+      } else if (field == "uris") {
+        n = split(val, arr, /[[:space:]]+/)
+        for (i = 1; i <= n; i++) {
+          if (arr[i] == "") continue
+          st_uri_cnt++
+          if (arr[i] ~ /^mirror\+file:/) {
+            check_mirror_file(substr(arr[i], 13))
+            continue
+          }
+          if (arr[i] !~ /^https?:\/\/[^\/[:space:]]+\/(debian|debian-security|ubuntu|ubuntu-ports)\/?$/) { st_third_party = 1; continue }
+          h = arr[i]; sub(/^https?:\/\//, "", h); sub(/\/.*/, "", h)
+          st_host_cnt++; st_hosts[st_host_cnt] = h
+        }
+      } else if (field == "signed-by") {
+        st_has_signed = 1
+        if (val == "") return
+        if (val ~ /^\/(usr\/share\/keyrings|etc\/apt\/trusted\.gpg\.d)\/(debian-archive-keyring\.(gpg|pgp)|ubuntu-archive-keyring\.gpg)[[:space:]]*$/) st_trusted_signed = 1
+        else st_third_party = 1
+      } else if (field == "suites") {
+        n = split(val, arr, /[[:space:]]+/)
+        for (i = 1; i <= n; i++) {
+          if (arr[i] == "") continue
+          if (codename != "") {
+            if (arr[i] ~ ("^" codename "(-(updates|backports|backports-sloppy|security|proposed|proposed-updates))?$")) st_suite_match = 1
+            else st_suite_bad = 1
+          } else {
+            st_suite_match = 1
+          }
+        }
+      } else if (field == "components") {
+        n = split(val, arr, /[[:space:]]+/)
+        for (i = 1; i <= n; i++) {
+          if (arr[i] == "") continue
+          if (os_id == "debian" && arr[i] !~ /^(main|contrib|non-free|non-free-firmware)$/) st_third_party = 1
+          else if (os_id == "ubuntu" && arr[i] !~ /^(main|restricted|universe|multiverse)$/) st_third_party = 1
+        }
+      }
+    }
+    BEGIN {
+      out_cnt = 0; reset_stanza()
+    }
+    /^[[:space:]]*$/ { flush_stanza(); next }
+    {
+      st_line_cnt++; st_lines[st_line_cnt] = $0
+    }
+    /^[[:space:]]*#/ { next }
+    /^[[:space:]]+/ {
+      if (cur_field != "") {
+        val = $0; sub(/^[[:space:]]+/, "", val)
+        check_field(cur_field, val)
+      }
+      next
+    }
+    {
+      if ($0 ~ /^[A-Za-z][A-Za-z0-9-]*:[[:space:]]*/) {
+        colon = index($0, ":")
+        cur_field = tolower(substr($0, 1, colon - 1))
+        val = substr($0, colon + 1)
+        sub(/^[[:space:]]+/, "", val)
+        check_field(cur_field, val)
+      } else {
+        cur_field = ""
+      }
+    }
+    END {
+      flush_stanza()
+    }
+  ' "$f" 2>/dev/null
 }
 
 list_distro_apt_files() {
@@ -1444,7 +1568,7 @@ EOF
 
 # ── 5. ufw ──────────────────────────────────────────────────────────────────
 ufw_ipv6_enabled() {
-  ! grep -qiE '^[[:space:]]*IPV6[[:space:]]*=[[:space:]]*no([[:space:]]|$)' /etc/default/ufw 2>/dev/null \
+  ! LC_ALL=C grep -qiE '^[[:space:]]*IPV6[[:space:]]*=[[:space:]]*no([[:space:]]|$)' /etc/default/ufw 2>/dev/null \
     && [ -d /proc/sys/net/ipv6 ]
 }
 
@@ -1462,11 +1586,13 @@ ufw_src_matches_ip() {
 import ipaddress, sys
 try:
     raw_addr = ipaddress.ip_address(sys.argv[1])
-    addr = raw_addr.ipv4_mapped or raw_addr
+    addr = getattr(raw_addr, "ipv4_mapped", None) or raw_addr
     net = ipaddress.ip_network(sys.argv[2], strict=False)
-except Exception:
+except (ValueError, TypeError):
     sys.exit(2)
 hit = (addr.version == net.version and addr in net) or (raw_addr.version == net.version and raw_addr in net)
+if not hit and addr.version == 4 and net.version == 6 and net.prefixlen >= 96 and net.network_address.ipv4_mapped is not None:
+    hit = (ipaddress.IPv6Address("::ffff:" + str(addr)) in net)
 sys.exit(0 if hit else 1)
 ' "$cip" "$rsrc" >/dev/null 2>&1 || rc=$?
     case "$rc" in
@@ -1478,9 +1604,8 @@ sys.exit(0 if hit else 1)
   [[ "$rsrc" == */* ]] || [[ "$rsrc" == *:* ]]
 }
 
-ufw_has_blocking_rule() {
-  local port="$1" family="${2:-any}" cip="" events="" rfam ract rsrc
-  local v4_allowed=0 v4_blocked=0 v6_allowed=0 v6_blocked=0
+_ufw_first_blocking_num() {
+  local port="$1" family="${2:-v4}" cip="" events="" rnum ract rsrc
   if [ -n "${SSH_CONNECTION:-}" ]; then
     local conn_ip
     conn_ip="$(normalize_client_ip "${SSH_CONNECTION%% *}")"
@@ -1488,90 +1613,123 @@ ufw_has_blocking_rule() {
       cip="$conn_ip"
     fi
   fi
+  events="$(LC_ALL=C ufw status numbered 2>/dev/null | LC_ALL=C awk -v p="$port" -v fam="$family" '
+    function trim(s) {
+      sub(/^[[:space:]]+/, "", s)
+      sub(/[[:space:]]+$/, "", s)
+      return s
+    }
+    function port_matches_spec(to_s, tp,    tl, n, dt, spec, k, parts, rng) {
+      tl = tolower(trim(to_s))
+      if (tl == "" || tl == "anywhere" || tl == "any") return 1
+      if (tp == 22 && (tl == "ssh" || tl == "openssh")) return 1
+      n = split(tl, dt, /[[:space:]]+/)
+      if (n >= 2) {
+        spec = dt[n]
+      } else {
+        spec = dt[1]
+      }
+      if (spec == "anywhere" || spec == "any") return 1
+      if (spec ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 0
+      if (spec ~ /\./ || (spec ~ /:/ && spec !~ /^[0-9]+:[0-9]+(\/tcp)?$/)) {
+        if (n == 1) return 1
+      }
+      sub(/\/tcp$/, "", spec)
+      if (spec == "" || spec == "anywhere" || spec == "any") return 1
+      if (tp == 22 && (spec == "ssh" || spec == "openssh")) return 1
+      n = split(spec, parts, ",")
+      for (k = 1; k <= n; k++) {
+        if (parts[k] ~ /^[0-9]+$/ && (parts[k] + 0) == (tp + 0)) return 1
+        if (tp == 22 && parts[k] == "ssh") return 1
+        if (parts[k] ~ /^[0-9]+:[0-9]+$/) {
+          split(parts[k], rng, ":")
+          if ((rng[1] + 0) <= (tp + 0) && (tp + 0) <= (rng[2] + 0)) return 1
+        }
+      }
+      return 0
+    }
+    function is_exact_allow_to(to_s, tp,    tl) {
+      tl = tolower(trim(to_s))
+      if (tl == "anywhere" || tl == "anywhere/tcp") return 1
+      if (tl == tp || tl == (tp "/tcp")) return 1
+      if (tp == 22 && (tl == "ssh" || tl == "ssh/tcp" || tl == "openssh" || tl == "openssh/tcp")) return 1
+      return 0
+    }
+    {
+      if (!match($0, /^\[[[:space:]]*[0-9]+\]/)) next
+      rnum = substr($0, 2, RLENGTH - 2)
+      gsub(/[[:space:]]/, "", rnum)
+      line = substr($0, RLENGTH + 1)
+      if (tolower(line) ~ /#[[:space:]]*by[[:space:]]+fail2ban/) next
+      sub(/[[:space:]]*#.*$/, "", line)
+      line = trim(line)
+      if (line == "") next
+      rfam = (line ~ /\(v6\)/) ? "v6" : "v4"
+      if (rfam != fam) next
+      if (!match(line, /[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+/)) next
+      to_part = substr(line, 1, RSTART - 1)
+      act_str = trim(substr(line, RSTART, RLENGTH))
+      from_part = substr(line, RSTART + RLENGTH)
+      if (act_str ~ /(OUT|FWD)$/) next
+      act = act_str
+      sub(/[[:space:]].*$/, "", act)
+      to_has_iface = (to_part ~ /[[:space:]]+on[[:space:]]+/) ? 1 : 0
+      from_has_iface = (from_part ~ /[[:space:]]+on[[:space:]]+/) ? 1 : 0
+      gsub(/\(v6\)/, "", to_part)
+      sub(/[[:space:]]+on[[:space:]]+[^[:space:]]+/, "", to_part)
+      to_part = trim(to_part)
+      gsub(/\(v6\)/, "", from_part)
+      sub(/[[:space:]]+on[[:space:]]+[^[:space:]]+/, "", from_part)
+      from_part = trim(from_part)
+      from_tok = from_part
+      sub(/[[:space:]].*$/, "", from_tok)
+      from_l = tolower(from_tok)
+      from_is_any = (from_l == "anywhere" || from_l == "0.0.0.0/0" || from_l == "::/0")
+      if (act == "ALLOW") {
+        if (!to_has_iface && !from_has_iface && from_is_any && is_exact_allow_to(to_part, p)) {
+          print rnum "|ALLOW|any"
+        }
+      } else if (act == "DENY" || act == "REJECT") {
+        if (port_matches_spec(to_part, p)) {
+          print rnum "|DENY|" (from_is_any ? "any" : from_tok)
+        }
+      }
+    }
+  ')"
+  [ -n "$events" ] || return 1
+  while IFS='|' read -r rnum ract rsrc; do
+    [ -n "$rnum" ] || continue
+    if [ "$ract" = "ALLOW" ]; then
+      return 1
+    elif [ "$ract" = "DENY" ]; then
+      if ufw_src_matches_ip "$cip" "$rsrc"; then
+        printf '%s\n' "$rnum"
+        return 0
+      fi
+    fi
+  done <<< "$events"
+  return 1
+}
+
+ufw_has_blocking_rule() {
+  local port="$1" family="${2:-any}" cip="" events="" rfam ract rsrc
+  local v4_allowed=0 v4_blocked=0 v6_allowed=0 v6_blocked=0
   if ufw_is_active; then
-    events="$(LC_ALL=C ufw status 2>/dev/null | LC_ALL=C awk -v p="$port" -v fam="$family" '
-      function trim(s) {
-        sub(/^[[:space:]]+/, "", s)
-        sub(/[[:space:]]+$/, "", s)
-        return s
-      }
-      function port_matches_spec(to_s, tp,    tl, n, dt, spec, k, parts, rng) {
-        tl = tolower(trim(to_s))
-        if (tl == "" || tl == "anywhere" || tl == "any") return 1
-        if (tp == 22 && (tl == "ssh" || tl == "openssh")) return 1
-        n = split(tl, dt, /[[:space:]]+/)
-        if (n >= 2) {
-          spec = dt[n]
-        } else {
-          spec = dt[1]
-        }
-        if (spec == "anywhere" || spec == "any") return 1
-        if (spec ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 0
-        if (spec ~ /\./ || (spec ~ /:/ && spec !~ /^[0-9]+:[0-9]+(\/tcp)?$/)) {
-          if (n == 1) return 1
-        }
-        sub(/\/tcp$/, "", spec)
-        if (spec == "" || spec == "anywhere" || spec == "any") return 1
-        if (tp == 22 && (spec == "ssh" || spec == "openssh")) return 1
-        n = split(spec, parts, ",")
-        for (k = 1; k <= n; k++) {
-          if (parts[k] ~ /^[0-9]+$/ && (parts[k] + 0) == (tp + 0)) return 1
-          if (tp == 22 && parts[k] == "ssh") return 1
-          if (parts[k] ~ /^[0-9]+:[0-9]+$/) {
-            split(parts[k], rng, ":")
-            if ((rng[1] + 0) <= (tp + 0) && (tp + 0) <= (rng[2] + 0)) return 1
-          }
-        }
-        return 0
-      }
-      function is_exact_allow_to(to_s, tp,    tl) {
-        tl = tolower(trim(to_s))
-        if (tl == "anywhere" || tl == "anywhere/tcp") return 1
-        if (tl == tp || tl == (tp "/tcp")) return 1
-        if (tp == 22 && (tl == "ssh" || tl == "ssh/tcp" || tl == "openssh" || tl == "openssh/tcp")) return 1
-        return 0
-      }
-      /^--/ { in_rules = 1; next }
-      !in_rules { next }
-      {
-        if (tolower($0) ~ /#[[:space:]]*by[[:space:]]+fail2ban/) next
-        line = $0
-        sub(/[[:space:]]*#.*$/, "", line)
-        if (trim(line) == "") next
-        rfam = (line ~ /\(v6\)/) ? "v6" : "v4"
-        if (fam != "any" && rfam != fam) next
-        if (!match(line, /[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+/)) next
-        to_part = substr(line, 1, RSTART - 1)
-        act_str = trim(substr(line, RSTART, RLENGTH))
-        from_part = substr(line, RSTART + RLENGTH)
-        if (act_str ~ /(OUT|FWD)$/) next
-        act = act_str
-        sub(/[[:space:]].*$/, "", act)
-        to_has_iface = (to_part ~ /[[:space:]]+on[[:space:]]+/) ? 1 : 0
-        from_has_iface = (from_part ~ /[[:space:]]+on[[:space:]]+/) ? 1 : 0
-        gsub(/\(v6\)/, "", to_part)
-        sub(/[[:space:]]+on[[:space:]]+[^[:space:]]+/, "", to_part)
-        to_part = trim(to_part)
-        gsub(/\(v6\)/, "", from_part)
-        sub(/[[:space:]]+on[[:space:]]+[^[:space:]]+/, "", from_part)
-        from_part = trim(from_part)
-        from_tok = from_part
-        sub(/[[:space:]].*$/, "", from_tok)
-        from_l = tolower(from_tok)
-        from_is_any = (from_l == "anywhere" || from_l == "0.0.0.0/0" || from_l == "::/0")
-        if (act == "ALLOW") {
-          if (!to_has_iface && !from_has_iface && from_is_any && is_exact_allow_to(to_part, p)) {
-            print rfam "|ALLOW|any"
-          }
-        } else if (act == "DENY" || act == "REJECT") {
-          if (port_matches_spec(to_part, p)) {
-            print rfam "|DENY|" (from_is_any ? "any" : from_tok)
-          }
-        }
-      }
-    ')"
-  else
-    events="$(LC_ALL=C ufw show added 2>/dev/null | LC_ALL=C awk -v p="$port" -v fam="$family" '
+    case "$family" in
+      v4) [ -n "$(_ufw_first_blocking_num "$port" v4)" ] ;;
+      v6) [ -n "$(_ufw_first_blocking_num "$port" v6)" ] ;;
+      *)  [ -n "$(_ufw_first_blocking_num "$port" v4)" ] || [ -n "$(_ufw_first_blocking_num "$port" v6)" ] ;;
+    esac
+    return $?
+  fi
+  if [ -n "${SSH_CONNECTION:-}" ]; then
+    local conn_ip
+    conn_ip="$(normalize_client_ip "${SSH_CONNECTION%% *}")"
+    if [[ "$conn_ip" =~ ^[0-9.]+$ ]] || [[ "$conn_ip" =~ ^[0-9A-Fa-f:]+$ ]]; then
+      cip="$conn_ip"
+    fi
+  fi
+  events="$(LC_ALL=C ufw show added 2>/dev/null | LC_ALL=C awk -v p="$port" -v fam="$family" '
       function trim(s) {
         sub(/^[[:space:]]+/, "", s)
         sub(/[[:space:]]+$/, "", s)
@@ -1678,7 +1836,6 @@ ufw_has_blocking_rule() {
         if (applies_v6) emit_fam("v6", act, allow_ok, port_hit, src_out)
       }
     ')"
-  fi
 
   [ -n "$events" ] || return 1
   while IFS='|' read -r rfam ract rsrc; do
@@ -1707,25 +1864,8 @@ ufw_has_blocking_rule() {
   esac
 }
 
-_ufw_first_v6_num() {
-  LC_ALL=C ufw status numbered 2>/dev/null | awk '
-    {
-      line = $0
-      if (line !~ /^\[[[:space:]]*[0-9]+\]/) next
-      sub(/[[:space:]]*#.*$/, "", line)
-      if (line ~ /\(v6\)/) {
-        match(line, /\[[[:space:]]*[0-9]+\]/)
-        s = substr(line, RSTART + 1, RLENGTH - 2)
-        gsub(/[[:space:]]/, "", s)
-        print s
-        exit
-      }
-    }
-  '
-}
-
 ufw_allow_ssh_port() {
-  local port="$1" scope="${2:-both}" need_v4_pre=0 need_v6_pre=0 first_v6=""
+  local port="$1" scope="${2:-both}" need_v4_pre=0 need_v6_pre=0 blk_v4="" blk_v6=""
   if [ "$scope" != "v6" ]; then
     ufw_has_blocking_rule "$port" v4 && need_v4_pre=1
   fi
@@ -1739,15 +1879,28 @@ ufw_allow_ssh_port() {
 
   if [ "$scope" != "v6" ]; then
     if [ "$need_v4_pre" -eq 1 ]; then
-      ufw prepend allow proto tcp from 0.0.0.0/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 \
-        || ufw insert 1 allow proto tcp from 0.0.0.0/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 \
-        || return 1
-      if ufw_has_blocking_rule "$port" v4; then
-        ufw delete allow proto tcp from 0.0.0.0/0 to any port "$port" >/dev/null 2>&1 || true
+      if ufw_is_active; then
+        blk_v4="$(_ufw_first_blocking_num "$port" v4)"
+        [[ "$blk_v4" =~ ^[1-9][0-9]*$ ]] || return 1
+        ufw insert "$blk_v4" allow proto tcp from 0.0.0.0/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
+        if ufw_has_blocking_rule "$port" v4; then
+          ufw delete allow proto tcp from 0.0.0.0/0 to any port "$port" >/dev/null 2>&1 || true
+          blk_v4="$(_ufw_first_blocking_num "$port" v4)"
+          [[ "$blk_v4" =~ ^[1-9][0-9]*$ ]] || return 1
+          ufw insert "$blk_v4" allow proto tcp from 0.0.0.0/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
+          ufw_has_blocking_rule "$port" v4 && return 1
+        fi
+      else
         ufw prepend allow proto tcp from 0.0.0.0/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 \
           || ufw insert 1 allow proto tcp from 0.0.0.0/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 \
           || return 1
-        ufw_has_blocking_rule "$port" v4 && return 1
+        if ufw_has_blocking_rule "$port" v4; then
+          ufw delete allow proto tcp from 0.0.0.0/0 to any port "$port" >/dev/null 2>&1 || true
+          ufw prepend allow proto tcp from 0.0.0.0/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 \
+            || ufw insert 1 allow proto tcp from 0.0.0.0/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 \
+            || return 1
+          ufw_has_blocking_rule "$port" v4 && return 1
+        fi
       fi
     else
       ufw allow proto tcp from 0.0.0.0/0 to any port "$port" comment 'Foxvps SSH' >/dev/null || return 1
@@ -1756,33 +1909,24 @@ ufw_allow_ssh_port() {
 
   if [ "$scope" != "v4" ] && ufw_ipv6_enabled; then
     if [ "$need_v6_pre" -eq 1 ]; then
-      if ! ufw prepend allow proto tcp from ::/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1; then
-        if ufw_is_active; then
-          first_v6="$(_ufw_first_v6_num)"
-          if [[ "$first_v6" =~ ^[1-9][0-9]*$ ]]; then
-            ufw insert "$first_v6" allow proto tcp from ::/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
-          else
-            ufw allow proto tcp from ::/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
-          fi
-        else
-          return 1
+      if ufw_is_active; then
+        blk_v6="$(_ufw_first_blocking_num "$port" v6)"
+        [[ "$blk_v6" =~ ^[1-9][0-9]*$ ]] || return 1
+        ufw insert "$blk_v6" allow proto tcp from ::/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
+        if ufw_has_blocking_rule "$port" v6; then
+          ufw delete allow proto tcp from ::/0 to any port "$port" >/dev/null 2>&1 || true
+          blk_v6="$(_ufw_first_blocking_num "$port" v6)"
+          [[ "$blk_v6" =~ ^[1-9][0-9]*$ ]] || return 1
+          ufw insert "$blk_v6" allow proto tcp from ::/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
+          ufw_has_blocking_rule "$port" v6 && return 1
         fi
-      fi
-      if ufw_has_blocking_rule "$port" v6; then
-        ufw delete allow proto tcp from ::/0 to any port "$port" >/dev/null 2>&1 || true
-        if ! ufw prepend allow proto tcp from ::/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1; then
-          if ufw_is_active; then
-            first_v6="$(_ufw_first_v6_num)"
-            if [[ "$first_v6" =~ ^[1-9][0-9]*$ ]]; then
-              ufw insert "$first_v6" allow proto tcp from ::/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
-            else
-              return 1
-            fi
-          else
-            return 1
-          fi
+      else
+        ufw prepend allow proto tcp from ::/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
+        if ufw_has_blocking_rule "$port" v6; then
+          ufw delete allow proto tcp from ::/0 to any port "$port" >/dev/null 2>&1 || true
+          ufw prepend allow proto tcp from ::/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
+          ufw_has_blocking_rule "$port" v6 && return 1
         fi
-        ufw_has_blocking_rule "$port" v6 && return 1
       fi
     else
       ufw allow proto tcp from ::/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
@@ -1995,8 +2139,8 @@ restore_ssh_port_files() {
 }
 
 ufw_has_anywhere_allow() {
-  local port="$1" family="${2:-v4}"
-  LC_ALL=C ufw status 2>/dev/null | LC_ALL=C awk -v p="$port" -v fam="$family" '
+  local port="$1" family="${2:-v4}" exact_tcp="${3:-0}"
+  LC_ALL=C ufw status 2>/dev/null | LC_ALL=C awk -v p="$port" -v fam="$family" -v exact="$exact_tcp" '
     function trim(s) {
       sub(/^[[:space:]]+/, "", s)
       sub(/[[:space:]]+$/, "", s)
@@ -2020,12 +2164,38 @@ ufw_has_anywhere_allow() {
       gsub(/\(v6\)/, "", from_part); from_tok = trim(from_part); sub(/[[:space:]].*$/, "", from_tok); from_l = tolower(from_tok)
       if (fam == "v4" && from_l != "anywhere" && from_l != "0.0.0.0/0") next
       if (fam == "v6" && from_l != "anywhere" && from_l != "::/0") next
-      if (to_l == (p "/tcp") || to_l == p || (p == 22 && (to_l == "ssh" || to_l == "ssh/tcp" || to_l == "openssh" || to_l == "openssh/tcp"))) {
+      if (exact == 1 ? (to_l == (p "/tcp")) : (to_l == (p "/tcp") || to_l == p || (p == 22 && (to_l == "ssh" || to_l == "ssh/tcp" || to_l == "openssh" || to_l == "openssh/tcp")))) {
         found = 1
       }
     }
     END { exit !found }
   '
+}
+
+_ssh_socket_is_v6_only() {
+  local sock_cur cur_bv6 sys_v6only="0" v6_is_only=0 sline stok seen_v6=0
+  local -a sock_toks=()
+  sock_cur="$(LC_ALL=C systemctl show -p Listen --value ssh.socket 2>/dev/null || true)"
+  cur_bv6="$(LC_ALL=C systemctl show -p BindIPv6Only --value ssh.socket 2>/dev/null || true)"
+  [ -r /proc/sys/net/ipv6/bindv6only ] && sys_v6only="$(tr -d '[:space:]' < /proc/sys/net/ipv6/bindv6only 2>/dev/null || echo 0)"
+  if [ "$cur_bv6" = "ipv6-only" ] || { [ "$cur_bv6" != "both" ] && [ "$sys_v6only" = "1" ]; }; then
+    v6_is_only=1
+  fi
+  while IFS= read -r sline || [ -n "$sline" ]; do
+    [ -n "$sline" ] || continue
+    read -r -a sock_toks <<< "$sline"
+    for stok in "${sock_toks[@]}"; do
+      [[ "$stok" == "("* ]] && continue
+      if [[ "$stok" =~ ^[0-9]+$ ]] || [[ "$stok" =~ ^\*:[0-9]+$ ]] || [[ "$stok" =~ ^0\.0\.0\.0:[0-9]+$ ]] || [[ "$stok" =~ ^[^:\[]+:[0-9]+$ ]]; then
+        return 1
+      elif [[ "$stok" =~ ^\[::\]:[0-9]+$ ]]; then
+        [ "$v6_is_only" -eq 1 ] && seen_v6=1 || return 1
+      elif [[ "$stok" =~ ^\[.+\]:[0-9]+$ ]]; then
+        seen_v6=1
+      fi
+    done
+  done <<< "$sock_cur"
+  [ "$seen_v6" -eq 1 ]
 }
 
 cmd_ssh_port() {
@@ -2054,7 +2224,7 @@ cmd_ssh_port() {
   take_snapshot
 
   local old_ports had_conf=0 had_sock=0 had_leg_sock=0 port_tmp=""
-  local other_ports="" need_sock_dropin=0 ufw_added_v4=0 ufw_added_v6=0 need_v4=0
+  local other_ports="" need_sock_dropin=0 ufw_added_v4=0 ufw_added_v6=0 ufw_reordered_v4=0 ufw_reordered_v6=0 need_v4=0
   local created_port_bak=0 created_sock_bak=0 ssh_mutated=0 sock_was_active=0
   systemctl is-active --quiet ssh.socket 2>/dev/null && sock_was_active=1
   old_ports="$(detect_ssh_ports)"
@@ -2076,6 +2246,9 @@ cmd_ssh_port() {
       elif [ "${ufw_added_v6:-0}" -eq 1 ]; then
         ufw delete allow proto tcp from ::/0 to any port "$port" >/dev/null 2>&1 || true
         info "已同步撤销失败尝试新增的 UFW IPv6 规则 ${port}/tcp"
+      fi
+      if [ "${ufw_reordered_v4:-0}" -eq 1 ] || [ "${ufw_reordered_v6:-0}" -eq 1 ]; then
+        warn "注意: 原先被 DENY 遮蔽的 UFW ${port}/tcp 规则已前移，如无需保持放行请手动检查 ufw status numbered"
       fi
     fi
     if [ "${created_port_bak:-0}" -eq 1 ]; then
@@ -2099,6 +2272,7 @@ cmd_ssh_port() {
     had_leg_sock=1; cp -a "$SSH_SOCKET_DROPIN_LEGACY" "${port_tmp}/sock_leg.conf" || { trap - INT TERM; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"; cleanup_snapshot_if_idle; die "备份 ${SSH_SOCKET_DROPIN_LEGACY} 失败"; }
   fi
 
+  local check_v4_fallback=0
   if command -v ss >/dev/null 2>&1 && LC_ALL=C ss -tlnp 2>/dev/null | awk -v ps=" ${old_ports} " '
     /"(sshd|systemd)"/ {
       addr = $4
@@ -2114,7 +2288,16 @@ cmd_ssh_port() {
     conn_ip_nv4="$(normalize_client_ip "${SSH_CONNECTION%% *}")"
     if [ -n "$conn_ip_nv4" ] && ! printf '%s' "$conn_ip_nv4" | grep -q ':'; then
       need_v4=1
-    elif command -v ip >/dev/null 2>&1 && [ -n "$(LC_ALL=C ip -4 addr show scope global 2>/dev/null || true)" ]; then
+    else
+      check_v4_fallback=1
+    fi
+  else
+    check_v4_fallback=1
+  fi
+  if [ "$check_v4_fallback" -eq 1 ] && command -v ip >/dev/null 2>&1 && [ -n "$(LC_ALL=C ip -4 addr show scope global 2>/dev/null || true)" ]; then
+    if [ "$sock_was_active" -eq 1 ] && _ssh_socket_is_v6_only; then
+      need_v4=0
+    else
       local sshd_cfg_nv4 af_val v6_only_listen=0
       sshd_cfg_nv4="$(sshd_dump_config)"
       af_val="$(printf '%s\n' "$sshd_cfg_nv4" | awk '$1=="addressfamily"{print $2; exit}')"
@@ -2130,22 +2313,6 @@ cmd_ssh_port() {
         fi
         [ "$v6_only_listen" -eq 0 ] && need_v4=1
       fi
-    fi
-  elif command -v ip >/dev/null 2>&1 && [ -n "$(LC_ALL=C ip -4 addr show scope global 2>/dev/null || true)" ]; then
-    local sshd_cfg_nv4 af_val v6_only_listen=0
-    sshd_cfg_nv4="$(sshd_dump_config)"
-    af_val="$(printf '%s\n' "$sshd_cfg_nv4" | awk '$1=="addressfamily"{print $2; exit}')"
-    if [ "$af_val" != "inet6" ]; then
-      if printf '%s\n' "$sshd_cfg_nv4" | awk '
-        $1=="listenaddress" {
-          cnt++
-          if ($2 ~ /^\[/ || $2 ~ /^::/) v6++
-        }
-        END { exit !(cnt > 0 && v6 == cnt) }
-      '; then
-        v6_only_listen=1
-      fi
-      [ "$v6_only_listen" -eq 0 ] && need_v4=1
     fi
   fi
 
@@ -2176,7 +2343,7 @@ cmd_ssh_port() {
     [ -f "$scf" ] && [ "$scf" != "$SSH_PORT_CONF" ] && ssh_cfg_files+=("$scf")
   done
   if [ "${#ssh_cfg_files[@]}" -gt 0 ]; then
-    other_ports="$(grep -inHE '^[[:space:]]*Port[[:space:]]+[0-9]+' "${ssh_cfg_files[@]}" 2>/dev/null || true)"
+    other_ports="$(LC_ALL=C grep -inHE '^[[:space:]]*Port[[:space:]]+[0-9]+' "${ssh_cfg_files[@]}" 2>/dev/null || true)"
   fi
   if [ -n "$other_ports" ]; then
     warn "检测到其他 SSH 配置包含显式 Port 指令（可能累加多端口或覆盖 22）:"
@@ -2184,21 +2351,41 @@ cmd_ssh_port() {
   fi
 
   if ufw_is_active; then
-    local ufw_scope="both"
-    ufw_has_anywhere_allow "$port" v4 || ufw_added_v4=1
-    if ufw_ipv6_enabled; then
-      ufw_has_anywhere_allow "$port" v6 || ufw_added_v6=1
+    local ufw_scope="" need_ufw_v4=0 need_ufw_v6=0
+    if ! ufw_has_anywhere_allow "$port" v4 || ufw_has_blocking_rule "$port" v4; then
+      need_ufw_v4=1
+      if ufw_has_anywhere_allow "$port" v4 1; then
+        ufw_reordered_v4=1
+      else
+        ufw_added_v4=1
+      fi
     fi
-    if [ "$ufw_added_v4" -eq 1 ] && [ "$ufw_added_v6" -eq 0 ] && ! ufw_has_blocking_rule "$port" v6; then
+    if ufw_ipv6_enabled; then
+      if ! ufw_has_anywhere_allow "$port" v6 || ufw_has_blocking_rule "$port" v6; then
+        need_ufw_v6=1
+        if ufw_has_anywhere_allow "$port" v6 1; then
+          ufw_reordered_v6=1
+        else
+          ufw_added_v6=1
+        fi
+      fi
+    fi
+    if [ "$need_ufw_v4" -eq 1 ] && [ "$need_ufw_v6" -eq 1 ]; then
+      ufw_scope="both"
+    elif [ "$need_ufw_v4" -eq 1 ]; then
       ufw_scope="v4"
-    elif [ "$ufw_added_v4" -eq 0 ] && [ "$ufw_added_v6" -eq 1 ] && ! ufw_has_blocking_rule "$port" v4; then
+    elif [ "$need_ufw_v6" -eq 1 ]; then
       ufw_scope="v6"
     fi
-    if ! ufw_allow_ssh_port "$port" "$ufw_scope"; then
-      trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"
-      die "UFW 放行新端口 ${port} 失败"
+    if [ -n "$ufw_scope" ]; then
+      if ! ufw_allow_ssh_port "$port" "$ufw_scope"; then
+        trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"
+        die "UFW 放行新端口 ${port} 失败"
+      fi
+      ok "已在 UFW 放行 ${port}/tcp"
+    else
+      info "UFW 已存在未被遮蔽的 ${port}/tcp 放行规则，跳过重复添加"
     fi
-    ok "已在 UFW 放行 ${port}/tcp"
   fi
 
   if systemctl is-active --quiet ssh.socket 2>/dev/null; then
@@ -2344,7 +2531,7 @@ EOF
     synced_ports="$(detect_ssh_ports | tr ' ' ',')"
     synced_ports="${synced_ports:-$port}"
     if sync_fail2ban_sshd_ports "$synced_ports"; then
-      ok "已同步更新 Fail2ban [sshd] 监控端口为 ${synced_ports}"
+      ok "已同步更新 Fail2ban [sshd] port 配置为 ${synced_ports}"
     else
       warn "同步 Fail2ban [sshd] 端口为 ${synced_ports} 失败，请手动运行 foxvps fail2ban --port ${synced_ports}"
     fi
@@ -2362,7 +2549,7 @@ EOF
 ak_has_cloudinit_stub() {
   local ak="${1:-/root/.ssh/authorized_keys}"
   [ -f "$ak" ] && [ ! -L "$ak" ] || return 1
-  grep -qiE 'command="[^"]*(Please login as the user|exit 142)' "$ak" 2>/dev/null
+  LC_ALL=C grep -qiE 'command="[^"]*(Please login as the user|exit 142)' "$ak" 2>/dev/null
 }
 
 extract_ssh_key_blob() {
@@ -2379,15 +2566,17 @@ ssh_host_matches_single() {
   fi
   if [[ "$hpat" == */* ]] || { [[ "$hpat" == *:* ]] && [[ "$hpat" != *[\*\?]* ]]; }; then
     if command -v python3 >/dev/null 2>&1; then
-      python3 -c '
+    python3 -c '
 import ipaddress, sys
 try:
     raw_addr = ipaddress.ip_address(sys.argv[1])
-    addr = raw_addr.ipv4_mapped or raw_addr
+    addr = getattr(raw_addr, "ipv4_mapped", None) or raw_addr
     net = ipaddress.ip_network(sys.argv[2], strict=False)
-except Exception:
+except (ValueError, TypeError):
     sys.exit(2)
 hit = (addr.version == net.version and addr in net) or (raw_addr.version == net.version and raw_addr in net)
+if not hit and addr.version == 4 and net.version == 6 and net.prefixlen >= 96 and net.network_address.ipv4_mapped is not None:
+    hit = (ipaddress.IPv6Address("::ffff:" + str(addr)) in net)
 sys.exit(0 if hit else 1)
 ' "$ip" "$hpat" >/dev/null 2>&1 || rc=$?
       case "$rc" in
@@ -2758,7 +2947,7 @@ cmd_ssh_key() {
     local maf
     [ -f /etc/ssh/sshd_config ] && ma_files+=(/etc/ssh/sshd_config)
     for maf in /etc/ssh/sshd_config.d/*.conf; do [ -f "$maf" ] && ma_files+=("$maf"); done
-    if [ "${#ma_files[@]}" -gt 0 ] && grep -qiE '^[[:space:]]*Match[[:space:]].*Address[[:space:]]+' "${ma_files[@]}" 2>/dev/null; then
+    if [ "${#ma_files[@]}" -gt 0 ] && LC_ALL=C grep -qiE '^[[:space:]]*Match[[:space:]].*Address[[:space:]]+' "${ma_files[@]}" 2>/dev/null; then
       warn "检测到 sshd 配置存在 Match Address 规则，请确认公网来源 IP 仍允许 ${target_user} 使用公钥登录"
     fi
 
@@ -3041,7 +3230,7 @@ EOF
   done
   if [ "$f2b_ready" -eq 1 ]; then
     ok "Fail2ban 已启动（backend=systemd, banaction=${banact}, port=${f2b_port}）"
-    [ "$banact" = "ufw" ] && info "注意: 当前封禁依赖 UFW 保持启用；若以后停用 UFW 请重新运行 foxvps fail2ban"
+    [ "$banact" = "ufw" ] && info "注意: banaction=ufw 默认封禁违规 IP 的全部端口（port 参数在切换为 nftables 时生效）；且封禁依赖 UFW 保持启用，若停用 UFW 请重新运行 foxvps fail2ban"
   else
     warn "fail2ban 服务已启动，但 sshd jail 在 8 秒内未就绪，请运行 fail2ban-client status sshd 与 journalctl -u fail2ban -n 20 排查"
     return 1
@@ -3121,7 +3310,13 @@ cmd_zram() {
       rm -f "$ZRAM_CONF"
     fi
     rm -f "$ZRAM_OWNED"
-    [ -f "$SYSCTL_MEM" ] && grep -q 'foxvps-zram' "$SYSCTL_MEM" 2>/dev/null && rm -f "$SYSCTL_MEM"
+    if [ -f "$SYSCTL_MEM_BACKUP" ]; then
+      if ! (cp -a "$SYSCTL_MEM_BACKUP" "$SYSCTL_MEM" && rm -f "$SYSCTL_MEM_BACKUP"); then
+        warn "恢复原 ${SYSCTL_MEM} 失败（保留原备份 ${SYSCTL_MEM_BACKUP}）"
+      fi
+    elif [ -f "$SYSCTL_MEM" ] && grep -q 'foxvps-zram' "$SYSCTL_MEM" 2>/dev/null; then
+      rm -f "$SYSCTL_MEM"
+    fi
     systemctl daemon-reload 9>&-
     if [ "$had_backup" -eq 1 ]; then
       restart_zram_units
@@ -3175,7 +3370,7 @@ cmd_zram() {
   fi
   take_snapshot
 
-  local was_zram_owned=0 created_zram_bak=0 zram_prev_tmp="" zram_mutated=0
+  local was_zram_owned=0 created_zram_bak=0 created_mem_bak=0 zram_prev_tmp="" zram_mutated=0
   local had_prev_zram_conf=0 had_prev_mem_conf=0
   [ -f "$ZRAM_OWNED" ] && was_zram_owned=1
   zram_prev_tmp="$(mktemp -d)" || { cleanup_snapshot_if_idle; die "创建临时目录失败"; }
@@ -3215,6 +3410,9 @@ cmd_zram() {
     if [ "${created_zram_bak:-0}" -eq 1 ]; then
       rm -f "$ZRAM_BACKUP"
     fi
+    if [ "${created_mem_bak:-0}" -eq 1 ]; then
+      rm -f "$SYSCTL_MEM_BACKUP"
+    fi
     [ -n "${zram_prev_tmp:-}" ] && rm -rf "$zram_prev_tmp"
     cleanup_snapshot_if_idle
   }
@@ -3231,6 +3429,18 @@ cmd_zram() {
       die "保存首次 ${ZRAM_CONF} 备份失败，已中止"
     fi
     created_zram_bak=1
+  fi
+  if [ -f "$SYSCTL_MEM" ] && [ ! -f "$SYSCTL_MEM_BACKUP" ] && [ ! -f "$ZRAM_OWNED" ] && [ ! -f "$SWAP_OWNED" ]; then
+    mkdir -p "$BACKUP_DIR"
+    if ! cp -a "$SYSCTL_MEM" "$SYSCTL_MEM_BACKUP"; then
+      trap - INT TERM
+      [ "$created_zram_bak" -eq 1 ] && rm -f "$ZRAM_BACKUP"
+      rm -rf "$zram_prev_tmp"
+      unset -f _restore_zram_prev
+      cleanup_snapshot_if_idle
+      die "保存首次 ${SYSCTL_MEM} 备份失败，已中止"
+    fi
+    created_mem_bak=1
   fi
 
   # 若已有旧 zram0，先停掉并确认 swapoff 成功后再重写参数，避免 busy 假成功
@@ -3322,7 +3532,13 @@ cmd_swap() {
       fi
     fi
     rm -f "$SWAPFILE" "$SWAP_OWNED"
-    [ -f "$SYSCTL_MEM" ] && grep -q 'foxvps-swap' "$SYSCTL_MEM" 2>/dev/null && rm -f "$SYSCTL_MEM"
+    if [ -f "$SYSCTL_MEM_BACKUP" ]; then
+      if ! (cp -a "$SYSCTL_MEM_BACKUP" "$SYSCTL_MEM" && rm -f "$SYSCTL_MEM_BACKUP"); then
+        warn "恢复原 ${SYSCTL_MEM} 失败（保留原备份 ${SYSCTL_MEM_BACKUP}）"
+      fi
+    elif [ -f "$SYSCTL_MEM" ] && grep -q 'foxvps-swap' "$SYSCTL_MEM" 2>/dev/null; then
+      rm -f "$SYSCTL_MEM"
+    fi
     restore_vm_sysctl_from_snapshot
     cleanup_snapshot_if_idle
     ok "已关闭并移除 Foxvps 创建的 ${SWAPFILE}，恢复内存参数"
@@ -3350,8 +3566,16 @@ cmd_swap() {
   [ "$avail_mb" -ge $(( size_mb + 1024 )) ] || die "根分区可用空间仅 ${avail_mb}MB，创建 ${size_mb}MB Swap 后余量不足 1GB"
 
   take_snapshot
+  local created_mem_bak=0 mem_mutated=0 fstab_added=0
+  if [ -f "$SYSCTL_MEM" ] && [ ! -f "$SYSCTL_MEM_BACKUP" ] && [ ! -f "$ZRAM_OWNED" ] && [ ! -f "$SWAP_OWNED" ]; then
+    mkdir -p "$BACKUP_DIR"
+    if ! cp -a "$SYSCTL_MEM" "$SYSCTL_MEM_BACKUP"; then
+      cleanup_snapshot_if_idle
+      die "保存首次 ${SYSCTL_MEM} 备份失败，已中止"
+    fi
+    created_mem_bak=1
+  fi
   info "创建 ${size_mb}MB Swap 文件（${SWAPFILE}）..."
-  local fstab_added=0
   _cleanup_swap_interrupt() {
     if swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$SWAPFILE"; then
       swapoff "$SWAPFILE" >/dev/null 2>&1 || true
@@ -3361,7 +3585,16 @@ cmd_swap() {
       : > "$SWAP_OWNED" 2>/dev/null || true
     else
       rm -f "$SWAPFILE" "$SWAP_OWNED"
-      [ -f "$SYSCTL_MEM" ] && grep -q 'foxvps-swap' "$SYSCTL_MEM" 2>/dev/null && rm -f "$SYSCTL_MEM"
+      if [ "${mem_mutated:-0}" -eq 1 ]; then
+        if [ -f "$SYSCTL_MEM_BACKUP" ]; then
+          cp -a "$SYSCTL_MEM_BACKUP" "$SYSCTL_MEM" 2>/dev/null || true
+        elif [ -f "$SYSCTL_MEM" ] && grep -q 'foxvps-swap' "$SYSCTL_MEM" 2>/dev/null; then
+          rm -f "$SYSCTL_MEM"
+        fi
+      fi
+      if [ "${created_mem_bak:-0}" -eq 1 ]; then
+        rm -f "$SYSCTL_MEM_BACKUP"
+      fi
       if [ "${fstab_added:-0}" -eq 1 ] && [ -f /etc/fstab ] && grep -qE '^/swapfile[[:space:]]' /etc/fstab 2>/dev/null; then
         local _fs_tmp
         _fs_tmp="$(mktemp)" || _fs_tmp=""
@@ -3382,26 +3615,26 @@ cmd_swap() {
         install -m 600 /dev/null "$SWAPFILE"
         command -v chattr >/dev/null 2>&1 && chattr +C "$SWAPFILE" 2>/dev/null || warn "btrfs 未能执行 chattr +C"
         btrfs property set "$SWAPFILE" compression none 2>/dev/null || true
-        dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none || { rm -f "$SWAPFILE"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "dd 创建失败"; }
+        dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none || { rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "dd 创建失败"; }
       }
     else
       install -m 600 /dev/null "$SWAPFILE"
       command -v chattr >/dev/null 2>&1 && chattr +C "$SWAPFILE" 2>/dev/null || warn "btrfs 未能执行 chattr +C"
-      dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none || { rm -f "$SWAPFILE"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "dd 创建失败"; }
+      dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none || { rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "dd 创建失败"; }
     fi
   else
     install -m 600 /dev/null "$SWAPFILE"
     fallocate -l "${size_mb}M" "$SWAPFILE" 2>/dev/null \
       || dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none \
-      || { rm -f "$SWAPFILE"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "创建 swapfile 失败"; }
+      || { rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "创建 swapfile 失败"; }
   fi
 
   chmod 600 "$SWAPFILE"
   if ! mkswap "$SWAPFILE" >/dev/null 2>&1; then
-    rm -f "$SWAPFILE"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "mkswap 失败，已清理"
+    rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "mkswap 失败，已清理"
   fi
   if ! swapon "$SWAPFILE" 2>&1; then
-    rm -f "$SWAPFILE"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "swapon 失败，已清理"
+    rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "swapon 失败，已清理"
   fi
   if ! grep -qE '^/swapfile[[:space:]]' /etc/fstab 2>/dev/null; then
     if append_line_safe /etc/fstab '/swapfile none swap sw 0 0' 2>/dev/null; then
@@ -3410,6 +3643,7 @@ cmd_swap() {
       warn "写入 /etc/fstab 失败，重启后需手动挂载 ${SWAPFILE}"
     fi
   fi
+  mem_mutated=1
   cat > "$SYSCTL_MEM" << EOF
 # foxvps-swap
 vm.swappiness = ${swappiness}
@@ -3473,6 +3707,26 @@ cmd_bbr() {
   modprobe tcp_bbr 2>/dev/null || true
   sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr || die "当前内核不支持原生 BBR（需要 Linux 4.9+）"
   take_snapshot
+  local was_bbr_owned=0 created_bbr_bak=0 had_prev_bbr=0 bbr_prev_tmp=""
+  [ -f "$BBR_OWNED" ] && was_bbr_owned=1
+  if [ -f "$SYSCTL_BBR" ]; then
+    bbr_prev_tmp="$(mktemp)" || { cleanup_snapshot_if_idle; die "创建临时文件失败"; }
+    if ! cp -a "$SYSCTL_BBR" "$bbr_prev_tmp"; then
+      rm -f "$bbr_prev_tmp"
+      cleanup_snapshot_if_idle
+      die "备份现有 ${SYSCTL_BBR} 失败，已中止"
+    fi
+    had_prev_bbr=1
+  fi
+  if [ -f "$SYSCTL_BBR" ] && [ ! -f "$SYSCTL_BBR_BACKUP" ] && [ ! -f "$BBR_OWNED" ]; then
+    mkdir -p "$BACKUP_DIR"
+    if ! cp -a "$SYSCTL_BBR" "$SYSCTL_BBR_BACKUP"; then
+      [ -n "$bbr_prev_tmp" ] && rm -f "$bbr_prev_tmp"
+      cleanup_snapshot_if_idle
+      die "保存首次 ${SYSCTL_BBR} 备份失败，已中止"
+    fi
+    created_bbr_bak=1
+  fi
 
   cat > "$SYSCTL_BBR" << 'EOF'
 # foxvps-bbr (原生 BBRv1 + fq，不替换内核)
@@ -3482,10 +3736,19 @@ EOF
   mkdir -p "$STATE_DIR"; : > "$BBR_OWNED"
   sysctl -p "$SYSCTL_BBR" >/dev/null 2>&1 || sysctl -qw net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr 2>/dev/null || true
   if [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" != "bbr" ]; then
-    rm -f "$SYSCTL_BBR" "$BBR_OWNED"
+    if [ "$had_prev_bbr" -eq 1 ] && [ -n "$bbr_prev_tmp" ] && [ -f "$bbr_prev_tmp" ]; then
+      cp -a "$bbr_prev_tmp" "$SYSCTL_BBR" 2>/dev/null || warn "还原 ${SYSCTL_BBR} 失败"
+      sysctl -p "$SYSCTL_BBR" >/dev/null 2>&1 || true
+    else
+      rm -f "$SYSCTL_BBR"
+    fi
+    [ "$was_bbr_owned" -eq 0 ] && rm -f "$BBR_OWNED"
+    [ "$created_bbr_bak" -eq 1 ] && rm -f "$SYSCTL_BBR_BACKUP"
+    [ -n "$bbr_prev_tmp" ] && rm -f "$bbr_prev_tmp"
     cleanup_snapshot_if_idle
-    die "启用 BBR 失败（可能受容器或内核权限限制），已清理配置"
+    die "启用 BBR 失败（可能受容器或内核权限限制），已清理/还原配置"
   fi
+  [ -n "$bbr_prev_tmp" ] && rm -f "$bbr_prev_tmp"
   if [ "$(sysctl -n net.core.default_qdisc 2>/dev/null)" != "fq" ]; then
     warn "net.core.default_qdisc 未生效为 fq（可能缺少 sch_fq 模块），请检查内核模块"
   fi
@@ -3876,6 +4139,10 @@ write_apt_sources() {
   done < <(list_distro_apt_files)
 
   if [ -n "$target_deb822" ]; then
+    local preserved_stanzas=""
+    if ! is_distro_sources_file "$target_deb822" "$os_id" "$codename"; then
+      preserved_stanzas="$(_extract_nondistro_deb822_stanzas "$target_deb822" "$os_id" "$codename")"
+    fi
     wr_tmp="$(mktemp "$(dirname "$target_deb822")/.foxvps.XXXXXX")" || die "创建临时文件失败"
     {
       printf '# Managed by Foxvps mirror (%s)\n' "$mirror_key"
@@ -3890,7 +4157,13 @@ write_apt_sources() {
       printf 'Suites: %s-security\n' "$codename"
       printf 'Components: %s\n' "$comps"
       [ -n "$signed_by" ] && printf 'Signed-By: %s\n' "$signed_by"
+      if [ -n "$preserved_stanzas" ]; then
+        printf '\n# Preserved non-distro stanzas\n%s\n' "$preserved_stanzas"
+      fi
     } > "$wr_tmp"
+    if [ -n "$preserved_stanzas" ]; then
+      warn "检测到 ${target_deb822} 包含非发行版/自定义源段，已原样保留；如为旧自定义镜像请手动清理"
+    fi
     chmod 644 "$wr_tmp" 2>/dev/null || true
     mv -f "$wr_tmp" "$target_deb822" || { rm -f "$wr_tmp"; die "写入 ${target_deb822} 失败"; }
     if [ -f /etc/apt/sources.list ] && grep -qE '^[[:space:]]*deb(-src)?[[:space:]]' /etc/apt/sources.list 2>/dev/null; then
@@ -3933,7 +4206,7 @@ EOF
 }
 
 cmd_mirror() {
-  local target="" use_http=0 yes=0
+  local target="" use_http=0 yes=0 nonroot_hint=0
   while [ $# -gt 0 ]; do
     case "$1" in
       official|aliyun|tuna|ustc|tencent|restore|status)
@@ -3955,7 +4228,7 @@ cmd_mirror() {
   fi
 
   if [ -z "$target" ]; then
-    if [ -t 0 ]; then
+    if [ -t 0 ] && [ "$(id -u)" -eq 0 ]; then
       printf '\n--- 切换系统软件源（%s %s / %s）---\n' "$os_id" "$codename" "$arch"
       printf '  当前源: %s（格式: %s）\n' "$(detect_apt_mirror_summary)" "$fmt"
       printf '  1. 阿里云   (mirrors.aliyun.com)\n'
@@ -3978,6 +4251,7 @@ cmd_mirror() {
         *) die "无效选项: ${c}" ;;
       esac
     else
+      [ -t 0 ] && [ "$(id -u)" -ne 0 ] && nonroot_hint=1
       target="status"
     fi
   fi
@@ -3992,6 +4266,7 @@ cmd_mirror() {
     else
       printf '  Foxvps 备份:  无（尚未改动系统软件源）\n'
     fi
+    [ "$nonroot_hint" -eq 1 ] && info "当前非 root，仅展示只读状态；如需切换或还原软件源请执行: sudo foxvps mirror"
     return 0
   fi
 
@@ -4117,7 +4392,14 @@ cmd_rollback() {
   if [ "$purge_swap" -eq 0 ] && [ -f "$SWAP_OWNED" ] && [ -f "$SYSCTL_MEM" ] && grep -q 'foxvps-swap' "$SYSCTL_MEM" 2>/dev/null; then
     keep_swap_sysctl=1
   fi
-  if [ -f "$BBR_OWNED" ]; then
+  if [ -f "$SYSCTL_BBR_BACKUP" ]; then
+    touched_bbr=1
+    if cp -a "$SYSCTL_BBR_BACKUP" "$SYSCTL_BBR" && rm -f "$SYSCTL_BBR_BACKUP" "$BBR_OWNED"; then
+      info "已恢复原 ${SYSCTL_BBR}"
+    else
+      warn "恢复原 ${SYSCTL_BBR} 失败（保留原备份）"
+    fi
+  elif [ -f "$BBR_OWNED" ]; then
     touched_bbr=1
     rm -f "$SYSCTL_BBR" "$BBR_OWNED"
   elif [ -f "$SYSCTL_BBR" ]; then
@@ -4126,7 +4408,7 @@ cmd_rollback() {
   if [ -f "$SYSCTL_TCP" ]; then
     info "检测到手动 TCP 调优文件 ${SYSCTL_TCP}，未自动删除（请按 docs/tcp-tuning.md 手动回滚）"
   fi
-  if [ -f "$ZRAM_OWNED" ] || [ -f "$ZRAM_BACKUP" ] || { [ "$purge_swap" -eq 1 ] && [ -f "$SWAP_OWNED" ]; }; then
+  if [ -f "$ZRAM_OWNED" ] || [ -f "$ZRAM_BACKUP" ] || { [ "$purge_swap" -eq 1 ] && [ -f "$SWAP_OWNED" ]; } || { [ "$keep_swap_sysctl" -eq 0 ] && [ -f "$SYSCTL_MEM_BACKUP" ]; }; then
     touched_mem=1
   fi
   [ -f "$INIT_OWNED" ] && touched_init=1
@@ -4144,6 +4426,15 @@ cmd_rollback() {
     (FOXVPS_IN_ROLLBACK=1 cmd_swap --off) || warn "关闭 Swap 时出现警告，继续回滚其余项"
   elif [ -f "$SWAP_OWNED" ]; then
     info "已保留 Foxvps 创建的 /swapfile（如需一并删除请加 --purge-swap）"
+  fi
+
+  if [ "$keep_swap_sysctl" -eq 0 ] && [ -f "$SYSCTL_MEM_BACKUP" ]; then
+    touched_mem=1
+    if cp -a "$SYSCTL_MEM_BACKUP" "$SYSCTL_MEM" && rm -f "$SYSCTL_MEM_BACKUP"; then
+      info "已恢复原 ${SYSCTL_MEM}"
+    else
+      warn "恢复原 ${SYSCTL_MEM} 失败（保留原备份）"
+    fi
   fi
 
   if [ -f "$JOURNAL_BACKUP" ]; then
@@ -4309,23 +4600,36 @@ cmd_rollback() {
         else
           ssh_restart_attempted=1
           if restart_ssh_daemon "$rb_sock_was_active"; then
-            trap - INT TERM
-            [ "$rb_port_acted" -eq 1 ] && rm -f "$SSH_PORT_BACKUP"
-            [ "$rb_port_acted" -eq 2 ] && rm -f "${SSH_PORT_BACKUP}.absent"
-            [ "$rb_auth_acted" -eq 1 ] && rm -f "$SSH_AUTH_BACKUP"
-            [ "$rb_auth_acted" -eq 2 ] && rm -f "${SSH_AUTH_BACKUP}.absent"
-            [ "$rb_sock_acted" -eq 1 ] && rm -f "$SSH_SOCKET_BACKUP"
-            [ "$rb_sock_acted" -eq 2 ] && rm -f "${SSH_SOCKET_BACKUP}.absent"
             sleep 1
-            local final_ports
+            local final_ports rb_listen_ok=0 rb_lp
             final_ports="$(detect_ssh_ports)"
-            info "已还原 SSH 配置并重启（监听端口: ${final_ports}）"
-            if [ "$f2b_restored_from_backup" -eq 0 ] && systemctl is-active --quiet fail2ban 2>/dev/null && [ -f "$F2B_CONF" ]; then
-              if sync_fail2ban_sshd_ports "$(printf '%s' "$final_ports" | tr ' ' ',')"; then
-                info "已同步 Fail2ban [sshd] 端口为 $(printf '%s' "$final_ports" | tr ' ' ',')"
-              else
-                warn "同步 Fail2ban [sshd] 端口为 $(printf '%s' "$final_ports" | tr ' ' ',') 失败"
+            for rb_lp in $final_ports; do
+              if is_valid_port "$rb_lp" && ssh_listening_on_port "$rb_lp" 0; then
+                rb_listen_ok=1
+                break
               fi
+            done
+            if [ "$rb_listen_ok" -eq 1 ]; then
+              trap - INT TERM
+              [ "$rb_port_acted" -eq 1 ] && rm -f "$SSH_PORT_BACKUP"
+              [ "$rb_port_acted" -eq 2 ] && rm -f "${SSH_PORT_BACKUP}.absent"
+              [ "$rb_auth_acted" -eq 1 ] && rm -f "$SSH_AUTH_BACKUP"
+              [ "$rb_auth_acted" -eq 2 ] && rm -f "${SSH_AUTH_BACKUP}.absent"
+              [ "$rb_sock_acted" -eq 1 ] && rm -f "$SSH_SOCKET_BACKUP"
+              [ "$rb_sock_acted" -eq 2 ] && rm -f "${SSH_SOCKET_BACKUP}.absent"
+              info "已还原 SSH 配置并重启（监听端口: ${final_ports}）"
+              if [ "$f2b_restored_from_backup" -eq 0 ] && systemctl is-active --quiet fail2ban 2>/dev/null && [ -f "$F2B_CONF" ]; then
+                if sync_fail2ban_sshd_ports "$(printf '%s' "$final_ports" | tr ' ' ',')"; then
+                  info "已同步 Fail2ban [sshd] 端口为 $(printf '%s' "$final_ports" | tr ' ' ',')"
+                else
+                  warn "同步 Fail2ban [sshd] 端口为 $(printf '%s' "$final_ports" | tr ' ' ',') 失败"
+                fi
+              fi
+            else
+              trap - INT TERM
+              _restore_rb_ssh_cur
+              restart_ssh_daemon "$rb_sock_was_active" || warn "恢复原现场后重启 SSH 失败，请立即在控制台检查 ssh/ssh.socket 状态"
+              warn "还原 SSH 后未检测到端口监听（预期: ${final_ports}），已恢复原现场并尝试重启原 SSH 服务（保留 SSH 备份）"
             fi
           else
             trap - INT TERM

@@ -207,6 +207,7 @@ cat > /etc/ssh/sshd_config.d/00-foxvps-port.conf << EOF
 Port ${NEW_PORT}
 EOF
 
+mkdir -p /run/sshd
 sshd -t
 
 # 兼容 Ubuntu 24.04/26.04 的 ssh.socket 与 Debian 的 ssh/sshd 服务
@@ -221,7 +222,7 @@ fi
 ss -tlnp | grep "${NEW_PORT}"
 ```
 
-Ubuntu 24.04 和 26.04 LTS 默认由 `ssh.socket` 接管端口，只重启 `ssh` 或 `sshd` 端口不会变化。看到新端口已在监听后，另开终端用 `ssh -p 55555 root@你的VPS_IP` 测试登录。确认能登进去，再回到 VPS 执行 `ufw delete allow ssh`。如果 `ss -tlnp` 里看到 `22` 仍开着，用 `grep -rniE '^[[:space:]]*Port[[:space:]]+[0-9]+' /etc/ssh/` 检查并注释旧的 `Port 22`，再执行一次重启命令。
+Ubuntu 24.04 和 26.04 LTS 默认由 `ssh.socket` 接管端口，只重启 `ssh` 或 `sshd` 端口不会变化。如果 `/etc/systemd/system/ssh.socket.d/` 下已有自定义 `ListenStream` drop-in，或精简镜像缺少 `sshd-socket-generator`，还需创建 `/etc/systemd/system/ssh.socket.d/zz-foxvps-port.conf` 覆盖监听端口（或直接运行 `foxvps ssh-port 55555` 自动处理）。看到新端口已在监听后，另开终端用 `ssh -p 55555 root@你的VPS_IP` 测试登录。确认能登进去，再回到 VPS 执行 `ufw delete allow ssh`。如果 `ss -tlnp` 里看到 `22` 仍开着，用 `grep -rniE '^[[:space:]]*Port[[:space:]]+[0-9]+' /etc/ssh/` 检查并注释旧的 `Port 22`，再执行一次重启命令。
 
 ### 3. 安装 Fail2ban 防爆破（推荐，保留密码登录时建议装）
 
@@ -238,7 +239,7 @@ enabled = true
 backend = systemd
 banaction = ufw
 banaction_allports = ufw
-# 若第 2 步改了 SSH 端口，这里同步改为实际数字，如 55555（不要写行内 # 注释）
+# 若第 2 步改了 SSH 端口，建议同步改为实际数字如 55555（banaction=ufw 默认按源 IP 封禁全端口，切换为 nftables 时按此 port 生效；不要写行内 # 注释）
 port = ssh
 maxretry = 3
 findtime = 10m
@@ -249,7 +250,7 @@ systemctl enable fail2ban --now
 fail2ban-client status sshd
 ```
 
-如果未启用 UFW，先执行 `apt install -y nftables`，再把上面两处 `ufw` 分别换成 `nftables` 和 `nftables[type=allports]`。
+Debian/Ubuntu 上的 `banaction = ufw` 会直接按源 IP 封禁全部端口。如果未启用 UFW，先执行 `apt install -y nftables`，再把上面两处 `ufw` 分别换成 `nftables` 和 `nftables[type=allports]`。
 
 ### 4. 配置 Ed25519 密钥并关闭密码登录（可选）
 
@@ -305,7 +306,7 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 EOF
 
-sshd -t && (systemctl reload ssh || systemctl reload sshd || { systemctl stop ssh.service 2>/dev/null || true; systemctl restart ssh.socket; })
+mkdir -p /run/sshd && sshd -t && (systemctl reload ssh || systemctl reload sshd || { systemctl stop ssh.service 2>/dev/null || true; systemctl restart ssh.socket; })
 
 # 使用非回环远端上下文核对最终生效值（避免 Match Address 127.0.0.1 遮蔽），必须看到 passwordauthentication no 和 kbdinteractiveauthentication no
 sshd -T -C user=root,host=remote.invalid,addr=203.0.113.1 | grep -E '^(passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication) '
