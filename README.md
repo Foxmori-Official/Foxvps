@@ -309,7 +309,7 @@ sshd -t && (systemctl reload ssh || systemctl reload sshd || systemctl restart s
 sshd -T -C user=root,host=localhost,addr=127.0.0.1 | grep -E '^(passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication) '
 ```
 
-如果输出里仍是 `passwordauthentication yes`，通常是云镜像自带的 `/etc/ssh/sshd_config.d/50-cloud-init.conf` 排在前面先被读取了。SSH 同名参数遵循“先读到的生效”，跑 `grep -rn PasswordAuthentication /etc/ssh/` 找到对应行改成 `no` 或注释掉，再重载服务并复查一次。
+如果输出里仍是 `passwordauthentication yes`，通常是 `/etc/ssh/sshd_config` 主文件在 `Include /etc/ssh/sshd_config.d/*.conf` 之前已存在 `PasswordAuthentication yes`，或存在字典序早于 `00-foxvps-auth.conf` 的其他 drop-in 文件 / `Match` 段覆盖。SSH 同名参数遵循“先读到的生效”，跑 `grep -rniE 'PasswordAuthentication|KbdInteractiveAuthentication' /etc/ssh/` 找到对应行改成 `no` 或注释掉，再重载服务并复查一次。
 
 ---
 
