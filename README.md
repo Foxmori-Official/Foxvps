@@ -345,13 +345,35 @@ tc qdisc replace dev 你的网卡名 root fq
 
 ### Docker（要跑容器再装）
 
-海外 VPS 用官方安装脚本即可（大陆服务器可换国内镜像源）。Ubuntu 26.04 LTS 已移除 cgroup v1，不要装过于老旧的 Docker 版本。
+Ubuntu 26.04 LTS 已移除 cgroup v1，不要装过于老旧的 Docker 版本。
+
+**海外 VPS（官方安装脚本）：**
 
 ```bash
 curl -fsSL https://get.docker.com | sh
 systemctl enable docker --now
 docker compose version
 ```
+
+**大陆服务器（国内镜像源）：**
+
+使用开源脚本 [LinuxMirrors](https://github.com/SuperManito/LinuxMirrors)（运行后可交互选择阿里云、腾讯云、清华等软件源，并按需配置 Docker Hub 镜像加速）：
+
+```bash
+bash <(curl -sSL https://linuxmirrors.cn/docker.sh)
+systemctl enable docker --now
+docker compose version
+```
+
+如果能访问 `get.docker.com`、只想把安装包源切到阿里云，也可以直接跑：
+
+```bash
+curl -fsSL https://get.docker.com | sh -s -- --mirror Aliyun
+systemctl enable docker --now
+docker compose version
+```
+
+大陆服务器后续拉取 Docker Hub 镜像较慢时，阿里云、腾讯云、华为云用户可在各自控制台免费领取专属镜像加速地址。
 
 装完注意一件事：**Docker 映射端口（如 `-p 5432:5432`）走的是 `PREROUTING` 和 `FORWARD` 链，会绕过 UFW 所在的 `INPUT` 链。** 不需要公网直连的数据库和后台面板，端口一律写成 `-p 127.0.0.1:5432:5432`，对外走反代，自己管理走 SSH 隧道。平时用 `docker ps --format "table {{.Names}}\t{{.Ports}}"` 检查有没有误绑到 `0.0.0.0`。
 
