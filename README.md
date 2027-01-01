@@ -11,7 +11,7 @@
 | 阶段 | 要做的事 | 建议 | 说明 |
 | --- | --- | --- | --- |
 | [一、先摸底、先验机](#一先摸底先验机) | 查系统架构、测 IO、回程和 IP | 必做 | 容器机做不了 SWAP 和换核；机器不行趁退款期直接退 |
-| [二、安全底线](#二安全底线ssh-密钥防火墙与可选加固) | SSH 密钥、UFW；按需改端口 / Fail2ban | 必做 | 关掉密码后改端口只为清净日志；纯 SSH 小机可省掉 Fail2ban |
+| [二、安全底线](#二安全底线防火墙防爆破与-ssh-加固) | UFW、改 SSH 端口、Fail2ban；按需配密钥 | 必做 | 保留密码登录时建议配 UFW、强密码加 Fail2ban；密钥登录门槛稍高，按需选做 |
 | [三、系统基础与日志上限](#三更新系统基础工具时区与日志上限) | 更新软件、装必要包、对时、限日志 | 必做 | 按需装工具，不必把 `nano`+`vim`、`tmux`+`screen` 全装一遍 |
 | [四、内存配置](#四按内存规格配置-zram-与-swap) | 按内存选 ZRAM / SWAP | 看情况 | 512M–1G 优先 ZRAM，1G–4G 常规盘机选 SWAP 或 ZSWAP，4G 以上可不动 |
 | [五、网络与 TCP 调优](#五网络与-tcp-调优) | 原生 BBR + `fq`；进阶按实测调优 | 推荐 | 先开 2 行原生 BBR；单线程跑不满再看 [TCP 调优详解](docs/tcp-tuning.md) |
@@ -56,38 +56,11 @@ nexttrace 211.136.192.6
 
 ---
 
-## 二、安全底线：SSH 密钥、防火墙与可选加固
+## 二、安全底线：防火墙、防爆破与 SSH 加固
 
-公网 IP 接上网几分钟就会收到 22 端口的扫描尝试。先把登录验证和端口访问收紧，后面的操作都在受保护的状态下进行。
+公网 IP 接上网几分钟就会收到 22 端口的扫描尝试。先配置防火墙、改端口或装上 Fail2ban，再根据自己多设备登录的习惯决定要不要换成密钥登录。
 
-### 1. 配 Ed25519 密钥并关掉密码登录（必做）
-
-挡住暴力破解靠的是密钥登录加关闭密码，改端口只能减少扫描日志。
-
-先在你自己的电脑终端（Mac / Linux / Windows PowerShell）生成密钥并上传公钥：
-
-```bash
-ssh-keygen -t ed25519
-ssh-copy-id root@你的VPS_IP
-```
-
-上传后立刻新开一个终端窗口运行 `ssh root@你的VPS_IP`，确认不用输密码就能登录进去。确认成功再回到 VPS 上关掉密码登录：
-
-```bash
-cat > /etc/ssh/sshd_config.d/99-foxvps-auth.conf << 'EOF'
-PubkeyAuthentication yes
-PasswordAuthentication no
-EOF
-
-sshd -t && (systemctl reload ssh || systemctl reload sshd)
-
-# 核对最终生效值，必须看到 passwordauthentication no
-sshd -T | grep -E '^(passwordauthentication|pubkeyauthentication) '
-```
-
-如果输出里仍是 `passwordauthentication yes`，通常是云镜像自带的 `/etc/ssh/sshd_config.d/50-cloud-init.conf` 排在前面先被读取了。SSH 同名参数遵循“先读到的生效”，跑 `grep -rn PasswordAuthentication /etc/ssh/` 找到对应行改成 `no` 或注释掉，再重载服务并复查一次。
-
-### 2. 开启 UFW 防火墙（必做）
+### 1. 开启 UFW 防火墙（必做）
 
 如果系统还没装 `ufw`，先运行 `apt update && apt install -y ufw`。
 
@@ -107,9 +80,9 @@ ufw status
 
 输入 `ufw enable` 后按提示输入 `y` 回车。阿里云、腾讯云、甲骨文、AWS 等商家的网页后台还有一层安全组或云防火墙，新开端口时两边都要放行。
 
-### 3. 修改 SSH 端口（可选）
+### 2. 修改 SSH 端口（推荐，NAT 机跳过）
 
-已经关掉密码登录的机器，改端口只用来让认证日志清静一点。操作前确认两件事：
+改用高位端口可以挡掉大部分针对 22 端口的常规扫描，认证日志也会少很多。操作前确认两件事：
 
 - NAT 共享 IPv4 的机器不要改 SSH 端口，外网入口依赖商家后台端口映射。
 - 保持当前窗口不要关，等新端口测通后再删掉 22 端口的放行规则。
@@ -140,9 +113,9 @@ ss -tlnp | grep "${NEW_PORT}"
 
 Ubuntu 24.04 和 26.04 LTS 默认由 `ssh.socket` 接管端口，只重启 `ssh` 或 `sshd` 端口不会变化。看到新端口已在监听后，另开终端用 `ssh -p 55555 root@你的VPS_IP` 测试登录。确认能登进去，再回到 VPS 执行 `ufw delete allow ssh`。如果 `ss -tlnp` 里看到 `22` 仍开着，用 `grep -rn '^Port' /etc/ssh/` 检查并注释旧的 `Port 22`，再执行一次重启命令。
 
-### 4. Fail2ban（按需）
+### 3. 安装 Fail2ban 防爆破（推荐，保留密码登录时建议装）
 
-如果已经关掉密码登录、只保留 SSH 密钥且不跑公网 Web 服务，跳过 Fail2ban 可以省下一点常驻内存。仍然保留密码登录，或者跑了多个公网服务需要按日志自动封 IP 时，再装它。
+密码登录操作简单，跨电脑和手机连接也方便，目前仍是大多数人的默认方式。保留密码登录时，用强密码配合 Fail2ban 自动封禁连续试错的 IP，能挡住绝大多数暴力破解。（如果后面在第 4 步关掉了密码只用密钥、而且不跑公网 Web 服务，跳过 Fail2ban 可以省一点常驻内存。）
 
 Debian 12 / 13 默认不装 `rsyslog`，磁盘上没有 `/var/log/auth.log`，老配置写死该路径会启动报错。这里统一走 `backend = systemd` 并联动 `ufw`：
 
@@ -159,7 +132,7 @@ banaction_allports = ufw
 [sshd]
 enabled = true
 backend = systemd
-port = ssh       # 若上面改了 SSH 端口，这里同步改为实际数字，如 55555
+port = ssh       # 若第 2 步改了 SSH 端口，这里同步改为实际数字，如 55555
 maxretry = 3
 findtime = 10m
 bantime = 24h
@@ -170,6 +143,33 @@ fail2ban-client status sshd
 ```
 
 如果没装 UFW，把两处 `ufw` 分别换成 `nftables` 和 `nftables[type=allports]`。
+
+### 4. 配置 Ed25519 密钥并关闭密码登录（可选）
+
+密钥登录安全性更高，但多设备使用时需要管理私钥文件，操作门槛比密码登录高一些。如果只在固定电脑上使用、或者同时管理多台服务器希望免密登录，可以按下面步骤开启；平时习惯用强密码的机器跳过这一步即可。
+
+先在你自己的电脑终端（Mac / Linux / Windows PowerShell）生成密钥并上传公钥（第 2 步改过端口就把 `55555` 换成实际端口，没改则去掉 `-p 55555`）：
+
+```bash
+ssh-keygen -t ed25519
+ssh-copy-id -p 55555 root@你的VPS_IP
+```
+
+上传后立刻新开一个终端窗口运行 `ssh -p 55555 root@你的VPS_IP`，确认不用输密码就能登录进去。确认成功再回到 VPS 上关掉密码登录：
+
+```bash
+cat > /etc/ssh/sshd_config.d/99-foxvps-auth.conf << 'EOF'
+PubkeyAuthentication yes
+PasswordAuthentication no
+EOF
+
+sshd -t && (systemctl reload ssh || systemctl reload sshd)
+
+# 核对最终生效值，必须看到 passwordauthentication no
+sshd -T | grep -E '^(passwordauthentication|pubkeyauthentication) '
+```
+
+如果输出里仍是 `passwordauthentication yes`，通常是云镜像自带的 `/etc/ssh/sshd_config.d/50-cloud-init.conf` 排在前面先被读取了。SSH 同名参数遵循“先读到的生效”，跑 `grep -rn PasswordAuthentication /etc/ssh/` 找到对应行改成 `no` 或注释掉，再重载服务并复查一次。
 
 ---
 
