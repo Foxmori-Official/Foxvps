@@ -63,7 +63,7 @@
 ## 日常避坑习惯
 
 - **查仓库维护状态**：先看仓库最后更新时间和 Issues，长期停更的工具箱（如自 2023-12 起未再更新的 `BlueSkyXN/SKY-BOX`）不要再往新机上运行。
-- **不熟的脚本先下载再看**：把脚本保存到当前目录用 `less` 扫一遍，确认有没有改动 SSH、防火墙、内核或静默上传数据，再决定是否执行。小内存 Debian 13 不要把大文件下到 `/tmp`（默认是 `tmpfs`）。`foxvps docker` / `foxvps tools` 调用官方上游脚本时均走 HTTPS（`--proto '=https' --proto-redir '=https' --tlsv1.2`）并在执行前提示确认（除非显式传入 `--yes`）；如需逐行审查，请先用 `curl -o` 下载查看。
+- **不熟的脚本先下载再看**：把脚本保存到当前目录用 `less` 扫一遍，确认有没有改动 SSH、防火墙、内核或静默上传数据，再决定是否执行。小内存 Debian 13 不要把大文件下到 `/tmp`（默认是 `tmpfs`）。`foxvps docker` / `foxvps tools` 调用对应上游或社区开源脚本（如 `get.docker.com`、`linuxmirrors.cn`、`Bench.sh`、`NextTrace`、`NodeQuality`）时均走 HTTPS（`--proto '=https' --proto-redir '=https' --tlsv1.2`）并在执行前默认提示确认（回车默认取消，除非显式传入 `--yes`）；如需逐行审查，请先用 `curl -o` 下载查看。
 - **分享结果前脱敏**：聚合测试脚本常生成第三方在线报告链接，公开发帖前遮掉公网 IP、主机名和商家备注。
 
 ---

@@ -274,6 +274,7 @@ tc qdisc replace dev 你的网卡名 root fq
 
 ```bash
 curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/Kylin010/tcpfit/main/tcpfit.sh -o ~/tcpfit.sh
+less ~/tcpfit.sh   # 执行前先快速审查脚本内容
 bash ~/tcpfit.sh detect
 # 仅在做好快照并保留 VNC 控制台后，运行：
 # bash ~/tcpfit.sh

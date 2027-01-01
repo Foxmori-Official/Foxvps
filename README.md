@@ -396,7 +396,7 @@ swapon --show && free -h
 
 *(手动创建的 `/etc/sysctl.d/99-zz-foxvps-memory.conf` 不含 Foxvps 托管标记，`foxvps rollback` 不会自动删除它。)*
 
-磁盘比内存慢得多，`vm.swappiness` 调低到 `10` 是为了尽量少读写硬盘。根分区为 Btrfs 文件系统时，推荐直接用 `btrfs filesystem mkswapfile --size 2g /swapfile`；如果手动用 `dd`，必须先对空文件执行 `chattr +C /swapfile` 关闭写时复制，再写入数据。
+磁盘比内存慢得多，`vm.swappiness` 调低到 `10` 是为了尽量少读写硬盘。根分区为 Btrfs 文件系统时，推荐直接用 `btrfs filesystem mkswapfile --size 2g /swapfile`；如果手动用 `dd`，必须先用 `install -m 600 /dev/null /swapfile` 创建 600 权限空文件并执行 `chattr +C /swapfile` 关闭写时复制，写入数据后再执行 `chmod 600 /swapfile`。
 
 ---
 

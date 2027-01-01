@@ -22,7 +22,7 @@ Linux 会把暂时空闲的内存拿来缓存磁盘文件（Page Cache），真�
 需要注意两件事：
 
 - 硬盘延迟远高于内存，一旦活跃数据反复往硬盘上倒腾，`iowait` 会飙升、SSH 输入发卡。因此传统磁盘 SWAP 通常把 `vm.swappiness` 调低到 `10`（默认 `60`），非到内存真紧张不用硬盘。
-- 根分区使用 Btrfs 文件系统时，推荐直接用 `btrfs filesystem mkswapfile --size 2g /swapfile`；如果手动创建，必须先建空文件并执行 `chattr +C /swapfile` 关闭写时复制（CoW），再写入数据。
+- 根分区使用 Btrfs 文件系统时，推荐直接用 `btrfs filesystem mkswapfile --size 2g /swapfile`；如果手动创建，必须先用 `install -m 600 /dev/null /swapfile` 创建 600 权限空文件并执行 `chattr +C /swapfile` 关闭写时复制（CoW），写入数据后再执行 `chmod 600 /swapfile`。
 
 ### 2. ZRAM
 
