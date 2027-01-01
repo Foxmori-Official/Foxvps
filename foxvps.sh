@@ -2430,7 +2430,8 @@ cmd_ssh_key() {
       fi
     }
     _expand_ssh_ak_path() {
-      local tok="$1" home="$2" user="$3" uid="$4" out="" i=0 len="${#tok}" ch nxt
+      local tok="$1" home="$2" user="$3" uid="$4" out="" i=0 len=0 ch nxt
+      len="${#tok}"
       while [ "$i" -lt "$len" ]; do
         ch="${tok:$i:1}"
         if [ "$ch" = "%" ] && [ $(( i + 1 )) -lt "$len" ]; then
