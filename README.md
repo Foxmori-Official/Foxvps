@@ -317,7 +317,7 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 EOF
 
-mkdir -p /run/sshd && sshd -t && (systemctl reload ssh || systemctl reload sshd || { systemctl stop ssh.service 2>/dev/null || true; systemctl restart ssh.socket; })
+mkdir -p /run/sshd && sshd -t && if systemctl is-active --quiet ssh.socket; then systemctl reload ssh 2>/dev/null || { systemctl stop ssh.service 2>/dev/null || true; systemctl restart ssh.socket; }; else systemctl reload ssh || systemctl reload sshd; fi
 
 # 使用非回环远端上下文核对最终生效值（避免 Match Address 127.0.0.1 遮蔽），必须看到 passwordauthentication no 和 kbdinteractiveauthentication no
 sshd -T -C user=root,host=remote.invalid,addr=203.0.113.1 | grep -E '^(passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication) '
