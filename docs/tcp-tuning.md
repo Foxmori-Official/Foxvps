@@ -230,14 +230,14 @@ ss -tin state established | head -n 40
 
 **档位一：基础稳妥档（大多数人停在这里就够）**
 
-只写 `/etc/sysctl.d/99-bbr.conf` 开启原生 BBR + `fq`（命令见 [README 第五步](../README.md#五网络与-tcp-调优)）。
+只写 `/etc/sysctl.d/99-zz-bbr.conf` 开启原生 BBR + `fq`（命令见 [README 第五步](../README.md#五网络与-tcp-调优)）。
 
 **档位二：按机手调档（已确认跨海单流受窗口限制）**
 
 下面是一个以 **2GB 内存 + 500Mbps 端口 + 跨海 RTT 约 180ms** 为例的独立模板。按上文 BDP 表改成符合你自己机器的数值后再写入：
 
 ```bash
-cat > /etc/sysctl.d/99-tcp-tuning.conf << 'EOF'
+cat > /etc/sysctl.d/99-zz-tcp-tuning.conf << 'EOF'
 # 拥塞控制与队列
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
@@ -259,7 +259,7 @@ sysctl --system
 tc qdisc replace dev 你的网卡名 root fq
 ```
 
-*(若与 `99-bbr.conf` 并存，两处数值保持一致即可；想只保留一份也可以删掉 `99-bbr.conf`。)*
+*(若与 `99-zz-bbr.conf` 并存，两处数值保持一致即可；想只保留一份也可以删掉 `99-zz-bbr.conf`。)*
 
 **档位三：实测自动档（怀疑存在商家硬限速器、已打快照且有控制台）**
 
@@ -278,7 +278,7 @@ bash ~/tcpfit.sh detect
 
 如果变慢、重传增加或者想恢复原状：
 
-- **档位二回滚**：删除 `/etc/sysctl.d/99-tcp-tuning.conf`，执行 `sysctl --system`；需要恢复队列规则时执行 `tc qdisc replace dev 你的网卡名 root fq_codel`（或重启网络/机器）。
+- **档位二回滚**：删除 `/etc/sysctl.d/99-zz-tcp-tuning.conf`，执行 `sysctl --system`；需要恢复队列规则时执行 `tc qdisc replace dev 你的网卡名 root fq_codel`（或重启网络/机器）。
 - **档位三（`tcpfit`）回滚**：直接运行 `tcpfit rollback` 按首次快照还原；完全不用了再运行 `tcpfit uninstall`。
 
 ---

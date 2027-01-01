@@ -197,7 +197,7 @@ NEW_PORT=55555
 
 ufw allow "${NEW_PORT}/tcp"
 
-cat > /etc/ssh/sshd_config.d/99-foxvps-port.conf << EOF
+cat > /etc/ssh/sshd_config.d/00-foxvps-port.conf << EOF
 Port ${NEW_PORT}
 EOF
 
@@ -223,7 +223,7 @@ Ubuntu 24.04 和 26.04 LTS 默认由 `ssh.socket` 接管端口，只重启 `ssh`
 Debian 12 / 13 默认不装 `rsyslog`，磁盘上没有 `/var/log/auth.log`，老配置写死该路径会启动报错。这里统一走 `backend = systemd` 并联动 `ufw`：
 
 ```bash
-apt install -y fail2ban
+apt install -y fail2ban python3-systemd
 
 cat > /etc/fail2ban/jail.d/99-foxvps.local << 'EOF'
 [DEFAULT]
@@ -235,7 +235,8 @@ banaction_allports = ufw
 [sshd]
 enabled = true
 backend = systemd
-port = ssh       # 若第 2 步改了 SSH 端口，这里同步改为实际数字，如 55555
+# 若第 2 步改了 SSH 端口，这里同步改为实际数字，如 55555（不要写行内 # 注释）
+port = ssh
 maxretry = 3
 findtime = 10m
 bantime = 24h
@@ -295,15 +296,16 @@ ssh -p 55555 root@你的VPS_IP
 **第 4 步：确认成功后再在 VPS 上关闭密码登录**
 
 ```bash
-cat > /etc/ssh/sshd_config.d/99-foxvps-auth.conf << 'EOF'
+cat > /etc/ssh/sshd_config.d/00-foxvps-auth.conf << 'EOF'
 PubkeyAuthentication yes
 PasswordAuthentication no
+KbdInteractiveAuthentication no
 EOF
 
-sshd -t && (systemctl reload ssh || systemctl reload sshd)
+sshd -t && (systemctl reload ssh || systemctl reload sshd || systemctl restart ssh.socket)
 
-# 核对最终生效值，必须看到 passwordauthentication no
-sshd -T | grep -E '^(passwordauthentication|pubkeyauthentication) '
+# 核对最终生效值，必须看到 passwordauthentication no 和 kbdinteractiveauthentication no
+sshd -T -C user=root,host=localhost,addr=127.0.0.1 | grep -E '^(passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication) '
 ```
 
 如果输出里仍是 `passwordauthentication yes`，通常是云镜像自带的 `/etc/ssh/sshd_config.d/50-cloud-init.conf` 排在前面先被读取了。SSH 同名参数遵循“先读到的生效”，跑 `grep -rn PasswordAuthentication /etc/ssh/` 找到对应行改成 `no` 或注释掉，再重载服务并复查一次。
@@ -336,13 +338,14 @@ swap-priority = 100
 fs-type = swap
 EOF
 
-cat > /etc/sysctl.d/99-zram.conf << 'EOF'
+cat > /etc/sysctl.d/99-zz-zram.conf << 'EOF'
 vm.swappiness = 100
 vm.page-cluster = 0
 EOF
 
+modprobe zram
 systemctl daemon-reload
-systemctl start /dev/zram0
+systemctl start dev-zram0.swap || systemctl start systemd-zram-setup@zram0.service
 sysctl --system
 zramctl
 ```
@@ -350,7 +353,7 @@ zramctl
 使用纯 ZRAM 时 `vm.swappiness` 调高到 `100`、`vm.page-cluster` 设为 `0`，让系统积极压缩冷内存页腾出空间。如果精简云内核未编译 `zram` 模块导致启动失败，运行下面命令清理配置并恢复默认值，再改用方案 B：
 
 ```bash
-rm -f /etc/systemd/zram-generator.conf /etc/sysctl.d/99-zram.conf
+rm -f /etc/systemd/zram-generator.conf /etc/sysctl.d/99-zz-zram.conf
 systemctl daemon-reload
 sysctl -w vm.swappiness=60 vm.page-cluster=3
 ```
@@ -363,15 +366,15 @@ chmod 600 /swapfile
 mkswap /swapfile
 swapon /swapfile
 
-grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+grep -qE '^/swapfile[[:space:]]' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
 
-echo 'vm.swappiness = 10' > /etc/sysctl.d/99-swap.conf
+echo 'vm.swappiness = 10' > /etc/sysctl.d/99-zz-swap.conf
 sysctl --system
 
 swapon --show && free -h
 ```
 
-磁盘比内存慢得多，`vm.swappiness` 调低到 `10` 是为了尽量少读写硬盘。根分区为 Btrfs 文件系统时，创建后、写数据前需先执行 `chattr +C /swapfile` 关闭写时复制。
+磁盘比内存慢得多，`vm.swappiness` 调低到 `10` 是为了尽量少读写硬盘。根分区为 Btrfs 文件系统时，推荐直接用 `btrfs filesystem mkswapfile --size 2g /swapfile`；如果手动用 `dd`，必须先对空文件执行 `chattr +C /swapfile` 关闭写时复制，再写入数据。
 
 ---
 
@@ -386,7 +389,7 @@ swapon --show && free -h
 Debian 13 已经移除了 `/etc/sysctl.conf`，参数必须写入 `/etc/sysctl.d/`。先做下面这 2 行基础配置：
 
 ```bash
-cat > /etc/sysctl.d/99-bbr.conf << 'EOF'
+cat > /etc/sysctl.d/99-zz-bbr.conf << 'EOF'
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 EOF

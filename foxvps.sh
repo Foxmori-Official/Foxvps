@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.3.1 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.4.0 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -9,8 +9,9 @@
 set -uo pipefail
 umask 022
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+export LC_MESSAGES=C
 
-VERSION="2.3.1"
+VERSION="2.4.0"
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
 INSTALL_BIN="/usr/local/bin/foxvps"
 
@@ -29,6 +30,10 @@ ZRAM_BACKUP="${BACKUP_DIR}/zram-generator.conf.orig"
 JOURNAL_CONF="/etc/systemd/journald.conf.d/99-foxvps.conf"
 SSH_PORT_CONF="/etc/ssh/sshd_config.d/00-foxvps-port.conf"
 SSH_AUTH_CONF="/etc/ssh/sshd_config.d/00-foxvps-auth.conf"
+SSH_SOCKET_DROPIN="/etc/systemd/system/ssh.socket.d/99-foxvps-port.conf"
+SSH_PORT_BACKUP="${BACKUP_DIR}/00-foxvps-port.orig"
+SSH_AUTH_BACKUP="${BACKUP_DIR}/00-foxvps-auth.orig"
+SSH_SOCKET_BACKUP="${BACKUP_DIR}/ssh-socket-port.orig"
 F2B_CONF="/etc/fail2ban/jail.d/99-foxvps.local"
 SWAPFILE="/swapfile"
 SWAP_OWNED="${STATE_DIR}/swapfile.owned"
@@ -79,7 +84,7 @@ apt_update_once() {
   fi
   info "刷新软件包清单..."
   local apt_err=""
-  if apt_err="$(DEBIAN_FRONTEND=noninteractive apt-get update -qq 2>&1)"; then
+  if apt_err="$(LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get update -qq 2>&1 9>&-)"; then
     APT_UPDATED=1
     return 0
   fi
@@ -87,7 +92,7 @@ apt_update_once() {
   if printf '%s\n' "$apt_err" | grep -qE 'Release file for .* (is expired|is not valid yet)'; then
     warn "检测到镜像站 Release 文件有效期异常（常见于云商镜像站同步延迟或系统时间未对时）"
     warn "保持 GPG 签名校验，跳过 Valid-Until 检查重试 apt-get update（后续建议换源或注释过期仓库）..."
-    DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Check-Valid-Until=false update -qq \
+    LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Check-Valid-Until=false update -qq 9>&- \
       || die "apt-get update 仍然失败，请检查 /etc/apt/sources.list"
     APT_UPDATED=1
     return 0
@@ -97,7 +102,9 @@ apt_update_once() {
 
 apt_install() {
   apt_update_once
-  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@" || die "安装软件包失败: $*"
+  LC_ALL=C DEBIAN_FRONTEND=noninteractive UCF_FORCE_CONFFOLD=1 NEEDRESTART_MODE=a \
+    apt-get -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" \
+    install -y --no-install-recommends "$@" 9>&- || die "安装软件包失败: $*"
 }
 
 take_lock() {
@@ -128,17 +135,37 @@ confirm() {
   esac
 }
 
+require_confirm() {
+  local prompt="$1" default="${2:-n}" yes_flag="${3:-0}"
+  [ "$yes_flag" -eq 1 ] && return 0
+  [ -t 0 ] || die "非交互模式执行此操作请显式传入 --yes"
+  confirm "$prompt" "$default" || die "已取消"
+}
+
+append_line_safe() {
+  local file="$1" line="$2"
+  mkdir -p "$(dirname "$file")"
+  if [ -s "$file" ] && [ "$(tail -c 1 "$file" 2>/dev/null | wc -l | tr -d ' ')" -eq 0 ]; then
+    printf '\n' >> "$file"
+  fi
+  printf '%s\n' "$line" >> "$file"
+}
+
 is_uint() {
   [[ "${1:-}" =~ ^[0-9]+$ ]]
 }
 
+is_valid_port() {
+  is_uint "${1:-}" && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
 # ── 自动检测 ────────────────────────────────────────────────────────────────
 detect_virt() {
+  local v=""
   if command -v systemd-detect-virt >/dev/null 2>&1; then
-    systemd-detect-virt 2>/dev/null || echo "unknown"
-  else
-    echo "unknown"
+    v="$(systemd-detect-virt 2>/dev/null || true)"
   fi
+  echo "${v:-unknown}"
 }
 
 is_container_virt() {
@@ -149,58 +176,142 @@ is_container_virt() {
 }
 
 detect_default_iface() {
-  ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'
+  local iface=""
+  iface="$(LC_ALL=C ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+  if [ -z "$iface" ]; then
+    iface="$(LC_ALL=C ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+  fi
+  printf '%s' "$iface"
 }
 
 detect_root_qdisc() {
   local iface="$1"
   [ -n "$iface" ] || { echo "unknown"; return; }
-  tc qdisc show dev "$iface" 2>/dev/null | awk '$1=="qdisc"{for(i=1;i<=NF;i++) if($i=="root"){print $2; exit}}'
+  LC_ALL=C tc qdisc show dev "$iface" 2>/dev/null | awk '$1=="qdisc"{for(i=1;i<=NF;i++) if($i=="root"){print $2; exit}}'
+}
+
+iface_uses_fq() {
+  local iface="$1" root_q children non_fq
+  [ -n "$iface" ] && command -v tc >/dev/null 2>&1 || return 1
+  root_q="$(detect_root_qdisc "$iface")"
+  [ "$root_q" = "fq" ] && return 0
+  if [ "$root_q" = "mq" ]; then
+    children="$(LC_ALL=C tc qdisc show dev "$iface" 2>/dev/null | awk '$1=="qdisc" && $0 !~ / root / {print $2}')"
+    [ -n "$children" ] || return 1
+    non_fq="$(printf '%s\n' "$children" | grep -vx 'fq' || true)"
+    [ -z "$non_fq" ] && return 0
+  fi
+  return 1
 }
 
 detect_ram_mb() {
-  awk '/MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 0
+  LC_ALL=C awk '/MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 0
 }
 
 detect_root_avail_mb() {
-  df -Pm / 2>/dev/null | awk 'NR==2 {print $4}' || echo 0
+  LC_ALL=C df -Pm / 2>/dev/null | awk 'NR==2 {print $4}' || echo 0
 }
 
 detect_root_total_gb() {
-  df -Pm / 2>/dev/null | awk 'NR==2 {printf "%d", ($2 + 512) / 1024}' || echo 0
+  LC_ALL=C df -Pm / 2>/dev/null | awk 'NR==2 {printf "%d", ($2 + 512) / 1024}' || echo 0
 }
 
 detect_root_fstype() {
-  df -T / 2>/dev/null | awk 'NR==2 {print $2}' || echo "unknown"
+  LC_ALL=C df -T / 2>/dev/null | awk 'NR==2 {print $2}' || echo "unknown"
+}
+
+detect_timezone() {
+  local tz=""
+  if command -v timedatectl >/dev/null 2>&1; then
+    tz="$(timedatectl show -p Timezone --value 2>/dev/null || true)"
+  fi
+  if [ -z "$tz" ] && [ -L /etc/localtime ]; then
+    tz="$(readlink -f /etc/localtime 2>/dev/null | sed 's|^.*/zoneinfo/||' || true)"
+  fi
+  if [ -z "$tz" ] && [ -f /etc/timezone ]; then
+    tz="$(tr -d '[:space:]' < /etc/timezone 2>/dev/null || true)"
+  fi
+  printf '%s' "$tz"
+}
+
+sshd_dump_config() {
+  mkdir -p /run/sshd 2>/dev/null || true
+  command -v sshd >/dev/null 2>&1 || return 0
+  LC_ALL=C sshd -T -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null \
+    || LC_ALL=C sshd -T 2>/dev/null \
+    || true
 }
 
 detect_ssh_ports() {
+  local cfg raw="" p
+  cfg="$(sshd_dump_config)"
+  if [ -n "$cfg" ]; then
+    raw="$(printf '%s\n' "$cfg" | awk '
+      $1=="port" && $2~/^[0-9]+$/ {print $2}
+      $1=="listenaddress" {
+        n=split($2,a,":");
+        if (n>=2 && a[n]~/^[0-9]+$/) print a[n]
+      }')"
+  fi
+  if systemctl is-active --quiet ssh.socket 2>/dev/null; then
+    local sock_listen
+    sock_listen="$(LC_ALL=C systemctl show -p Listen --value ssh.socket 2>/dev/null || true)"
+    if [ -n "$sock_listen" ]; then
+      local tok
+      for tok in $sock_listen; do
+        if [[ "$tok" =~ :([0-9]+)$ ]]; then
+          raw+=$'\n'"${BASH_REMATCH[1]}"
+        elif [[ "$tok" =~ ^[0-9]+$ ]]; then
+          raw+=$'\n'"$tok"
+        fi
+      done
+    fi
+  fi
+  if command -v ss >/dev/null 2>&1; then
+    local ss_ports
+    ss_ports="$(LC_ALL=C ss -tlnp 2>/dev/null | awk '/"sshd"/ {n=split($4,a,":"); p=a[n]; if(p~/^[0-9]+$/) print p}')"
+    [ -n "$ss_ports" ] && raw+=$'\n'"$ss_ports"
+  fi
   local ports=""
-  mkdir -p /run/sshd 2>/dev/null || true
-  if command -v sshd >/dev/null 2>&1; then
-    ports="$(sshd -T 2>/dev/null | awk '$1=="port"{print $2}' | sort -nu | tr '\n' ' ')"
-  fi
-  if [ -z "${ports// /}" ] && command -v ss >/dev/null 2>&1; then
-    ports="$(ss -tlnp 2>/dev/null | awk '/sshd|ssh\.socket/ {n=split($4,a,":"); p=a[n]; if(p~/^[0-9]+$/) print p}' | sort -nu | tr '\n' ' ')"
-  fi
-  ports="${ports#"${ports%%[![:space:]]*}"}"
-  ports="${ports%"${ports##*[![:space:]]}"}"
+  for p in $(printf '%s\n' "$raw" | grep -E '^[0-9]+$' | sort -nu || true); do
+    is_valid_port "$p" && ports="${ports} ${p}"
+  done
+  ports="${ports# }"
   [ -n "$ports" ] && echo "$ports" || echo "22"
 }
 
 ssh_password_auth_enabled() {
-  mkdir -p /run/sshd 2>/dev/null || true
-  if command -v sshd >/dev/null 2>&1; then
-    local v
-    v="$(sshd -T 2>/dev/null | awk '$1=="passwordauthentication"{print $2; exit}')"
-    [ "$v" = "no" ] && return 1
+  local cfg pw kbd
+  cfg="$(sshd_dump_config)"
+  if [ -n "$cfg" ]; then
+    pw="$(printf '%s\n' "$cfg" | awk '$1=="passwordauthentication"{print $2; exit}')"
+    kbd="$(printf '%s\n' "$cfg" | awk '$1=="kbdinteractiveauthentication"{print $2; exit}')"
+    if [ "$pw" = "no" ] && { [ -z "$kbd" ] || [ "$kbd" = "no" ]; }; then
+      return 1
+    fi
   fi
   return 0
 }
 
 ufw_is_active() {
   command -v ufw >/dev/null 2>&1 || return 1
-  ufw status 2>/dev/null | head -n 1 | grep -q '^Status: active'
+  LC_ALL=C ufw status 2>/dev/null | awk 'NR==1{ok=($0~/^Status: active/)} END{exit !ok}'
+}
+
+sync_fail2ban_sshd_ports() {
+  local ports_csv="$1" tmp
+  [ -f "$F2B_CONF" ] || return 0
+  tmp="$(mktemp "${F2B_CONF}.XXXXXX")" || return 1
+  awk -v newp="$ports_csv" '
+    /^\[/ { in_sshd = ($0 ~ /^\[sshd\][[:space:]]*$/) }
+    in_sshd && $0 ~ /^[[:space:]]*port[[:space:]]*=/ {
+      print "port = " newp
+      done = 1
+      next
+    }
+    { print }
+  ' "$F2B_CONF" > "$tmp" && chmod --reference="$F2B_CONF" "$tmp" 2>/dev/null && mv -f "$tmp" "$F2B_CONF" || { rm -f "$tmp"; return 1; }
+  systemctl reload fail2ban 9>&- 2>/dev/null || systemctl restart fail2ban 9>&- 2>/dev/null || true
 }
 
 active_non_zram_swap() {
@@ -244,26 +355,95 @@ recommend_memory_plan() {
   fi
 }
 
-detect_docker_region() {
-  local src_files="/etc/apt/sources.list"
+active_apt_uris() {
+  local f
+  local -a files=()
+  [ -f /etc/apt/sources.list ] && files+=("/etc/apt/sources.list")
   if [ -d /etc/apt/sources.list.d ]; then
-    src_files="${src_files} $(find /etc/apt/sources.list.d -maxdepth 1 -type f 2>/dev/null | tr '\n' ' ')"
+    for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+      [ -f "$f" ] && files+=("$f")
+    done
   fi
-  # shellcheck disable=SC2086
-  if grep -qsEi 'huaweicloud|aliyun|aliyuncs|tsinghua|ustc|tencent|tencentyun|163\.com|\.cn/(debian|ubuntu)' $src_files 2>/dev/null; then
+  [ "${#files[@]}" -gt 0 ] || return 0
+  for f in "${files[@]}"; do
+    case "$f" in
+      *.sources)
+        awk '
+          BEGIN { RS=""; ORS="\n" }
+          /^[[:space:]]*Enabled:[[:space:]]*[Nn][Oo][[:space:]]*$/ { next }
+          {
+            n = split($0, lines, "\n")
+            skip = 0
+            for (i=1; i<=n; i++) {
+              if (lines[i] ~ /^[[:space:]]*Enabled:[[:space:]]*[Nn][Oo][[:space:]]*$/) skip = 1
+            }
+            if (skip) next
+            for (i=1; i<=n; i++) {
+              if (lines[i] ~ /^[[:space:]]*#/) continue
+              if (lines[i] ~ /^[[:space:]]*URIs:/) print lines[i]
+            }
+          }
+        ' "$f" 2>/dev/null || true
+        ;;
+      *)
+        grep -E '^[[:space:]]*deb(-src)?[[:space:]]' "$f" 2>/dev/null || true
+        ;;
+    esac
+  done
+}
+
+detect_docker_region() {
+  if active_apt_uris | grep -qiE 'huaweicloud|aliyun|aliyuncs|tsinghua|ustc|tencent|tencentyun|163\.com|\.cn/(debian|ubuntu)'; then
     echo "cn"
   else
     echo "global"
   fi
 }
 
+list_distro_apt_files() {
+  local os_id codename f
+  os_id="$(. /etc/os-release 2>/dev/null && printf '%s' "${ID:-}" || true)"
+  codename="$(. /etc/os-release 2>/dev/null && printf '%s' "${VERSION_CODENAME:-}" || true)"
+  [ -f /etc/apt/sources.list ] && printf '%s\n' "/etc/apt/sources.list"
+  if [ -d /etc/apt/sources.list.d ]; then
+    for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+      [ -f "$f" ] || continue
+      case "$(basename "$f")" in
+        debian.sources|ubuntu.sources) printf '%s\n' "$f" ;;
+        *docker*|*nodesource*|*cloudflare*|*tailscale*|*caddy*|*nginx*|*google*) continue ;;
+        *)
+          if [ -n "$codename" ] && grep -qsE "(deb\.debian\.org|archive\.ubuntu\.com|security\.ubuntu\.com|ports\.ubuntu\.com|/debian|/ubuntu)" "$f" \
+            && grep -qsE "(^|[[:space:]])${codename}(-updates|-backports|-security)?([[:space:]]|$)" "$f"; then
+            printf '%s\n' "$f"
+          fi
+          ;;
+      esac
+    done
+  fi
+}
+
 detect_apt_mirror_summary() {
-  local files=() f hosts
-  for f in /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list; do
-    [ -f "$f" ] && files+=("$f")
-  done
-  [ "${#files[@]}" -gt 0 ] || { echo "未检测到"; return 0; }
-  hosts="$(grep -hE '^[[:space:]]*(URIs:|deb[[:space:]])' "${files[@]}" 2>/dev/null \
+  local f hosts="" uris=""
+  while IFS= read -r f; do
+    [ -f "$f" ] || continue
+    case "$f" in
+      *.sources)
+        uris+=$'\n'"$(awk '
+          BEGIN { RS=""; ORS="\n" }
+          {
+            n = split($0, lines, "\n"); skip = 0
+            for (i=1; i<=n; i++) if (lines[i] ~ /^[[:space:]]*Enabled:[[:space:]]*[Nn][Oo][[:space:]]*$/) skip = 1
+            if (skip) next
+            for (i=1; i<=n; i++) if (lines[i] !~ /^[[:space:]]*#/ && lines[i] ~ /^[[:space:]]*URIs:/) print lines[i]
+          }
+        ' "$f" 2>/dev/null || true)"
+        ;;
+      *)
+        uris+=$'\n'"$(grep -E '^[[:space:]]*deb[[:space:]]' "$f" 2>/dev/null | grep -vE 'docker|nodesource|cloudflare|tailscale' || true)"
+        ;;
+    esac
+  done < <(list_distro_apt_files)
+  hosts="$(printf '%s\n' "$uris" \
     | grep -oE 'https?://[^/[:space:]]+' \
     | sed -E 's|^https?://||' \
     | sort -u \
@@ -282,15 +462,16 @@ short_swap_status() {
 take_snapshot() {
   [ -f "$SNAPSHOT" ] && return 0
   mkdir -p "$STATE_DIR" "$BACKUP_DIR"
-  local iface qdisc tz swap_existed ufw_active
+  local iface qdisc tz swap_existed ufw_active snap_tmp
   iface="$(detect_default_iface)"
   qdisc="$(detect_root_qdisc "$iface")"
-  tz="$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || echo "")"
+  tz="$(detect_timezone)"
   swap_existed=0
   [ -e "$SWAPFILE" ] && swap_existed=1
   ufw_active=0
   ufw_is_active && ufw_active=1
 
+  snap_tmp="$(mktemp "${SNAPSHOT}.XXXXXX")" || die "创建基线快照临时文件失败"
   {
     printf 'CREATED_AT=%q\n' "$(date -Is 2>/dev/null || date)"
     printf 'DEFAULT_IFACE=%q\n' "$iface"
@@ -305,29 +486,39 @@ take_snapshot() {
       safe_key="${safe_key//-/_}"
       printf 'SYSCTL_%s=%q\n' "$safe_key" "$val"
     done
-  } > "$SNAPSHOT"
+  } > "$snap_tmp" && mv -f "$snap_tmp" "$SNAPSHOT" || { rm -f "$snap_tmp"; die "写入基线快照失败"; }
   ok "已记录首次改动前基线快照: ${SNAPSHOT}"
 }
 
 self_install_quiet() {
   [ "$(id -u)" -eq 0 ] || return 0
-  local src="${BASH_SOURCE[0]:-$0}"
-  if [ -f "$src" ] && [ -r "$src" ] && [[ "$src" != /dev/fd/* ]]; then
-    if [ -f "$INSTALL_BIN" ] && cmp -s "$src" "$INSTALL_BIN" 2>/dev/null; then
+  local src="${BASH_SOURCE[0]:-$0}" tmp=""
+  if [ -f "$src" ] && [ -r "$src" ] && [[ "$src" != /dev/fd/* ]] && [[ "$src" != /proc/self/fd/* ]]; then
+    if [ -f "$INSTALL_BIN" ] && { [ "$src" -ef "$INSTALL_BIN" ] || cmp -s "$src" "$INSTALL_BIN" 2>/dev/null; }; then
       return 0
     fi
-    install -m 755 "$src" "$INSTALL_BIN" 2>/dev/null && \
+    tmp="$(mktemp "$(dirname "$INSTALL_BIN")/.foxvps.XXXXXX" 2>/dev/null || mktemp)" || return 0
+    if cp -f "$src" "$tmp" 2>/dev/null && chmod 755 "$tmp" && mv -f "$tmp" "$INSTALL_BIN" 2>/dev/null; then
       ok "已安装全局命令 ${INSTALL_BIN}，以后直接输入 foxvps 即可打开"
-  elif [ ! -f "$INSTALL_BIN" ]; then
-    if curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 "$REPO_RAW_URL" -o "$INSTALL_BIN" 2>/dev/null; then
-      chmod 755 "$INSTALL_BIN"
-      ok "已安装全局命令 ${INSTALL_BIN}，以后直接输入 foxvps 即可打开"
+    else
+      rm -f "$tmp"
+    fi
+  elif [ ! -s "$INSTALL_BIN" ]; then
+    command -v curl >/dev/null 2>&1 || return 0
+    tmp="$(mktemp "$(dirname "$INSTALL_BIN")/.foxvps.XXXXXX" 2>/dev/null || mktemp)" || return 0
+    if curl -fsSL --connect-timeout 5 --max-time 15 --retry 0 "$REPO_RAW_URL" -o "$tmp" 2>/dev/null \
+      && [ -s "$tmp" ] && head -n 1 "$tmp" | grep -q '^#!/' && bash -n "$tmp" 2>/dev/null; then
+      chmod 755 "$tmp" && mv -f "$tmp" "$INSTALL_BIN" 2>/dev/null \
+        && ok "已安装全局命令 ${INSTALL_BIN}，以后直接输入 foxvps 即可打开"
+    else
+      rm -f "$tmp"
     fi
   fi
 }
 
 download_script() {
   local dest="$1" primary="$2" fallback="${3:-}"
+  command -v curl >/dev/null 2>&1 || die "缺少 curl，请先安装: apt update && apt install -y curl"
   rm -f "$dest"
   if curl -fsSL --retry 2 --retry-delay 2 --connect-timeout 15 --max-time 120 "$primary" -o "$dest" && [ -s "$dest" ]; then
     return 0
@@ -351,16 +542,16 @@ print_compact_header() {
   os_short="$(grep '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"' | sed 's/ GNU\/Linux//')"
   kernel="$(uname -r 2>/dev/null | cut -d- -f1)"
   virt="$(detect_virt)"
-  ram_total="$(free -h 2>/dev/null | awk '/Mem:/ {print $2}')"
-  ram_avail="$(free -h 2>/dev/null | awk '/Mem:/ {print $7}')"
-  disk_total="$(df -h / 2>/dev/null | awk 'NR==2 {print $2}')"
-  disk_avail="$(df -h / 2>/dev/null | awk 'NR==2 {print $4}')"
+  ram_total="$(LC_ALL=C free -h 2>/dev/null | awk '/^Mem:/ {print $2}')"
+  ram_avail="$(LC_ALL=C free -h 2>/dev/null | awk '/^Mem:/ {print $7}')"
+  disk_total="$(LC_ALL=C df -h / 2>/dev/null | awk 'NR==2 {print $2}')"
+  disk_avail="$(LC_ALL=C df -h / 2>/dev/null | awk 'NR==2 {print $4}')"
   iface="$(detect_default_iface)"
   qdisc="$(detect_root_qdisc "$iface")"
   cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo ?)"
   ssh_ports="$(detect_ssh_ports)"
   if command -v ufw >/dev/null 2>&1; then
-    ufw_st="$(ufw status 2>/dev/null | head -n 1 | sed 's/^Status: //')"
+    ufw_st="$(LC_ALL=C ufw status 2>/dev/null | awk 'NR==1{sub(/^Status: /,""); print; exit}')"
   else
     ufw_st="未装"
   fi
@@ -388,17 +579,17 @@ cmd_detect() {
   kernel="$(uname -r 2>/dev/null || echo unknown)"
   virt="$(detect_virt)"
   cpus="$(nproc 2>/dev/null || echo unknown)"
-  ram_total="$(free -h 2>/dev/null | awk '/Mem:/ {print $2}')"
-  ram_avail="$(free -h 2>/dev/null | awk '/Mem:/ {print $7}')"
+  ram_total="$(LC_ALL=C free -h 2>/dev/null | awk '/^Mem:/ {print $2}')"
+  ram_avail="$(LC_ALL=C free -h 2>/dev/null | awk '/^Mem:/ {print $7}')"
   swap_line="$(swapon --show --noheadings 2>/dev/null | tr '\n' ';' | sed 's/;$//' || true)"
   [ -n "$swap_line" ] || swap_line="无"
   zram_line="$(zramctl --noheadings 2>/dev/null | tr '\n' ';' | sed 's/;$//' || true)"
   [ -n "$zram_line" ] || zram_line="未启用"
 
   root_fs="$(detect_root_fstype)"
-  root_info="$(df -h / 2>/dev/null | awk 'NR==2 {print $2 " 总计 / " $4 " 可用 (" $5 ")"}')"
-  tmp_fs="$(df -T /tmp 2>/dev/null | awk 'NR==2 {print $2}')"
-  tmp_info="$(df -h /tmp 2>/dev/null | awk 'NR==2 {print $2 " 总计 / " $4 " 可用"}')"
+  root_info="$(LC_ALL=C df -h / 2>/dev/null | awk 'NR==2 {print $2 " 总计 / " $4 " 可用 (" $5 ")"}')"
+  tmp_fs="$(LC_ALL=C df -T /tmp 2>/dev/null | awk 'NR==2 {print $2}')"
+  tmp_info="$(LC_ALL=C df -h /tmp 2>/dev/null | awk 'NR==2 {print $2 " 总计 / " $4 " 可用"}')"
 
   iface="$(detect_default_iface)"
   qdisc="$(detect_root_qdisc "$iface")"
@@ -416,7 +607,7 @@ cmd_detect() {
   ssh_password_auth_enabled && pw_auth="开启" || pw_auth="已关闭"
 
   if command -v ufw >/dev/null 2>&1; then
-    ufw_st="$(ufw status 2>/dev/null | head -n 1 | sed 's/^Status: //' || echo unknown)"
+    ufw_st="$(LC_ALL=C ufw status 2>/dev/null | awk 'NR==1{sub(/^Status: /,""); print; exit}' || echo unknown)"
   else
     ufw_st="未安装"
   fi
@@ -431,7 +622,8 @@ cmd_detect() {
     docker_st="未安装"
   fi
 
-  tz="$(timedatectl show -p Timezone --value 2>/dev/null || echo unknown)"
+  tz="$(detect_timezone)"
+  [ -n "$tz" ] || tz="unknown"
   ntp="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo unknown)"
   docker_reg="$(detect_docker_region)"
   mem_plan="$(recommend_memory_plan)"
@@ -466,10 +658,10 @@ cmd_status() {
   printf '\n%s=== Foxvps 托管文件与状态 ===%s\n' "$_c_bold" "$_c_reset"
   local f found=0
   for f in \
-    "$SNAPSHOT" "$SWAP_OWNED" "$ZRAM_OWNED" "$APT_OWNED" \
+    "$SNAPSHOT" "$SWAP_OWNED" "$ZRAM_OWNED" "$UFW_OWNED" "$JOURNAL_OWNED" "$F2B_OWNED" "$APT_OWNED" \
     "$SYSCTL_BBR" "$SYSCTL_TCP" "$SYSCTL_MEM" \
     "$ZRAM_CONF" "$JOURNAL_CONF" \
-    "$SSH_PORT_CONF" "$SSH_AUTH_CONF" "$F2B_CONF"; do
+    "$SSH_PORT_CONF" "$SSH_AUTH_CONF" "$SSH_SOCKET_DROPIN" "$F2B_CONF"; do
     if [ -e "$f" ]; then
       printf '  [存在] %s\n' "$f"
       found=1
@@ -505,9 +697,9 @@ cmd_auto() {
   cur_qdisc="$(detect_root_qdisc "$iface")"
   mem_plan="$(recommend_memory_plan)"
 
-  [ "$disk_gb" -le 12 ] && do_journal=1
+  [ "$disk_gb" -le 10 ] && do_journal=1
   ssh_password_auth_enabled && do_f2b=1
-  if [ "$cur_cc" != "bbr" ] || [ "$cur_qdisc" != "fq" ]; then
+  if [ "$cur_cc" != "bbr" ] || ! iface_uses_fq "$iface"; then
     do_bbr=1
   fi
 
@@ -518,7 +710,7 @@ cmd_auto() {
     printf '  1. 基础环境: apt update/upgrade + 安装常用工具 + 上海时区 + 修复 hosts\n'
   fi
   if [ "$do_journal" -eq 1 ]; then
-    printf '  2. 系统日志: 硬盘约 %sG（<=12G），限制 journald 上限为 200M/50M\n' "$disk_gb"
+    printf '  2. 系统日志: 硬盘约 %sG（<=10G），限制 journald 上限为 200M/50M\n' "$disk_gb"
   else
     printf '  2. 系统日志: 硬盘约 %sG，保留系统默认上限（跳过）\n' "$disk_gb"
   fi
@@ -544,9 +736,7 @@ cmd_auto() {
   fi
   printf '\n  （提示: 改 SSH 端口、配密钥、装 Docker 可按需从主菜单单独进入）\n\n'
 
-  if [ "$yes" -eq 0 ] && [ -t 0 ]; then
-    confirm "确认按上述方案自动执行（全程不再重复询问）？" y || die "已取消"
-  fi
+  require_confirm "确认按上述方案自动执行（全程不再重复询问）？" y "$yes"
 
   take_snapshot
   if [ "$skip_upgrade" -eq 1 ]; then
@@ -564,11 +754,13 @@ cmd_auto() {
     swap:2G) cmd_swap --size 2G ;;
   esac
 
-  [ "$do_bbr" -eq 1 ] && cmd_bbr
+  if [ "$do_bbr" -eq 1 ]; then
+    is_container_virt && warn "容器虚拟化不支持修改 BBR，已跳过" || cmd_bbr
+  fi
 
   printf '\n%s=== 一键初始化已完成 ===%s\n' "$_c_green" "$_c_reset"
   printf '  UFW: %s | SSH 端口: %s | Swap: %s | 网络: %s+%s\n' \
-    "$(ufw status 2>/dev/null | head -n 1 | sed 's/^Status: //')" \
+    "$(LC_ALL=C ufw status 2>/dev/null | awk 'NR==1{sub(/^Status: /,""); print; exit}')" \
     "$(detect_ssh_ports)" \
     "$(short_swap_status)" \
     "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo ?)" \
@@ -582,8 +774,8 @@ cmd_init() {
   local profile="minimal" tz="Asia/Shanghai" skip_upgrade=0
   while [ $# -gt 0 ]; do
     case "$1" in
-      --profile) profile="${2:-minimal}"; shift 2 ;;
-      --tz) tz="${2:-Asia/Shanghai}"; shift 2 ;;
+      --profile) [ $# -ge 2 ] || die "$1 需要参数值"; profile="$2"; shift 2 ;;
+      --tz) [ $# -ge 2 ] || die "$1 需要参数值"; tz="$2"; shift 2 ;;
       --skip-upgrade) skip_upgrade=1; shift ;;
       *) die "未知参数: $1" ;;
     esac
@@ -597,7 +789,9 @@ cmd_init() {
   apt_update_once
   if [ "$skip_upgrade" -eq 0 ]; then
     info "升级现有软件包（apt-get upgrade）..."
-    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y || die "apt-get upgrade 失败"
+    LC_ALL=C DEBIAN_FRONTEND=noninteractive UCF_FORCE_CONFFOLD=1 NEEDRESTART_MODE=a \
+      apt-get -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" \
+      upgrade -y 9>&- || die "apt-get upgrade 失败"
   else
     info "已跳过 apt-get upgrade"
   fi
@@ -610,15 +804,20 @@ cmd_init() {
     apt_install sudo curl wget ca-certificates ufw
   fi
 
-  if command -v timedatectl >/dev/null 2>&1; then
-    info "设置时区为 ${tz}..."
-    timedatectl set-timezone "$tz" || warn "设置时区失败: ${tz}"
+  info "设置时区为 ${tz}..."
+  if ! (command -v timedatectl >/dev/null 2>&1 && timedatectl set-timezone "$tz" 2>/dev/null); then
+    if [ -f "/usr/share/zoneinfo/${tz}" ]; then
+      ln -sf "/usr/share/zoneinfo/${tz}" /etc/localtime
+      printf '%s\n' "$tz" > /etc/timezone
+    else
+      warn "设置时区失败: ${tz}"
+    fi
   fi
 
   local hn
   hn="$(hostname 2>/dev/null || true)"
   if [ -n "$hn" ] && ! grep -qwF "$hn" /etc/hosts 2>/dev/null; then
-    echo "127.0.0.1 ${hn}" >> /etc/hosts
+    append_line_safe /etc/hosts "127.0.0.1 ${hn} # foxvps"
     ok "已在 /etc/hosts 补齐主机名 ${hn}"
   fi
 
@@ -631,17 +830,26 @@ cmd_journal() {
   local max_use="200M" max_file="50M" off=0
   while [ $# -gt 0 ]; do
     case "$1" in
-      --max) max_use="${2:-200M}"; shift 2 ;;
-      --file) max_file="${2:-50M}"; shift 2 ;;
+      --max) [ $# -ge 2 ] || die "$1 需要参数值"; max_use="$2"; shift 2 ;;
+      --file) [ $# -ge 2 ] || die "$1 需要参数值"; max_file="$2"; shift 2 ;;
       --off) off=1; shift ;;
       *) die "未知参数: $1" ;;
     esac
   done
 
   if [ "$off" -eq 1 ]; then
-    rm -f "$JOURNAL_CONF"
-    systemctl restart systemd-journald 2>/dev/null || true
-    ok "已移除 ${JOURNAL_CONF} 并重启 systemd-journald"
+    if [ -f "$JOURNAL_BACKUP" ]; then
+      cp -a "$JOURNAL_BACKUP" "$JOURNAL_CONF"
+      rm -f "$JOURNAL_BACKUP" "$JOURNAL_OWNED"
+      systemctl restart systemd-journald 9>&- 2>/dev/null || true
+      ok "已恢复原 ${JOURNAL_CONF} 并重启 systemd-journald"
+    elif [ -f "$JOURNAL_OWNED" ]; then
+      rm -f "$JOURNAL_CONF" "$JOURNAL_OWNED"
+      systemctl restart systemd-journald 9>&- 2>/dev/null || true
+      ok "已移除 ${JOURNAL_CONF} 并重启 systemd-journald"
+    else
+      info "未检测到 Foxvps 创建的日志上限配置，跳过"
+    fi
     return 0
   fi
 
@@ -660,7 +868,7 @@ SystemMaxUse=${max_use}
 SystemMaxFileSize=${max_file}
 EOF
   : > "$JOURNAL_OWNED"
-  systemctl restart systemd-journald || die "重启 systemd-journald 失败"
+  systemctl restart systemd-journald 9>&- || die "重启 systemd-journald 失败"
   ok "已限制系统日志: 总计 ${max_use} / 单文件 ${max_file}"
   journalctl --disk-usage 2>/dev/null || true
 }
@@ -671,7 +879,7 @@ cmd_ufw() {
   local extra_ports="" yes=0
   while [ $# -gt 0 ]; do
     case "$1" in
-      --ports) extra_ports="${2:-}"; shift 2 ;;
+      --ports) [ $# -ge 2 ] || die "$1 需要参数值"; extra_ports="$2"; shift 2 ;;
       --yes|-y) yes=1; shift ;;
       *) die "未知参数: $1" ;;
     esac
@@ -683,26 +891,39 @@ cmd_ufw() {
   local was_active=0
   ufw_is_active && was_active=1
 
-  local ssh_ports p
+  local ssh_ports cur_conn_port="" p allowed_ssh=0
   ssh_ports="$(detect_ssh_ports)"
-  if [ "$yes" -eq 0 ] && [ -t 0 ]; then
-    confirm "将先放行 SSH 端口 (${ssh_ports}) 再启用 UFW，是否继续？" y || die "已取消"
+  if [ -n "${SSH_CONNECTION:-}" ]; then
+    cur_conn_port="$(awk '{print $4}' <<< "$SSH_CONNECTION" 2>/dev/null || true)"
+    if is_valid_port "$cur_conn_port"; then
+      ssh_ports="$(printf '%s\n%s\n' "${ssh_ports// /$'\n'}" "$cur_conn_port" | grep -E '^[0-9]+$' | sort -nu | tr '\n' ' ')"
+      ssh_ports="${ssh_ports% }"
+    fi
   fi
 
-  ufw default deny incoming >/dev/null
-  ufw default allow outgoing >/dev/null
+  require_confirm "将先放行 SSH 端口 (${ssh_ports}) 再启用 UFW，是否继续？" y "$yes"
+
+  ufw default deny incoming >/dev/null || die "设置 UFW 默认入站策略失败"
+  ufw default allow outgoing >/dev/null || die "设置 UFW 默认出站策略失败"
   for p in $ssh_ports; do
-    is_uint "$p" && ufw allow "${p}/tcp" comment 'Foxvps SSH' >/dev/null
+    if is_valid_port "$p"; then
+      ufw allow "${p}/tcp" comment 'Foxvps SSH' >/dev/null || die "UFW 放行 SSH 端口 ${p} 失败，已中止启用"
+      allowed_ssh=$(( allowed_ssh + 1 ))
+    fi
   done
+  [ "$allowed_ssh" -ge 1 ] || die "未能放行任何有效 SSH 端口，已中止启用 UFW"
 
   if [ -n "$extra_ports" ]; then
+    local -a port_list=()
     local IFS=','
-    for p in $extra_ports; do
+    read -r -a port_list <<< "$extra_ports"
+    for p in "${port_list[@]}"; do
       p="${p//[[:space:]]/}"
-      if [[ "$p" =~ ^[0-9]+$ ]]; then
-        ufw allow "${p}/tcp" comment 'Foxvps Custom' >/dev/null
-      elif [[ "$p" =~ ^[0-9]+/(tcp|udp)$ ]]; then
-        ufw allow "$p" comment 'Foxvps Custom' >/dev/null
+      [ -n "$p" ] || continue
+      if [[ "$p" =~ ^[0-9]+$ ]] && is_valid_port "$p"; then
+        ufw allow "${p}/tcp" comment 'Foxvps Custom' >/dev/null || warn "放行端口失败: ${p}/tcp"
+      elif [[ "$p" =~ ^([0-9]+)/(tcp|udp)$ ]] && is_valid_port "${BASH_REMATCH[1]}"; then
+        ufw allow "$p" comment 'Foxvps Custom' >/dev/null || warn "放行端口失败: ${p}"
       else
         warn "跳过无效端口格式: ${p}"
       fi
@@ -719,11 +940,42 @@ cmd_ufw() {
 
 # ── 6. ssh-port（兼容 Ubuntu 24.04/26.04 ssh.socket 与 Debian ssh/sshd）─────
 restart_ssh_daemon() {
-  systemctl daemon-reload
+  systemctl daemon-reload 9>&-
   if systemctl is-active --quiet ssh.socket 2>/dev/null; then
-    systemctl restart ssh.socket
+    systemctl stop ssh.service 9>&- 2>/dev/null || true
+    systemctl restart ssh.socket 9>&-
   else
-    systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null
+    systemctl restart ssh 9>&- 2>/dev/null || systemctl restart sshd 9>&- 2>/dev/null
+  fi
+}
+
+ssh_listening_on_port() {
+  local port="$1"
+  LC_ALL=C ss -tlnp 2>/dev/null | awk -v p=":${port}" '
+    $0 ~ /"(sshd|systemd)"/ {
+      addr = $4
+      if (addr ~ p"$") {
+        if (addr ~ /^127\./ || addr ~ /^\[?::1\]?:/) next
+        found = 1
+      }
+    }
+    END { exit !found }
+  '
+}
+
+restore_ssh_port_files() {
+  local had_conf="$1" prev_conf="$2" had_sock="$3" prev_sock="$4"
+  if [ "$had_conf" -eq 1 ]; then
+    mkdir -p "$(dirname "$SSH_PORT_CONF")"
+    printf '%s\n' "$prev_conf" > "$SSH_PORT_CONF"
+  else
+    rm -f "$SSH_PORT_CONF"
+  fi
+  if [ "$had_sock" -eq 1 ]; then
+    mkdir -p "$(dirname "$SSH_SOCKET_DROPIN")"
+    printf '%s\n' "$prev_sock" > "$SSH_SOCKET_DROPIN"
+  else
+    rm -f "$SSH_SOCKET_DROPIN"
   fi
 }
 
@@ -748,21 +1000,43 @@ cmd_ssh_port() {
     die "端口范围应为 22 或 1024-65535"
   fi
 
-  if [ "$yes" -eq 0 ] && [ -t 0 ]; then
-    confirm "确认将 SSH 端口改为 ${port}？" n || die "已取消"
-  fi
+  require_confirm "确认将 SSH 端口改为 ${port}？" n "$yes"
   take_snapshot
 
-  local old_ports had_conf=0 prev_conf=""
+  local old_ports had_conf=0 prev_conf="" had_sock=0 prev_sock="" other_ports="" need_sock_dropin=0
   old_ports="$(detect_ssh_ports)"
   if [ -f "$SSH_PORT_CONF" ]; then
-    had_conf=1
-    prev_conf="$(cat "$SSH_PORT_CONF")"
+    had_conf=1; prev_conf="$(cat "$SSH_PORT_CONF")"
+  fi
+  if [ -f "$SSH_SOCKET_DROPIN" ]; then
+    had_sock=1; prev_sock="$(cat "$SSH_SOCKET_DROPIN")"
+  fi
+
+  mkdir -p "$BACKUP_DIR"
+  if [ ! -e "$SSH_PORT_BACKUP" ] && [ ! -e "${SSH_PORT_BACKUP}.absent" ]; then
+    [ "$had_conf" -eq 1 ] && cp -a "$SSH_PORT_CONF" "$SSH_PORT_BACKUP" || : > "${SSH_PORT_BACKUP}.absent"
+  fi
+  if [ ! -e "$SSH_SOCKET_BACKUP" ] && [ ! -e "${SSH_SOCKET_BACKUP}.absent" ]; then
+    [ "$had_sock" -eq 1 ] && cp -a "$SSH_SOCKET_DROPIN" "$SSH_SOCKET_BACKUP" || : > "${SSH_SOCKET_BACKUP}.absent"
+  fi
+
+  other_ports="$(grep -rnE '^[[:space:]]*Port[[:space:]]+[0-9]+' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/ 2>/dev/null | grep -v "^${SSH_PORT_CONF}:" || true)"
+  if [ -n "$other_ports" ]; then
+    warn "检测到其他 SSH 配置包含显式 Port 指令（可能累加多端口或覆盖 22）:"
+    printf '%s\n' "$other_ports" >&2
   fi
 
   if ufw_is_active; then
     ufw allow "${port}/tcp" comment 'Foxvps SSH' >/dev/null || die "UFW 放行新端口 ${port} 失败"
     ok "已在 UFW 放行 ${port}/tcp"
+  fi
+
+  if systemctl is-active --quiet ssh.socket 2>/dev/null; then
+    if [ ! -x /usr/lib/systemd/system-generators/sshd-socket-generator ]; then
+      need_sock_dropin=1
+    elif ls /etc/systemd/system/ssh.socket.d/*.conf 2>/dev/null | grep -qv "^${SSH_SOCKET_DROPIN}$"; then
+      need_sock_dropin=1
+    fi
   fi
 
   mkdir -p /etc/ssh/sshd_config.d /run/sshd
@@ -771,30 +1045,46 @@ cmd_ssh_port() {
   else
     printf 'Port %s\n' "$port" > "$SSH_PORT_CONF"
   fi
+  if [ "$need_sock_dropin" -eq 1 ]; then
+    mkdir -p "$(dirname "$SSH_SOCKET_DROPIN")"
+    cat > "$SSH_SOCKET_DROPIN" << EOF
+[Socket]
+ListenStream=
+ListenStream=${port}
+EOF
+  elif [ "$had_sock" -eq 1 ]; then
+    rm -f "$SSH_SOCKET_DROPIN"
+  fi
 
   if ! sshd -t 2>&1; then
     warn "sshd 配置语法校验失败，正在自动还原..."
-    [ "$had_conf" -eq 1 ] && printf '%s\n' "$prev_conf" > "$SSH_PORT_CONF" || rm -f "$SSH_PORT_CONF"
+    restore_ssh_port_files "$had_conf" "$prev_conf" "$had_sock" "$prev_sock"
     die "SSH 端口未修改"
   fi
 
-  restart_ssh_daemon || die "重启 SSH 服务失败，请立即检查"
+  if ! restart_ssh_daemon; then
+    warn "重启 SSH 服务失败，正在自动还原旧端口配置..."
+    restore_ssh_port_files "$had_conf" "$prev_conf" "$had_sock" "$prev_sock"
+    restart_ssh_daemon || true
+    die "SSH 端口修改失败，已尝试还原"
+  fi
   sleep 1
 
-  if ss -tlnp 2>/dev/null | grep -qE ":${port}[[:space:]]"; then
+  if ssh_listening_on_port "$port"; then
     ok "SSH 已在端口 ${port} 监听"
   else
-    warn "暂未看到 :${port} 监听，请检查旧配置: grep -rn '^Port' /etc/ssh/"
-    return 1
+    warn "未检测到 sshd/systemd 在公网端口 :${port} 监听，正在自动还原旧配置..."
+    restore_ssh_port_files "$had_conf" "$prev_conf" "$had_sock" "$prev_sock"
+    restart_ssh_daemon || true
+    die "SSH 端口修改未生效，已自动还原"
   fi
 
   if systemctl is-active --quiet fail2ban 2>/dev/null && [ -f "$F2B_CONF" ]; then
     local synced_ports
     synced_ports="$(detect_ssh_ports | tr ' ' ',')"
     synced_ports="${synced_ports:-$port}"
-    sed -i -E "s|^port[[:space:]]*=.*|port = ${synced_ports}|" "$F2B_CONF"
-    systemctl reload fail2ban 2>/dev/null || systemctl restart fail2ban 2>/dev/null || true
-    ok "已同步更新 Fail2ban 监控端口为 ${synced_ports}"
+    sync_fail2ban_sshd_ports "$synced_ports"
+    ok "已同步更新 Fail2ban [sshd] 监控端口为 ${synced_ports}"
   fi
 
   warn "请保持当前窗口不断开，另开新终端测试: ssh -p ${port} root@你的VPS_IP"
@@ -807,68 +1097,122 @@ cmd_ssh_port() {
 
 # ── 7. ssh-key（可选：导入公钥 / 防锁死关闭密码登录）────────────────────────
 has_valid_authorized_key() {
-  [ -s /root/.ssh/authorized_keys ] || return 1
-  grep -qE '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) ' /root/.ssh/authorized_keys
+  local ak="${1:-/root/.ssh/authorized_keys}"
+  [ -s "$ak" ] || return 1
+  if command -v ssh-keygen >/dev/null 2>&1; then
+    ssh-keygen -lf "$ak" >/dev/null 2>&1 && return 0
+  fi
+  grep -qE '(^|[[:space:]])(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+[A-Za-z0-9+/=]+' "$ak"
 }
 
 cmd_ssh_key() {
   need_root; take_lock
-  local pubkey="" disable_pw=0 yes=0
+  local pubkey="" disable_pw=0 yes=0 target_user="root"
   while [ $# -gt 0 ]; do
     case "$1" in
-      --pubkey) pubkey="${2:-}"; shift 2 ;;
+      --pubkey) [ $# -ge 2 ] || die "$1 需要参数值"; pubkey="$2"; shift 2 ;;
+      --user) [ $# -ge 2 ] || die "$1 需要参数值"; target_user="$2"; shift 2 ;;
       --disable-password) disable_pw=1; shift ;;
       --yes|-y) yes=1; shift ;;
       *) die "未知参数: $1" ;;
     esac
   done
 
+  local pw_entry target_home target_group ssh_dir ak_file
+  pw_entry="$(getent passwd "$target_user" 2>/dev/null || true)"
+  [ -n "$pw_entry" ] || die "用户不存在: ${target_user}"
+  target_home="$(printf '%s' "$pw_entry" | cut -d: -f6)"
+  target_group="$(id -gn "$target_user" 2>/dev/null || echo "$target_user")"
+  [ -n "$target_home" ] && [ -d "$target_home" ] || die "无法确定用户主目录: ${target_user}"
+  ssh_dir="${target_home}/.ssh"
+  ak_file="${ssh_dir}/authorized_keys"
+
   if [ -n "$pubkey" ]; then
     case "$pubkey" in
-      ssh-ed25519\ *|ssh-rsa\ *|ecdsa-sha2-*\ *|sk-ssh-*\ *|sk-ecdsa-*\ *) ;;
-      *) die "公钥格式无效，应为 id_ed25519.pub 等文件里的整行内容" ;;
+      *$'\n'*|*$'\r'*) die "公钥不能包含换行符" ;;
     esac
-    mkdir -p /root/.ssh
-    chmod 700 /root/.ssh
-    touch /root/.ssh/authorized_keys
-    chmod 600 /root/.ssh/authorized_keys
-    if grep -qxF "$pubkey" /root/.ssh/authorized_keys; then
-      info "该公钥已存在于 /root/.ssh/authorized_keys"
+    if command -v ssh-keygen >/dev/null 2>&1; then
+      printf '%s\n' "$pubkey" | ssh-keygen -lf - >/dev/null 2>&1 || die "公钥格式校验失败（ssh-keygen 拒绝），请确认是 .pub 文件里的整行内容"
     else
-      printf '%s\n' "$pubkey" >> /root/.ssh/authorized_keys
-      ok "已写入公钥到 /root/.ssh/authorized_keys"
+      case "$pubkey" in
+        *ssh-ed25519\ *|*ssh-rsa\ *|*ecdsa-sha2-*\ *|*sk-ssh-*\ *|*sk-ecdsa-*\ *) ;;
+        *) die "公钥格式无效，应为 id_ed25519.pub 等文件里的整行内容" ;;
+      esac
+    fi
+    mkdir -p "$ssh_dir"
+    chmod 700 "$ssh_dir"
+    [ -f "$ak_file" ] || : > "$ak_file"
+    chmod 600 "$ak_file"
+    chown "${target_user}:${target_group}" "$ssh_dir" "$ak_file" 2>/dev/null || true
+    if grep -qxF "$pubkey" "$ak_file"; then
+      info "该公钥已存在于 ${ak_file}"
+    else
+      append_line_safe "$ak_file" "$pubkey"
+      chown "${target_user}:${target_group}" "$ak_file" 2>/dev/null || true
+      chmod 600 "$ak_file"
+      ok "已写入公钥到 ${ak_file}"
     fi
   fi
 
   if [ "$disable_pw" -eq 1 ]; then
-    has_valid_authorized_key || die "未检测到有效的 /root/.ssh/authorized_keys 公钥，已拒绝关闭密码登录（防锁死）"
-    if [ "$yes" -eq 0 ] && [ -t 0 ]; then
-      warn "关闭密码登录前，请确认你已在新窗口通过密钥成功登录"
-      confirm "确认关闭 SSH 密码登录？" n || die "已取消"
+    local cfg permit_root check_user="$target_user" check_ak="$ak_file"
+    cfg="$(sshd_dump_config)"
+    permit_root="$(printf '%s\n' "$cfg" | awk '$1=="permitrootlogin"{print $2; exit}')"
+    if [ "$permit_root" = "no" ] && [ "$target_user" = "root" ]; then
+      if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+        local sudo_home
+        sudo_home="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+        if [ -n "$sudo_home" ] && has_valid_authorized_key "${sudo_home}/.ssh/authorized_keys"; then
+          check_user="$SUDO_USER"
+          check_ak="${sudo_home}/.ssh/authorized_keys"
+          info "检测到 PermitRootLogin=no，已核验当前登录用户 ${check_user} 的公钥"
+        else
+          die "当前 PermitRootLogin=no，且未在 ${SUDO_USER} 的 authorized_keys 中检测到有效公钥，已拒绝关闭密码登录（防锁死）"
+        fi
+      else
+        die "当前 PermitRootLogin=no，不能仅凭 /root/.ssh/authorized_keys 关闭密码登录（请先用 --user <可登录用户> 配置公钥）"
+      fi
     fi
+    has_valid_authorized_key "$check_ak" || die "未检测到有效的 ${check_ak} 公钥，已拒绝关闭密码登录（防锁死）"
+    warn "关闭密码登录前，请确认你已在新窗口通过密钥成功登录（用户: ${check_user}）"
+    require_confirm "确认关闭 SSH 密码登录（含键盘交互认证）？" n "$yes"
     take_snapshot
-    mkdir -p /etc/ssh/sshd_config.d /run/sshd
+
+    local had_auth=0 prev_auth=""
+    if [ -f "$SSH_AUTH_CONF" ]; then
+      had_auth=1; prev_auth="$(cat "$SSH_AUTH_CONF")"
+    fi
+    mkdir -p "$BACKUP_DIR" /etc/ssh/sshd_config.d /run/sshd
+    if [ ! -e "$SSH_AUTH_BACKUP" ] && [ ! -e "${SSH_AUTH_BACKUP}.absent" ]; then
+      [ "$had_auth" -eq 1 ] && cp -a "$SSH_AUTH_CONF" "$SSH_AUTH_BACKUP" || : > "${SSH_AUTH_BACKUP}.absent"
+    fi
+
     cat > "$SSH_AUTH_CONF" << 'EOF'
 PubkeyAuthentication yes
 PasswordAuthentication no
+KbdInteractiveAuthentication no
 EOF
     if ! sshd -t 2>&1; then
-      rm -f "$SSH_AUTH_CONF"
+      [ "$had_auth" -eq 1 ] && printf '%s\n' "$prev_auth" > "$SSH_AUTH_CONF" || rm -f "$SSH_AUTH_CONF"
       die "sshd 配置语法校验失败，已还原"
     fi
-    systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || restart_ssh_daemon || die "重载 SSH 失败"
+    if ! (systemctl reload ssh 9>&- 2>/dev/null || systemctl reload sshd 9>&- 2>/dev/null || restart_ssh_daemon); then
+      [ "$had_auth" -eq 1 ] && printf '%s\n' "$prev_auth" > "$SSH_AUTH_CONF" || rm -f "$SSH_AUTH_CONF"
+      die "重载 SSH 失败，已还原原配置"
+    fi
     local eff
-    eff="$(sshd -T 2>/dev/null | grep -E '^(passwordauthentication|pubkeyauthentication) ' || true)"
+    eff="$(sshd_dump_config | grep -E '^(passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication) ' || true)"
     printf '%s\n' "$eff"
-    if echo "$eff" | grep -qx 'passwordauthentication no'; then
+    if printf '%s\n' "$eff" | grep -qx 'passwordauthentication no' \
+      && { ! printf '%s\n' "$eff" | grep -q '^kbdinteractiveauthentication ' || printf '%s\n' "$eff" | grep -qx 'kbdinteractiveauthentication no'; }; then
       ok "密码登录已关闭，仅允许密钥登录"
     else
-      warn "生效值仍包含 passwordauthentication yes，检查: grep -rn PasswordAuthentication /etc/ssh/"
+      warn "生效值仍允许密码或键盘交互认证，检查: grep -rnE 'PasswordAuthentication|KbdInteractiveAuthentication' /etc/ssh/"
       return 1
     fi
   elif [ -z "$pubkey" ]; then
     info "本机生成 Ed25519 密钥: ssh-keygen -t ed25519"
-    info "macOS/Linux 上传公钥: ssh-copy-id -i ~/.ssh/id_ed25519.pub -p <端口> root@<IP>"
+    info "macOS/Linux 上传公钥: ssh-copy-id -i ~/.ssh/id_ed25519.pub -p <端口> ${target_user}@<IP>"
   fi
 }
 
@@ -878,29 +1222,40 @@ cmd_fail2ban() {
   local port_arg="auto" maxretry=3 findtime="10m" bantime="24h"
   while [ $# -gt 0 ]; do
     case "$1" in
-      --port) port_arg="${2:-auto}"; shift 2 ;;
-      --maxretry) maxretry="${2:-3}"; shift 2 ;;
-      --findtime) findtime="${2:-10m}"; shift 2 ;;
-      --bantime) bantime="${2:-24h}"; shift 2 ;;
+      --port) [ $# -ge 2 ] || die "$1 需要参数值"; port_arg="$2"; shift 2 ;;
+      --maxretry) [ $# -ge 2 ] || die "$1 需要参数值"; maxretry="$2"; shift 2 ;;
+      --findtime) [ $# -ge 2 ] || die "$1 需要参数值"; findtime="$2"; shift 2 ;;
+      --bantime) [ $# -ge 2 ] || die "$1 需要参数值"; bantime="$2"; shift 2 ;;
       *) die "未知参数: $1" ;;
     esac
   done
 
-  is_uint "$maxretry" || die "--maxretry 必须是正整数"
-  command -v fail2ban-client >/dev/null 2>&1 || apt_install fail2ban python3-systemd
+  is_uint "$maxretry" && [ "$maxretry" -ge 1 ] || die "--maxretry 必须是 >=1 的正整数"
+  [[ "$findtime" =~ ^[0-9]+[smhdw]?$ ]] || die "--findtime 格式无效（示例: 10m、1h）"
+  [[ "$bantime" =~ ^(-1|[0-9]+[smhdw]?)$ ]] || die "--bantime 格式无效（示例: 24h、7d）"
+  if [ "$port_arg" != "auto" ] && [ "$port_arg" != "ssh" ]; then
+    [[ "$port_arg" =~ ^[0-9]+(,[0-9]+)*$ ]] || die "--port 格式无效（示例: auto、22 或 22,22222）"
+  fi
+
+  local -a pkgs=()
+  command -v fail2ban-client >/dev/null 2>&1 || pkgs+=(fail2ban)
+  python3 -c 'import systemd.journal' >/dev/null 2>&1 || pkgs+=(python3-systemd)
+  local banact banall
+  if ufw_is_active; then
+    banact="ufw"; banall="ufw"
+  else
+    banact="nftables"; banall="nftables[type=allports]"
+    command -v nft >/dev/null 2>&1 || pkgs+=(nftables)
+  fi
+  [ "${#pkgs[@]}" -gt 0 ] && apt_install "${pkgs[@]}"
   take_snapshot
 
-  local f2b_port banact banall
+  local f2b_port
   if [ "$port_arg" = "auto" ]; then
     f2b_port="$(detect_ssh_ports | tr ' ' ',')"
     f2b_port="${f2b_port:-22}"
   else
     f2b_port="$port_arg"
-  fi
-  if ufw_is_active; then
-    banact="ufw"; banall="ufw"
-  else
-    banact="nftables"; banall="nftables[type=allports]"
   fi
 
   if [ -f "$F2B_CONF" ] && [ ! -f "$F2B_BACKUP" ] && [ ! -f "$F2B_OWNED" ]; then
@@ -924,11 +1279,12 @@ bantime = ${bantime}
 EOF
   : > "$F2B_OWNED"
 
-  systemctl enable fail2ban >/dev/null 2>&1 || true
-  systemctl restart fail2ban || die "启动 fail2ban 失败，请运行 journalctl -u fail2ban -n 30 排查"
+  systemctl enable fail2ban 9>&- >/dev/null 2>&1 || true
+  systemctl restart fail2ban 9>&- || die "启动 fail2ban 失败，请运行 journalctl -u fail2ban -n 30 排查"
   sleep 1
   if fail2ban-client status sshd >/dev/null 2>&1; then
     ok "Fail2ban 已启动（backend=systemd, banaction=${banact}, port=${f2b_port}）"
+    [ "$banact" = "ufw" ] && info "注意: 当前封禁依赖 UFW 保持启用；若以后停用 UFW 请重新运行 foxvps fail2ban"
   else
     warn "fail2ban 服务已启动，但 sshd jail 尚未就绪"
     return 1
@@ -936,33 +1292,48 @@ EOF
 }
 
 # ── 9. zram / swap ──────────────────────────────────────────────────────────
+restore_vm_sysctl_from_snapshot() {
+  sysctl --system >/dev/null 2>&1 || true
+  if [ -f "$SNAPSHOT" ]; then
+    local sw="" pc=""
+    sw="$( (source "$SNAPSHOT"; printf '%s' "${SYSCTL_vm_swappiness:-}") 2>/dev/null || true )"
+    pc="$( (source "$SNAPSHOT"; printf '%s' "${SYSCTL_vm_page_cluster:-}") 2>/dev/null || true )"
+    [ -n "$sw" ] && sysctl -qw "vm.swappiness=${sw}" 2>/dev/null || true
+    [ -n "$pc" ] && sysctl -qw "vm.page-cluster=${pc}" 2>/dev/null || true
+  fi
+}
+
 cmd_zram() {
   need_root; take_lock
   local size_arg="auto" algo="zstd" off=0
   while [ $# -gt 0 ]; do
     case "$1" in
-      --size) size_arg="${2:-auto}"; shift 2 ;;
-      --algo) algo="${2:-zstd}"; shift 2 ;;
+      --size) [ $# -ge 2 ] || die "$1 需要参数值"; size_arg="$2"; shift 2 ;;
+      --algo) [ $# -ge 2 ] || die "$1 需要参数值"; algo="$2"; shift 2 ;;
       --off) off=1; shift ;;
       *) die "未知参数: $1" ;;
     esac
   done
 
   if [ "$off" -eq 1 ]; then
-    systemctl stop dev-zram0.swap >/dev/null 2>&1 || true
-    systemctl stop 'systemd-zram-setup@zram0.service' >/dev/null 2>&1 || true
+    if [ ! -f "$ZRAM_OWNED" ] && [ ! -f "$ZRAM_BACKUP" ]; then
+      info "未检测到 Foxvps 配置的 ZRAM，已跳过（不触碰原有配置）"
+      return 0
+    fi
+    systemctl stop dev-zram0.swap 9>&- >/dev/null 2>&1 || true
+    systemctl stop 'systemd-zram-setup@zram0.service' 9>&- >/dev/null 2>&1 || true
     swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/dev/zram0' && swapoff /dev/zram0 >/dev/null 2>&1 || true
     [ -w /sys/block/zram0/reset ] && echo 1 > /sys/block/zram0/reset 2>/dev/null || true
     if [ -f "$ZRAM_BACKUP" ]; then
       cp -a "$ZRAM_BACKUP" "$ZRAM_CONF"; rm -f "$ZRAM_BACKUP"
-    elif [ -f "$ZRAM_OWNED" ] || grep -q 'zram-size' "$ZRAM_CONF" 2>/dev/null; then
+    else
       rm -f "$ZRAM_CONF"
     fi
     rm -f "$ZRAM_OWNED"
     [ -f "$SYSCTL_MEM" ] && grep -q 'foxvps-zram' "$SYSCTL_MEM" 2>/dev/null && rm -f "$SYSCTL_MEM"
-    systemctl daemon-reload
-    sysctl -qw vm.swappiness=60 vm.page-cluster=3 2>/dev/null || true
-    ok "ZRAM 已关闭并恢复默认 vm.swappiness=60 / vm.page-cluster=3"
+    systemctl daemon-reload 9>&-
+    restore_vm_sysctl_from_snapshot
+    ok "ZRAM 已关闭并恢复内存参数（按系统默认/快照）"
     return 0
   fi
 
@@ -970,18 +1341,29 @@ cmd_zram() {
   local disk_swap
   disk_swap="$(active_non_zram_swap)"
   [ -z "$disk_swap" ] || die "检测到已有磁盘 Swap (${disk_swap//$'\n'/ })。不建议将 ZRAM 直接叠在磁盘 Swap 上，请先关闭磁盘 Swap"
-  modprobe zram 2>/dev/null || die "当前内核未提供 zram 模块，请改用传统磁盘 Swap"
+  if [ ! -e /dev/zram0 ] && [ ! -d /sys/module/zram ]; then
+    modprobe zram 2>/dev/null || die "当前内核未提供 zram 模块，请改用传统磁盘 Swap"
+  fi
+
+  local zram_size_expr="ram / 2"
+  if [ "$size_arg" != "auto" ]; then
+    is_uint "$size_arg" && [ "$size_arg" -ge 64 ] || die "--size 请填 auto 或 >=64 的 MB 整数（如 256、512）"
+    zram_size_expr="$size_arg"
+  fi
 
   need_apt; take_snapshot
   dpkg -s systemd-zram-generator >/dev/null 2>&1 || apt_install systemd-zram-generator
 
-  local zram_size_expr="ram / 2"
-  if [ "$size_arg" != "auto" ]; then
-    is_uint "$size_arg" || die "--size 请填 auto 或 MB 整数（如 512）"
-    zram_size_expr="$size_arg"
-  fi
   if [ -f "$ZRAM_CONF" ] && [ ! -f "$ZRAM_BACKUP" ] && [ ! -f "$ZRAM_OWNED" ]; then
     mkdir -p "$BACKUP_DIR"; cp -a "$ZRAM_CONF" "$ZRAM_BACKUP"
+  fi
+
+  # 若已有旧 zram0，先停掉并 reset 再重写参数，避免重配时报 busy 假成功
+  if swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/dev/zram0' || [ -b /dev/zram0 ]; then
+    systemctl stop dev-zram0.swap 9>&- >/dev/null 2>&1 || true
+    systemctl stop 'systemd-zram-setup@zram0.service' 9>&- >/dev/null 2>&1 || true
+    swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/dev/zram0' && swapoff /dev/zram0 >/dev/null 2>&1 || true
+    [ -w /sys/block/zram0/reset ] && echo 1 > /sys/block/zram0/reset 2>/dev/null || true
   fi
 
   cat > "$ZRAM_CONF" << EOF
@@ -998,16 +1380,21 @@ vm.page-cluster = 0
 EOF
   mkdir -p "$STATE_DIR"; : > "$ZRAM_OWNED"
 
-  systemctl daemon-reload
-  systemctl restart 'systemd-zram-setup@zram0.service' >/dev/null 2>&1 || true
+  systemctl daemon-reload 9>&-
+  systemctl restart 'systemd-zram-setup@zram0.service' 9>&- >/dev/null 2>&1 || true
   if ! swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/dev/zram0'; then
-    systemctl start dev-zram0.swap >/dev/null 2>&1 || systemctl start /dev/zram0 >/dev/null 2>&1 || true
+    systemctl start dev-zram0.swap 9>&- >/dev/null 2>&1 || systemctl start /dev/zram0 9>&- >/dev/null 2>&1 || true
   fi
   if ! swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/dev/zram0'; then
-    rm -f "$ZRAM_CONF" "$SYSCTL_MEM" "$ZRAM_OWNED"
-    systemctl daemon-reload
-    sysctl -qw vm.swappiness=60 vm.page-cluster=3 2>/dev/null || true
-    die "ZRAM 启用失败，已自动清理配置，请改用 foxvps swap --size 2G"
+    if [ -f "$ZRAM_BACKUP" ]; then
+      cp -a "$ZRAM_BACKUP" "$ZRAM_CONF"; rm -f "$ZRAM_BACKUP"
+    else
+      rm -f "$ZRAM_CONF"
+    fi
+    rm -f "$SYSCTL_MEM" "$ZRAM_OWNED"
+    systemctl daemon-reload 9>&-
+    restore_vm_sysctl_from_snapshot
+    die "ZRAM 启用失败，已自动清理/还原配置，请改用 foxvps swap --size 2G"
   fi
 
   sysctl --system >/dev/null 2>&1 || true
@@ -1018,9 +1405,9 @@ EOF
 
 parse_size_mb() {
   local raw="$1"
-  if [[ "$raw" =~ ^([0-9]+)[Mm]$ ]]; then echo "${BASH_REMATCH[1]}"
-  elif [[ "$raw" =~ ^([0-9]+)[Gg]$ ]]; then echo $(( BASH_REMATCH[1] * 1024 ))
-  elif [[ "$raw" =~ ^[0-9]+$ ]]; then echo $(( raw * 1024 ))
+  if [[ "$raw" =~ ^([0-9]+)[Mm][Bb]?$ ]]; then echo "$(( 10#${BASH_REMATCH[1]} ))"
+  elif [[ "$raw" =~ ^([0-9]+)[Gg][Bb]?$ ]]; then echo "$(( 10#${BASH_REMATCH[1]} * 1024 ))"
+  elif [[ "$raw" =~ ^[0-9]+$ ]]; then echo "$(( 10#$raw * 1024 ))"
   else return 1; fi
 }
 
@@ -1029,8 +1416,8 @@ cmd_swap() {
   local size_raw="2G" swappiness=10 off=0
   while [ $# -gt 0 ]; do
     case "$1" in
-      --size) size_raw="${2:-2G}"; shift 2 ;;
-      --swappiness) swappiness="${2:-10}"; shift 2 ;;
+      --size) [ $# -ge 2 ] || die "$1 需要参数值"; size_raw="$2"; shift 2 ;;
+      --swappiness) [ $# -ge 2 ] || die "$1 需要参数值"; swappiness="$2"; shift 2 ;;
       --off) off=1; shift ;;
       *) die "未知参数: $1" ;;
     esac
@@ -1044,8 +1431,8 @@ cmd_swap() {
     rm -f "$SWAPFILE" "$SWAP_OWNED"
     sed -i '\|^/swapfile[[:space:]]|d' /etc/fstab
     [ -f "$SYSCTL_MEM" ] && grep -q 'foxvps-swap' "$SYSCTL_MEM" 2>/dev/null && rm -f "$SYSCTL_MEM"
-    sysctl -qw vm.swappiness=60 2>/dev/null || true
-    ok "已关闭并移除 Foxvps 创建的 ${SWAPFILE}，恢复 vm.swappiness=60"
+    restore_vm_sysctl_from_snapshot
+    ok "已关闭并移除 Foxvps 创建的 ${SWAPFILE}，恢复内存参数"
     return 0
   fi
 
@@ -1071,21 +1458,34 @@ cmd_swap() {
 
   take_snapshot
   info "创建 ${size_mb}MB Swap 文件（${SWAPFILE}）..."
+  trap 'rm -f "$SWAPFILE"; trap - INT TERM; exit 130' INT TERM
   if [ "$(detect_root_fstype)" = "btrfs" ]; then
-    touch "$SWAPFILE"
-    command -v chattr >/dev/null 2>&1 && chattr +C "$SWAPFILE" 2>/dev/null || warn "btrfs 未能执行 chattr +C"
-    dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none || { rm -f "$SWAPFILE"; die "dd 创建失败"; }
+    if command -v btrfs >/dev/null 2>&1; then
+      btrfs filesystem mkswapfile --size "${size_mb}m" "$SWAPFILE" >/dev/null 2>&1 || {
+        rm -f "$SWAPFILE"
+        install -m 600 /dev/null "$SWAPFILE"
+        command -v chattr >/dev/null 2>&1 && chattr +C "$SWAPFILE" 2>/dev/null || warn "btrfs 未能执行 chattr +C"
+        btrfs property set "$SWAPFILE" compression none 2>/dev/null || true
+        dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none || { rm -f "$SWAPFILE"; trap - INT TERM; die "dd 创建失败"; }
+      }
+    else
+      install -m 600 /dev/null "$SWAPFILE"
+      command -v chattr >/dev/null 2>&1 && chattr +C "$SWAPFILE" 2>/dev/null || warn "btrfs 未能执行 chattr +C"
+      dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none || { rm -f "$SWAPFILE"; trap - INT TERM; die "dd 创建失败"; }
+    fi
   else
+    install -m 600 /dev/null "$SWAPFILE"
     fallocate -l "${size_mb}M" "$SWAPFILE" 2>/dev/null \
       || dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none \
-      || { rm -f "$SWAPFILE"; die "创建 swapfile 失败"; }
+      || { rm -f "$SWAPFILE"; trap - INT TERM; die "创建 swapfile 失败"; }
   fi
 
   chmod 600 "$SWAPFILE"
   if ! mkswap "$SWAPFILE" >/dev/null 2>&1 || ! swapon "$SWAPFILE" 2>&1; then
-    rm -f "$SWAPFILE"; die "mkswap / swapon 失败，已清理"
+    rm -f "$SWAPFILE"; trap - INT TERM; die "mkswap / swapon 失败，已清理"
   fi
-  grep -qE '^/swapfile[[:space:]]' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  trap - INT TERM
+  grep -qE '^/swapfile[[:space:]]' /etc/fstab || append_line_safe /etc/fstab '/swapfile none swap sw 0 0'
   cat > "$SYSCTL_MEM" << EOF
 # foxvps-swap
 vm.swappiness = ${swappiness}
@@ -1097,13 +1497,30 @@ EOF
   ok "传统 Swap 已启用（${size_mb}MB，vm.swappiness=${swappiness}）"
 }
 
-# ── 10. bbr / tcp ───────────────────────────────────────────────────────────
+# ── 10. bbr ──────────────────────────────────────────────────────────────────
 apply_fq_to_default_iface() {
   local iface cur
   iface="$(detect_default_iface)"
   [ -n "$iface" ] && command -v tc >/dev/null 2>&1 || return 0
+  if iface_uses_fq "$iface"; then
+    return 0
+  fi
   cur="$(detect_root_qdisc "$iface")"
-  [ "$cur" = "fq" ] && return 0
+  if [ "$cur" = "mq" ]; then
+    local root_h parent_h child_ok=0
+    root_h="$(LC_ALL=C tc qdisc show dev "$iface" 2>/dev/null | awk '$1=="qdisc" && $2=="mq" && $0 ~ / root / {print $3; exit}')"
+    if [ -n "$root_h" ]; then
+      while read -r parent_h; do
+        [ -n "$parent_h" ] && tc qdisc replace dev "$iface" parent "$parent_h" fq 2>/dev/null && child_ok=1 || true
+      done < <(LC_ALL=C tc qdisc show dev "$iface" 2>/dev/null | awk -v rh="parent ${root_h}" '$0 ~ rh {for(i=1;i<=NF;i++) if($i=="parent"){print $(i+1); break}}')
+    fi
+    if [ "$child_ok" -eq 1 ]; then
+      ok "已在保留 mq 多队列的前提下将网卡 ${iface} 子队列切换为 fq"
+    else
+      warn "检测到多队列 mq 网卡 ${iface}，未强制覆盖 root 队列（重启后按 default_qdisc=fq 生效）"
+    fi
+    return 0
+  fi
   if tc qdisc replace dev "$iface" root fq 2>/dev/null; then
     ok "已将网卡 ${iface} 队列从 ${cur:-unknown} 切换为 fq"
   else
@@ -1113,6 +1530,7 @@ apply_fq_to_default_iface() {
 
 cmd_bbr() {
   need_root; take_lock
+  is_container_virt && die "容器虚拟化（$(detect_virt)）通常不支持修改内核 BBR 参数"
   modprobe tcp_bbr 2>/dev/null || true
   sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr || die "当前内核不支持原生 BBR（需要 Linux 4.9+）"
   take_snapshot
@@ -1122,22 +1540,37 @@ cmd_bbr() {
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 EOF
-  sysctl -p "$SYSCTL_BBR" >/dev/null 2>&1 || sysctl -qw net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr
+  sysctl -p "$SYSCTL_BBR" >/dev/null 2>&1 || sysctl -qw net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr 2>/dev/null || true
+  [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" = "bbr" ] || die "启用 BBR 失败（可能受容器或内核权限限制）"
   apply_fq_to_default_iface
   ok "原生 BBR + fq 已启用"
 }
 
 # ── 11. docker（自动识别国内/海外源）────────────────────────────────────────
 cmd_docker() {
-  need_root
-  local region="auto" yes=0
+  need_root; take_lock
+  local region="auto" yes=0 reinstall=0
   while [ $# -gt 0 ]; do
     case "$1" in
-      --region) region="${2:-auto}"; shift 2 ;;
+      --region) [ $# -ge 2 ] || die "$1 需要参数值"; region="$2"; shift 2 ;;
+      --reinstall) reinstall=1; shift ;;
       --yes|-y) yes=1; shift ;;
       *) die "未知参数: $1" ;;
     esac
   done
+
+  if command -v docker >/dev/null 2>&1 && [ "$reinstall" -eq 0 ]; then
+    info "检测到已安装 Docker: $(docker --version 2>/dev/null || echo unknown)"
+    warn "重跑安装脚本（尤其 LinuxMirrors）可能会停止运行中的容器并卸载重装 Docker"
+    if [ "$yes" -eq 1 ]; then
+      info "已跳过重装（如确需重装请显式加 --reinstall）"
+      return 0
+    fi
+    [ -t 0 ] || die "非交互模式已检测到 Docker，如确需重装请传 --reinstall --yes"
+    confirm "仍要继续重装/覆盖配置吗？" n || { info "已取消"; return 0; }
+  fi
+
+  command -v curl >/dev/null 2>&1 || die "缺少 curl，请先安装: apt update && apt install -y curl"
 
   if [ "$region" = "auto" ]; then
     region="$(detect_docker_region)"
@@ -1146,19 +1579,20 @@ cmd_docker() {
 
   local tmp_script rc=0
   tmp_script="$(mktemp)" || die "创建临时文件失败"
+  trap 'rm -f "${tmp_script:-}"' EXIT INT TERM
   case "$region" in
     global)
       if ! download_script "$tmp_script" "https://get.docker.com"; then
-        rm -f "$tmp_script"
+        rm -f "$tmp_script"; trap - EXIT INT TERM
         die "下载 get.docker.com 失败（大陆网络常出现连接重置，可改用: foxvps docker --region cn）"
       fi
-      sh "$tmp_script" || rc=$?
-      rm -f "$tmp_script"
+      sh "$tmp_script" 9>&- || rc=$?
+      rm -f "$tmp_script"; trap - EXIT INT TERM
       [ "$rc" -eq 0 ] || die "Docker 安装失败（退出码 ${rc}）"
       ;;
     cn)
       if ! download_script "$tmp_script" "https://linuxmirrors.cn/docker.sh"; then
-        rm -f "$tmp_script"
+        rm -f "$tmp_script"; trap - EXIT INT TERM
         die "下载 https://linuxmirrors.cn/docker.sh 失败"
       fi
       if [ "$yes" -eq 1 ]; then
@@ -1169,34 +1603,34 @@ cmd_docker() {
           --use-intranet-source false \
           --install-latest true \
           --close-firewall false \
-          --ignore-backup-tips || rc=$?
+          --ignore-backup-tips 9>&- || rc=$?
       else
-        bash "$tmp_script" --close-firewall false || rc=$?
+        bash "$tmp_script" --close-firewall false 9>&- || rc=$?
       fi
-      rm -f "$tmp_script"
+      rm -f "$tmp_script"; trap - EXIT INT TERM
       [ "$rc" -eq 0 ] || die "LinuxMirrors 安装失败（退出码 ${rc}）"
       ;;
     aliyun)
       if ! download_script "$tmp_script" "https://get.docker.com"; then
-        rm -f "$tmp_script"
+        rm -f "$tmp_script"; trap - EXIT INT TERM
         die "下载 get.docker.com 失败（大陆网络常出现连接重置，可改用: foxvps docker --region cn）"
       fi
-      sh "$tmp_script" --mirror Aliyun || rc=$?
-      rm -f "$tmp_script"
+      sh "$tmp_script" --mirror Aliyun 9>&- || rc=$?
+      rm -f "$tmp_script"; trap - EXIT INT TERM
       [ "$rc" -eq 0 ] || die "Docker 安装失败（退出码 ${rc}）"
       ;;
     *)
-      rm -f "$tmp_script"
+      rm -f "$tmp_script"; trap - EXIT INT TERM
       die "--region 仅支持 auto / global / cn / aliyun"
       ;;
   esac
 
-  systemctl enable docker --now >/dev/null 2>&1 || true
+  systemctl enable docker --now 9>&- >/dev/null 2>&1 || true
   docker compose version || true
   warn "Docker 映射端口会绕过 UFW。内部数据库或后台请绑定 -p 127.0.0.1:端口:端口"
 }
 
-# ── 12. tools（外部验机 / tcpfit）───────────────────────────────────────────
+# ── 12. tools（外部验机）────────────────────────────────────────────────────
 cmd_tools() {
   local name=""
   while [ $# -gt 0 ]; do
@@ -1211,25 +1645,28 @@ cmd_tools() {
     bench)
       info "来源: https://github.com/teddysun/across (bench.sh)"
       tmp_script="$(mktemp)" || die "创建临时文件失败"
+      trap 'rm -f "${tmp_script:-}"' EXIT INT TERM
       if ! download_script "$tmp_script" "https://raw.githubusercontent.com/teddysun/across/master/bench.sh"; then
-        rm -f "$tmp_script"
+        rm -f "$tmp_script"; trap - EXIT INT TERM
         die "下载 bench.sh 失败"
       fi
-      bash "$tmp_script" || rc=$?
-      rm -f "$tmp_script"
+      bash "$tmp_script" 9>&- || rc=$?
+      rm -f "$tmp_script"; trap - EXIT INT TERM
       return "$rc"
       ;;
     nexttrace)
+      need_root
       info "来源: https://github.com/nxtrace/NTrace-core"
       tmp_script="$(mktemp)" || die "创建临时文件失败"
+      trap 'rm -f "${tmp_script:-}"' EXIT INT TERM
       if ! download_script "$tmp_script" \
         "https://raw.githubusercontent.com/nxtrace/NTrace-core/main/nt_install.sh" \
         "https://nxtrace.org/nt"; then
-        rm -f "$tmp_script"
+        rm -f "$tmp_script"; trap - EXIT INT TERM
         die "下载 NextTrace 安装脚本失败"
       fi
-      sh "$tmp_script" || rc=$?
-      rm -f "$tmp_script"
+      sh "$tmp_script" 9>&- || rc=$?
+      rm -f "$tmp_script"; trap - EXIT INT TERM
       if [ "$rc" -ne 0 ]; then
         warn "NextTrace 安装未完成（大陆网络拉取 GitHub Releases 二进制较慢或超时时可稍后重试）"
         return "$rc"
@@ -1237,20 +1674,24 @@ cmd_tools() {
       info "回程示例: nexttrace 101.227.255.45 | nexttrace 202.106.0.20 | nexttrace 211.136.192.6"
       ;;
     nodequality)
+      need_root
       info "来源: https://run.NodeQuality.com（公开结果前记得遮挡 IP 和主机名）"
       tmp_script="$(mktemp)" || die "创建临时文件失败"
+      trap 'rm -f "${tmp_script:-}"; if mount 2>/dev/null | grep -q nodequality; then warn "检测到未卸载的 nodequality 挂载目录，请先重启 VPS 再清理 .nodequality* 目录"; fi' EXIT INT TERM
       if ! download_script "$tmp_script" "https://run.NodeQuality.com"; then
-        rm -f "$tmp_script"
+        rm -f "$tmp_script"; trap - EXIT INT TERM
         die "下载 NodeQuality 入口脚本失败"
       fi
-      bash "$tmp_script" || rc=$?
+      bash "$tmp_script" 9>&- || rc=$?
       rm -f "$tmp_script"
       if mount 2>/dev/null | grep -q nodequality; then
+        trap - EXIT INT TERM
         warn "检测到未卸载的 nodequality 挂载目录，请先重启 VPS 再清理 .nodequality* 目录"
         return 1
       elif [ "$rc" -ne 0 ]; then
         info "NodeQuality 已结束（退出码 ${rc}；上游脚本收尾 post_cleanup 默认返回 1，若已完成且挂载已清空可忽略）"
       fi
+      trap - EXIT INT TERM
       ;;
     *)
       die "可用工具: bench / nexttrace / nodequality"
@@ -1264,30 +1705,41 @@ apt_https_ready() {
 }
 
 save_apt_state_to_dir() {
-  local dir="$1" f base
+  local dir="$1" f base idx=0
   mkdir -p "$dir"
-  for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/ubuntu.sources; do
-    base="$(basename "$f")"
+  : > "${dir}/.manifest"
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    idx=$(( idx + 1 ))
+    base="f_${idx}_$(basename "$f")"
+    printf '%s\t%s\n' "$base" "$f" >> "${dir}/.manifest"
     rm -f "${dir}/${base}" "${dir}/${base}.absent"
     if [ -f "$f" ]; then
       cp -a "$f" "${dir}/${base}"
     else
       : > "${dir}/${base}.absent"
     fi
-  done
+  done < <(
+    {
+      printf '%s\n' /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/ubuntu.sources
+      list_distro_apt_files
+    } | awk '!seen[$0]++'
+  )
 }
 
 restore_apt_from_dir() {
-  local dir="$1" f base
-  for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/ubuntu.sources; do
-    base="$(basename "$f")"
-    if [ -f "${dir}/${base}" ]; then
-      mkdir -p "$(dirname "$f")"
-      cp -a "${dir}/${base}" "$f"
-    elif [ -f "${dir}/${base}.absent" ]; then
-      rm -f "$f"
-    fi
-  done
+  local dir="$1" base orig
+  if [ -f "${dir}/.manifest" ]; then
+    while IFS=$'\t' read -r base orig; do
+      [ -n "$base" ] && [ -n "$orig" ] || continue
+      if [ -f "${dir}/${base}" ]; then
+        mkdir -p "$(dirname "$orig")"
+        cp -a "${dir}/${base}" "$orig"
+      elif [ -f "${dir}/${base}.absent" ]; then
+        rm -f "$orig"
+      fi
+    done < "${dir}/.manifest"
+  fi
 }
 
 backup_apt_orig_once() {
@@ -1312,7 +1764,7 @@ mirror_label() {
 write_apt_sources() {
   local os_id="$1" codename="$2" arch="$3" mirror_key="$4" scheme="$5"
   local main_uri="" sec_uri="" comps="" signed_by="" target_deb822=""
-  local ubuntu_path="ubuntu" host=""
+  local ubuntu_path="ubuntu" host="" extra_f
 
   if [ "$os_id" = "debian" ]; then
     case "$mirror_key" in
@@ -1327,7 +1779,11 @@ write_apt_sources() {
       buster|bullseye) comps="main contrib non-free" ;;
       *)               comps="main contrib non-free non-free-firmware" ;;
     esac
-    [ -f /usr/share/keyrings/debian-archive-keyring.gpg ] && signed_by="/usr/share/keyrings/debian-archive-keyring.gpg"
+    if [ -f /usr/share/keyrings/debian-archive-keyring.pgp ]; then
+      signed_by="/usr/share/keyrings/debian-archive-keyring.pgp"
+    elif [ -f /usr/share/keyrings/debian-archive-keyring.gpg ]; then
+      signed_by="/usr/share/keyrings/debian-archive-keyring.gpg"
+    fi
     [ -f /etc/apt/sources.list.d/debian.sources ] && target_deb822="/etc/apt/sources.list.d/debian.sources"
   elif [ "$os_id" = "ubuntu" ]; then
     case "$arch" in
@@ -1340,8 +1796,8 @@ write_apt_sources() {
           main_uri="${scheme}://archive.ubuntu.com/ubuntu"
           sec_uri="${scheme}://security.ubuntu.com/ubuntu"
         else
-          main_uri="http://ports.ubuntu.com/ubuntu-ports"
-          sec_uri="http://ports.ubuntu.com/ubuntu-ports"
+          main_uri="${scheme}://ports.ubuntu.com/ubuntu-ports"
+          sec_uri="${scheme}://ports.ubuntu.com/ubuntu-ports"
         fi
         ;;
       aliyun)  host="mirrors.aliyun.com" ;;
@@ -1361,6 +1817,15 @@ write_apt_sources() {
     die "仅支持 Debian / Ubuntu 切换软件源（当前: ${os_id}）"
   fi
 
+  # 禁用额外重复的系统源文件（如 cloud-init 生成的 debian.list），不影响第三方源
+  while IFS= read -r extra_f; do
+    [ -n "$extra_f" ] && [ -f "$extra_f" ] || continue
+    case "$extra_f" in
+      /etc/apt/sources.list|/etc/apt/sources.list.d/debian.sources|/etc/apt/sources.list.d/ubuntu.sources) continue ;;
+      *) printf '# Disabled by Foxvps mirror (original backed up)\n' > "$extra_f" ;;
+    esac
+  done < <(list_distro_apt_files)
+
   if [ -n "$target_deb822" ]; then
     {
       printf '# Managed by Foxvps mirror (%s)\n' "$mirror_key"
@@ -1377,7 +1842,8 @@ write_apt_sources() {
       [ -n "$signed_by" ] && printf 'Signed-By: %s\n' "$signed_by"
     } > "$target_deb822"
     if [ -f /etc/apt/sources.list ] && grep -qE '^[[:space:]]*deb(-src)?[[:space:]]' /etc/apt/sources.list 2>/dev/null; then
-      printf '# Managed by Foxvps mirror: 已统一迁移至 %s\n' "$target_deb822" > /etc/apt/sources.list
+      # 仅注释发行版官方/镜像源行，保留可能的第三方 deb 行
+      sed -i -E '/^[[:space:]]*deb(-src)?[[:space:]].*(deb\.debian\.org|archive\.ubuntu\.com|security\.ubuntu\.com|ports\.ubuntu\.com|\/debian|\/ubuntu)/s/^/# [Foxvps mirror] /' /etc/apt/sources.list
     fi
   else
     cat > /etc/apt/sources.list << EOF
@@ -1432,7 +1898,7 @@ cmd_mirror() {
         4) target="tencent" ;;
         5) target="official" ;;
         6) target="restore" ;;
-        0|q|Q|"") return 0 ;;
+        0|q|Q|"") return 2 ;;
         *) die "无效选项: ${c}" ;;
       esac
     else
@@ -1460,7 +1926,7 @@ cmd_mirror() {
     restore_apt_from_dir "$APT_BACKUP_DIR"
     rm -rf "$APT_BACKUP_DIR" "$APT_OWNED"
     APT_UPDATED=0
-    apt_update_once || true
+    (apt_update_once) || warn "已还原原始软件源，但 apt-get update 失败（可能原镜像源本身异常）"
     ok "已还原原始系统软件源"
     return 0
   fi
@@ -1477,22 +1943,23 @@ cmd_mirror() {
   fi
   label="$(mirror_label "$target")"
 
-  if [ "$yes" -eq 0 ] && [ -t 0 ]; then
-    confirm "将系统软件源切换为 ${label}（${scheme}，保留第三方源如 docker.sources），是否继续？" y || die "已取消"
-  fi
+  require_confirm "将系统软件源切换为 ${label}（${scheme}，保留第三方源如 docker.sources），是否继续？" y "$yes"
 
   [ -f "$APT_OWNED" ] && was_owned=1
   tmp_prev="$(mktemp -d)" || die "创建临时备份目录失败"
+  trap 'if [ -n "${tmp_prev:-}" ] && [ -d "${tmp_prev:-}" ]; then restore_apt_from_dir "$tmp_prev"; [ "${was_owned:-0}" -eq 0 ] && rm -rf "$APT_BACKUP_DIR" "$APT_OWNED"; rm -rf "$tmp_prev"; fi; trap - INT TERM; warn "换源已中断并还原原软件源"; exit 130' INT TERM
   save_apt_state_to_dir "$tmp_prev"
   backup_apt_orig_once
   write_apt_sources "$os_id" "$codename" "$arch" "$target" "$scheme"
 
   info "正在使用新源校验 apt-get update..."
-  if DEBIAN_FRONTEND=noninteractive apt-get update -qq; then
+  if LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get update -qq 9>&-; then
+    trap - INT TERM
     rm -rf "$tmp_prev"
     APT_UPDATED=1
     ok "已切换系统软件源为 ${label}（${scheme}），apt-get update 校验通过"
   else
+    trap - INT TERM
     restore_apt_from_dir "$tmp_prev"
     if [ "$was_owned" -eq 0 ]; then
       rm -rf "$APT_BACKUP_DIR" "$APT_OWNED"
@@ -1515,40 +1982,50 @@ cmd_rollback() {
     esac
   done
 
-  if [ "$yes" -eq 0 ] && [ -t 0 ]; then
+  if [ "$yes" -eq 0 ]; then
+    [ -t 0 ] || die "非交互模式执行回滚请显式传入 --yes"
     warn "将移除 Foxvps 写入的 BBR/ZRAM/日志/Fail2ban/换源配置（默认保留 SSH 端口与 Swap 文件）"
     confirm "确认执行回滚？" n || die "已取消"
   fi
 
-  rm -f "$SYSCTL_BBR" "$SYSCTL_TCP"
-  if [ -f "$ZRAM_OWNED" ]; then cmd_zram --off || true
-  elif [ -f "$SYSCTL_MEM" ]; then rm -f "$SYSCTL_MEM"
+  local keep_swap_sysctl=0
+  if [ "$purge_swap" -eq 0 ] && [ -f "$SWAP_OWNED" ] && [ -f "$SYSCTL_MEM" ] && grep -q 'foxvps-swap' "$SYSCTL_MEM" 2>/dev/null; then
+    keep_swap_sysctl=1
   fi
 
-  if [ "$purge_swap" -eq 1 ] && [ -f "$SWAP_OWNED" ]; then cmd_swap --off || true
-  elif [ -f "$SWAP_OWNED" ]; then info "已保留 Foxvps 创建的 /swapfile（如需一并删除请加 --purge-swap）"
+  rm -f "$SYSCTL_BBR" "$SYSCTL_TCP"
+  if [ -f "$ZRAM_OWNED" ]; then
+    (cmd_zram --off) || warn "关闭 ZRAM 时出现警告，继续回滚其余项"
+  elif [ -f "$SYSCTL_MEM" ] && [ "$keep_swap_sysctl" -eq 0 ]; then
+    rm -f "$SYSCTL_MEM"
+  fi
+
+  if [ "$purge_swap" -eq 1 ] && [ -f "$SWAP_OWNED" ]; then
+    (cmd_swap --off) || warn "关闭 Swap 时出现警告，继续回滚其余项"
+  elif [ -f "$SWAP_OWNED" ]; then
+    info "已保留 Foxvps 创建的 /swapfile（如需一并删除请加 --purge-swap）"
   fi
 
   if [ -f "$JOURNAL_BACKUP" ]; then
     cp -a "$JOURNAL_BACKUP" "$JOURNAL_CONF"
     rm -f "$JOURNAL_BACKUP" "$JOURNAL_OWNED"
-    systemctl restart systemd-journald 2>/dev/null || true
+    systemctl restart systemd-journald 9>&- 2>/dev/null || true
   elif [ -f "$JOURNAL_OWNED" ]; then
     rm -f "$JOURNAL_CONF" "$JOURNAL_OWNED"
-    systemctl restart systemd-journald 2>/dev/null || true
+    systemctl restart systemd-journald 9>&- 2>/dev/null || true
   fi
 
   if [ -f "$F2B_BACKUP" ]; then
     cp -a "$F2B_BACKUP" "$F2B_CONF"
     rm -f "$F2B_BACKUP" "$F2B_OWNED"
-    systemctl is-active --quiet fail2ban 2>/dev/null && systemctl restart fail2ban 2>/dev/null || true
+    systemctl is-active --quiet fail2ban 2>/dev/null && systemctl restart fail2ban 9>&- 2>/dev/null || true
   elif [ -f "$F2B_OWNED" ]; then
     rm -f "$F2B_CONF" "$F2B_OWNED"
     if systemctl is-active --quiet fail2ban 2>/dev/null; then
       if [ -f /var/log/auth.log ]; then
-        systemctl restart fail2ban 2>/dev/null || true
+        systemctl restart fail2ban 9>&- 2>/dev/null || true
       else
-        systemctl stop fail2ban 2>/dev/null || true
+        systemctl stop fail2ban 9>&- 2>/dev/null || true
         info "已停止 fail2ban（移除 ${F2B_CONF} 后系统无 /var/log/auth.log，保留默认配置重启会报错）"
       fi
     fi
@@ -1560,10 +2037,53 @@ cmd_rollback() {
     info "已还原原始系统软件源"
   fi
 
+  if [ -f /etc/hosts ] && grep -q '# foxvps$' /etc/hosts 2>/dev/null; then
+    sed -i '/# foxvps$/d' /etc/hosts
+    info "已清理 Foxvps 追加的 /etc/hosts 条目"
+  fi
+
+  local ufw_will_disable=0
+  if [ -f "$SNAPSHOT" ]; then
+    local snap_ufw_was_active=1
+    snap_ufw_was_active="$( (source "$SNAPSHOT"; printf '%s' "${UFW_WAS_ACTIVE:-1}") 2>/dev/null || echo 1 )"
+    [ -f "$UFW_OWNED" ] && [ "$snap_ufw_was_active" -eq 0 ] && ufw_will_disable=1
+  fi
+
   if [ "$include_ssh" -eq 1 ]; then
-    rm -f "$SSH_PORT_CONF" "$SSH_AUTH_CONF"
+    if [ -f "$SSH_PORT_BACKUP" ]; then
+      cp -a "$SSH_PORT_BACKUP" "$SSH_PORT_CONF"; rm -f "$SSH_PORT_BACKUP"
+    else
+      rm -f "$SSH_PORT_CONF" "${SSH_PORT_BACKUP}.absent"
+    fi
+    if [ -f "$SSH_AUTH_BACKUP" ]; then
+      cp -a "$SSH_AUTH_BACKUP" "$SSH_AUTH_CONF"; rm -f "$SSH_AUTH_BACKUP"
+    else
+      rm -f "$SSH_AUTH_CONF" "${SSH_AUTH_BACKUP}.absent"
+    fi
+    if [ -f "$SSH_SOCKET_BACKUP" ]; then
+      mkdir -p "$(dirname "$SSH_SOCKET_DROPIN")"
+      cp -a "$SSH_SOCKET_BACKUP" "$SSH_SOCKET_DROPIN"; rm -f "$SSH_SOCKET_BACKUP"
+    else
+      rm -f "$SSH_SOCKET_DROPIN" "${SSH_SOCKET_BACKUP}.absent"
+    fi
+
+    local rb_ports rb_p
+    rb_ports="$(detect_ssh_ports)"
+    if ufw_is_active && [ "$ufw_will_disable" -eq 0 ]; then
+      for rb_p in $rb_ports; do
+        is_valid_port "$rb_p" && { ufw allow "${rb_p}/tcp" comment 'Foxvps SSH' >/dev/null || warn "回滚前放行 SSH 端口 ${rb_p}/tcp 失败"; }
+      done
+    fi
     mkdir -p /run/sshd 2>/dev/null || true
-    sshd -t 2>/dev/null && restart_ssh_daemon || true
+    if sshd -t 2>/dev/null && restart_ssh_daemon; then
+      info "已还原 SSH 配置并重启（监听端口: ${rb_ports}）"
+      if systemctl is-active --quiet fail2ban 2>/dev/null && [ -f "$F2B_CONF" ]; then
+        sync_fail2ban_sshd_ports "$(printf '%s' "$rb_ports" | tr ' ' ',')"
+        info "已同步 Fail2ban [sshd] 端口为 $(printf '%s' "$rb_ports" | tr ' ' ',')"
+      fi
+    else
+      warn "还原 SSH 后校验或重启失败，请立即检查 sshd -t 与端口配置"
+    fi
   fi
 
   sysctl --system >/dev/null 2>&1 || true
@@ -1571,21 +2091,24 @@ cmd_rollback() {
   if [ -f "$SNAPSHOT" ]; then
     # shellcheck disable=SC1090
     source "$SNAPSHOT"
-    if [ -f "$UFW_OWNED" ] && [ "${UFW_WAS_ACTIVE:-1}" -eq 0 ] && command -v ufw >/dev/null 2>&1; then
+    if [ "$ufw_will_disable" -eq 1 ] && command -v ufw >/dev/null 2>&1; then
       ufw --force disable >/dev/null 2>&1 || true
       rm -f "$UFW_OWNED"
       info "已关闭由 Foxvps 开启的 UFW 防火墙"
     fi
-    if [ -n "${TIMEZONE:-}" ] && command -v timedatectl >/dev/null 2>&1; then
+    if [ -n "${TIMEZONE:-}" ]; then
       local cur_tz
-      cur_tz="$(timedatectl show -p Timezone --value 2>/dev/null || echo "")"
+      cur_tz="$(detect_timezone)"
       if [ "$cur_tz" != "$TIMEZONE" ]; then
-        timedatectl set-timezone "$TIMEZONE" 2>/dev/null || true
+        if ! (command -v timedatectl >/dev/null 2>&1 && timedatectl set-timezone "$TIMEZONE" 2>/dev/null); then
+          [ -f "/usr/share/zoneinfo/${TIMEZONE}" ] && ln -sf "/usr/share/zoneinfo/${TIMEZONE}" /etc/localtime && printf '%s\n' "$TIMEZONE" > /etc/timezone
+        fi
         info "已恢复时区为 ${TIMEZONE}"
       fi
     fi
     local rkey safe_rkey rval
     for rkey in "${SNAPSHOT_SYSCTL_KEYS[@]}"; do
+      [ "$keep_swap_sysctl" -eq 1 ] && [ "$rkey" = "vm.swappiness" ] && continue
       safe_rkey="${rkey//./_}"
       safe_rkey="${safe_rkey//-/_}"
       safe_rkey="SYSCTL_${safe_rkey}"
@@ -1593,7 +2116,14 @@ cmd_rollback() {
       [ -n "$rval" ] && sysctl -qw "${rkey}=${rval}" 2>/dev/null || true
     done
     if [ -n "${DEFAULT_IFACE:-}" ] && [ -n "${ROOT_QDISC:-}" ] && command -v tc >/dev/null 2>&1; then
-      tc qdisc replace dev "$DEFAULT_IFACE" root "$ROOT_QDISC" 2>/dev/null || true
+      case "$ROOT_QDISC" in
+        pfifo_fast|mq|noqueue|unknown)
+          tc qdisc del dev "$DEFAULT_IFACE" root 2>/dev/null || true
+          ;;
+        *)
+          tc qdisc replace dev "$DEFAULT_IFACE" root "$ROOT_QDISC" 2>/dev/null || true
+          ;;
+      esac
     fi
   fi
   ok "回滚完成"
@@ -1601,12 +2131,21 @@ cmd_rollback() {
 
 cmd_install() {
   need_root
-  local src="${BASH_SOURCE[0]:-$0}"
-  if [ -f "$src" ] && [ -r "$src" ] && [[ "$src" != /dev/fd/* ]]; then
-    install -m 755 "$src" "$INSTALL_BIN"
+  local src="${BASH_SOURCE[0]:-$0}" tmp=""
+  if [ -f "$src" ] && [ -r "$src" ] && [[ "$src" != /dev/fd/* ]] && [[ "$src" != /proc/self/fd/* ]]; then
+    if [ -f "$INSTALL_BIN" ] && [ "$src" -ef "$INSTALL_BIN" ]; then
+      ok "${INSTALL_BIN} 已是当前脚本，无需重复安装"
+      return 0
+    fi
+    tmp="$(mktemp "$(dirname "$INSTALL_BIN")/.foxvps.XXXXXX" 2>/dev/null || mktemp)" || die "创建临时文件失败"
+    cp -f "$src" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$INSTALL_BIN" || { rm -f "$tmp"; die "安装失败"; }
   else
-    curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 "$REPO_RAW_URL" -o "$INSTALL_BIN" || die "下载 ${REPO_RAW_URL} 失败"
-    chmod 755 "$INSTALL_BIN"
+    command -v curl >/dev/null 2>&1 || die "缺少 curl，请先安装: apt update && apt install -y curl"
+    tmp="$(mktemp "$(dirname "$INSTALL_BIN")/.foxvps.XXXXXX" 2>/dev/null || mktemp)" || die "创建临时文件失败"
+    curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 "$REPO_RAW_URL" -o "$tmp" \
+      && [ -s "$tmp" ] && head -n 1 "$tmp" | grep -q '^#!/' && bash -n "$tmp" 2>/dev/null \
+      || { rm -f "$tmp"; die "下载或校验 ${REPO_RAW_URL} 失败"; }
+    chmod 755 "$tmp" && mv -f "$tmp" "$INSTALL_BIN" || { rm -f "$tmp"; die "写入 ${INSTALL_BIN} 失败"; }
   fi
   ok "已安装到 ${INSTALL_BIN}，后续直接运行 foxvps 即可"
 }
@@ -1615,8 +2154,9 @@ cmd_uninstall() {
   need_root
   local yes=0
   [ "${1:-}" = "--yes" ] || [ "${1:-}" = "-y" ] && yes=1
-  if [ "$yes" -eq 0 ] && [ -t 0 ]; then
-    confirm "卸载前是否先执行回滚（保留 SSH 和 Swap）？" n && cmd_rollback --yes
+  if [ "$yes" -eq 0 ]; then
+    require_confirm "确认卸载 ${INSTALL_BIN}？" n "$yes"
+    confirm "卸载前是否先执行回滚（保留 SSH 和 Swap）？" n && (cmd_rollback --yes) || true
   fi
   rm -f "$INSTALL_BIN"
   ok "已移除 ${INSTALL_BIN}（快照目录 ${STATE_DIR} 已保留，如需清理可手动删除）"
@@ -1663,77 +2203,97 @@ menu_security() {
 }
 
 menu_memory() {
-  local plan
-  plan="$(recommend_memory_plan)"
-  printf '\n--- 内存优化（当前 Swap: %s | 自动推荐: %s）---\n' "$(short_swap_status)" "$plan"
-  printf '  1. 按推荐自动配置\n'
-  printf '  2. 开启 ZRAM（zstd，ram/2）\n'
-  printf '  3. 创建传统 SWAP（默认 2G）\n'
-  printf '  4. 关闭并清理 Foxvps 配置的 ZRAM / SWAP\n'
-  printf '  0. 返回\n'
-  local c
-  read -r -p "请选择: " c || return 0
-  case "$c" in
-    1)
-       case "$plan" in
-         zram)    (cmd_zram) || true ;;
-         swap:1G) (cmd_swap --size 1G) || true ;;
-         swap:2G) (cmd_swap --size 2G) || true ;;
-         *) info "无需或不支持自动配置（${plan}）" ;;
-       esac
-       pause_key ;;
-    2) (cmd_zram) || true; pause_key ;;
-    3)
-       local sz=""
-       read -r -p "SWAP 大小（默认 2G，可选 512M/1G/2G/4G）: " sz || true
-       (cmd_swap --size "${sz:-2G}") || true
-       pause_key ;;
-    4)
-       [ -f "$ZRAM_OWNED" ] && { (cmd_zram --off) || true; }
-       [ -f "$SWAP_OWNED" ] && { (cmd_swap --off) || true; }
-       [ ! -f "$ZRAM_OWNED" ] && [ ! -f "$SWAP_OWNED" ] && info "未检测到 Foxvps 创建的 ZRAM 或 SWAP"
-       pause_key ;;
-    0|q|Q) return 0 ;;
-    *) warn "无效选项: ${c}" ;;
-  esac
+  while true; do
+    local plan
+    plan="$(recommend_memory_plan)"
+    printf '\n--- 内存优化（当前 Swap: %s | 自动推荐: %s）---\n' "$(short_swap_status)" "$plan"
+    printf '  1. 按推荐自动配置\n'
+    printf '  2. 开启 ZRAM（zstd，ram/2）\n'
+    printf '  3. 创建传统 SWAP（默认 2G）\n'
+    printf '  4. 关闭并清理 Foxvps 配置的 ZRAM / SWAP\n'
+    printf '  0. 返回\n'
+    local c
+    read -r -p "请选择: " c || return 0
+    case "$c" in
+      1)
+         case "$plan" in
+           zram)    (cmd_zram) || true ;;
+           swap:1G) (cmd_swap --size 1G) || true ;;
+           swap:2G) (cmd_swap --size 2G) || true ;;
+           *) info "无需或不支持自动配置（${plan}）" ;;
+         esac
+         pause_key ;;
+      2) (cmd_zram) || true; pause_key ;;
+      3)
+         local sz=""
+         read -r -p "SWAP 大小（默认 2G，可选 512M/1G/2G/4G）: " sz || true
+         (cmd_swap --size "${sz:-2G}") || true
+         pause_key ;;
+      4)
+         local had_mem=0
+         { [ -f "$ZRAM_OWNED" ] || [ -f "$ZRAM_BACKUP" ] || [ -f "$SWAP_OWNED" ]; } && had_mem=1
+         [ -f "$ZRAM_OWNED" ] || [ -f "$ZRAM_BACKUP" ] && { (cmd_zram --off) || true; }
+         [ -f "$SWAP_OWNED" ] && { (cmd_swap --off) || true; }
+         [ "$had_mem" -eq 0 ] && info "未检测到 Foxvps 创建的 ZRAM 或 SWAP"
+         pause_key ;;
+      0|q|Q) return 0 ;;
+      *) warn "无效选项: ${c}" ;;
+    esac
+  done
 }
 
 menu_tools() {
-  printf '\n--- 网络与性能测试（调用官方活跃工具）---\n'
-  printf '  1. Bench.sh（快速看硬件与测速，1-3 分钟）\n'
-  printf '  2. NextTrace（安装并查三网回程）\n'
-  printf '  3. NodeQuality（综合体检，15-20 分钟）\n'
-  printf '  0. 返回\n'
-  local c
-  read -r -p "请选择: " c || return 0
-  case "$c" in
-    1) (cmd_tools bench) || true; pause_key ;;
-    2) (cmd_tools nexttrace) || true; pause_key ;;
-    3) (cmd_tools nodequality) || true; pause_key ;;
-    0|q|Q) return 0 ;;
-    *) warn "无效选项: ${c}" ;;
-  esac
+  while true; do
+    printf '\n--- 网络与性能测试（调用官方活跃工具）---\n'
+    printf '  1. Bench.sh（快速看硬件与测速，1-3 分钟）\n'
+    printf '  2. NextTrace（安装并查三网回程）\n'
+    printf '  3. NodeQuality（综合体检，15-20 分钟）\n'
+    printf '  0. 返回\n'
+    local c
+    read -r -p "请选择: " c || return 0
+    case "$c" in
+      1) (cmd_tools bench) || true; pause_key ;;
+      2) (cmd_tools nexttrace) || true; pause_key ;;
+      3) (cmd_tools nodequality) || true; pause_key ;;
+      0|q|Q) return 0 ;;
+      *) warn "无效选项: ${c}" ;;
+    esac
+  done
 }
 
 menu_manage() {
-  printf '\n--- 详情、换源与回滚 ---\n'
-  printf '  1. 查看完整机器画像与托管文件\n'
-  printf '  2. 切换 / 还原系统软件源（官方 / 阿里云 / 清华 / 中科大 / 腾讯）\n'
-  printf '  3. 限制系统日志（10G 以内小硬盘可选）\n'
-  printf '  4. 回滚配置（默认保留 SSH 和 Swap）\n'
-  printf '  5. 卸载 foxvps 命令\n'
-  printf '  0. 返回\n'
-  local c
-  read -r -p "请选择: " c || return 0
-  case "$c" in
-    1) cmd_status; pause_key ;;
-    2) (cmd_mirror) || true; pause_key ;;
-    3) (cmd_journal) || true; pause_key ;;
-    4) (cmd_rollback) || true; pause_key ;;
-    5) (cmd_uninstall) || true; exit 0 ;;
-    0|q|Q) return 0 ;;
-    *) warn "无效选项: ${c}" ;;
-  esac
+  while true; do
+    printf '\n--- 详情、换源与回滚 ---\n'
+    printf '  1. 查看完整机器画像与托管文件\n'
+    printf '  2. 切换 / 还原系统软件源（官方 / 阿里云 / 清华 / 中科大 / 腾讯）\n'
+    printf '  3. 限制 / 恢复系统日志（10G 以内小硬盘可选）\n'
+    printf '  4. 回滚配置（默认保留 SSH 和 Swap）\n'
+    printf '  5. 卸载 foxvps 命令\n'
+    printf '  0. 返回\n'
+    local c
+    read -r -p "请选择: " c || return 0
+    case "$c" in
+      1) cmd_status; pause_key ;;
+      2)
+         local mrc=0
+         (cmd_mirror) || mrc=$?
+         [ "$mrc" -ne 2 ] && pause_key ;;
+      3)
+         local jc=""
+         read -r -p "输入 1 限制为 200M/50M，输入 2 取消限制恢复（回车取消）: " jc || true
+         case "$jc" in
+           1) (cmd_journal) || true; pause_key ;;
+           2) (cmd_journal --off) || true; pause_key ;;
+         esac ;;
+      4) (cmd_rollback) || true; pause_key ;;
+      5)
+         (cmd_uninstall) || true
+         [ ! -f "$INSTALL_BIN" ] && exit 0
+         pause_key ;;
+      0|q|Q) return 0 ;;
+      *) warn "无效选项: ${c}" ;;
+    esac
+  done
 }
 
 menu_loop() {
@@ -1782,13 +2342,13 @@ Foxvps v${VERSION} — 2027 Linux VPS 自动检测与一键配置脚本
   foxvps journal [--max 200M] [--file 50M] | --off
   foxvps ufw [--ports 80,443] [--yes]
   foxvps ssh-port <PORT> [--yes]
-  foxvps ssh-key [--pubkey "<KEY>"] [--disable-password] [--yes]
+  foxvps ssh-key [--user root] [--pubkey "<KEY>"] [--disable-password] [--yes]
   foxvps fail2ban [--port auto|<PORT>] [--maxretry 3] [--findtime 10m] [--bantime 24h]
   foxvps zram [--size auto|<MB>] [--algo zstd] | --off
   foxvps swap [--size 2G] [--swappiness 10] | --off
   foxvps bbr
   foxvps mirror [official|aliyun|tuna|ustc|tencent|restore|status] [--http] [--yes]
-  foxvps docker [--region auto|global|cn|aliyun] [--yes]
+  foxvps docker [--region auto|global|cn|aliyun] [--reinstall] [--yes]
   foxvps tools [bench|nexttrace|nodequality]
   foxvps rollback [--purge-swap] [--include-ssh] [--yes]
   foxvps install / uninstall [--yes]
