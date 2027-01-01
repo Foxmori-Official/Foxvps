@@ -88,10 +88,14 @@ BBR 依赖 `fq` 来均匀控制发包间隔。如果没有 `fq`，内核虽然�
 tc qdisc show
 ```
 
-确认公网主网卡（如 `eth0` 或 `ens3`）不是 `fq` 时，可以当场替换（无需重启）：
+确认公网主网卡（如 `eth0` 或 `ens3`）的 root 队列不是 `fq` 时，可以当场替换（无需重启）：
 
 ```bash
+# 单队列网卡（如 fq_codel / pfifo_fast）
 tc qdisc replace dev 你的网卡名 root fq
+
+# 多队列网卡（root 为 mq 时保留 mq，不要覆盖成单队列 fq；先设好 default_qdisc=fq 后执行）
+tc qdisc replace dev 你的网卡名 root mq
 ```
 
 如果系统重启后又变回 `fq_codel`，检查 `/etc/sysctl.d/` 里是否有其他文件覆盖了 `net.core.default_qdisc`，或改用启动后检查脚本。
@@ -230,14 +234,14 @@ ss -tin state established | head -n 40
 
 **档位一：基础稳妥档（大多数人停在这里就够）**
 
-只写 `/etc/sysctl.d/99-zz-bbr.conf` 开启原生 BBR + `fq`（命令见 [README 第五步](../README.md#五网络与-tcp-调优)）。
+只写 `/etc/sysctl.d/99-zz-foxvps-bbr.conf` 开启原生 BBR + `fq`（命令见 [README 第五步](../README.md#五网络与-tcp-调优)）。
 
 **档位二：按机手调档（已确认跨海单流受窗口限制）**
 
 下面是一个以 **2GB 内存 + 500Mbps 端口 + 跨海 RTT 约 180ms** 为例的独立模板。按上文 BDP 表改成符合你自己机器的数值后再写入：
 
 ```bash
-cat > /etc/sysctl.d/99-zz-tcp-tuning.conf << 'EOF'
+cat > /etc/sysctl.d/99-zz-foxvps-tcp.conf << 'EOF'
 # 拥塞控制与队列
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
@@ -255,11 +259,14 @@ net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_mtu_probing = 1
 EOF
 
+# Debian 12 / Ubuntu 24.04 上 sysctl --system 会最后再读 /etc/sysctl.conf，补一次 sysctl -p 确保即时生效
 sysctl --system
+sysctl -p /etc/sysctl.d/99-zz-foxvps-tcp.conf
+# 单队列网卡执行 root fq；多队列 mq 网卡改执行 root mq 以保留多队列
 tc qdisc replace dev 你的网卡名 root fq
 ```
 
-*(若与 `99-zz-bbr.conf` 并存，两处数值保持一致即可；想只保留一份也可以删掉 `99-zz-bbr.conf`。)*
+*(若与 `99-zz-foxvps-bbr.conf` 并存，两处数值保持一致即可；想只保留一份也可以删掉 `99-zz-foxvps-bbr.conf`。)*
 
 **档位三：实测自动档（怀疑存在商家硬限速器、已打快照且有控制台）**
 
@@ -278,7 +285,7 @@ bash ~/tcpfit.sh detect
 
 如果变慢、重传增加或者想恢复原状：
 
-- **档位二回滚**：删除 `/etc/sysctl.d/99-zz-tcp-tuning.conf`，执行 `sysctl --system`；需要恢复队列规则时执行 `tc qdisc replace dev 你的网卡名 root fq_codel`（或重启网络/机器）。
+- **档位二回滚**：删除 `/etc/sysctl.d/99-zz-foxvps-tcp.conf` 后，单跑 `sysctl --system` 不会把已改动的运行中内核参数复位到默认值；需按第一步记录的基线值用 `sysctl -w` 逐项写回，或直接重启机器生效。需要恢复队列规则时，单队列执行 `tc qdisc replace dev 你的网卡名 root fq_codel`，多队列 `mq` 网卡执行 `tc qdisc del dev 你的网卡名 root`（或重启网络/机器）。
 - **档位三（`tcpfit`）回滚**：直接运行 `tcpfit rollback` 按首次快照还原；完全不用了再运行 `tcpfit uninstall`。
 
 ---

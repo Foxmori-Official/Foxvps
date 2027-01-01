@@ -206,6 +206,7 @@ sshd -t
 # 兼容 Ubuntu 24.04/26.04 的 ssh.socket 与 Debian 的 ssh/sshd 服务
 systemctl daemon-reload
 if systemctl is-active --quiet ssh.socket; then
+  systemctl stop ssh.service 2>/dev/null || true
   systemctl restart ssh.socket
 else
   systemctl restart ssh || systemctl restart sshd
@@ -338,22 +339,25 @@ swap-priority = 100
 fs-type = swap
 EOF
 
-cat > /etc/sysctl.d/99-zz-zram.conf << 'EOF'
+cat > /etc/sysctl.d/99-zz-foxvps-memory.conf << 'EOF'
 vm.swappiness = 100
 vm.page-cluster = 0
 EOF
 
 modprobe zram
 systemctl daemon-reload
-systemctl start dev-zram0.swap || systemctl start systemd-zram-setup@zram0.service
+systemctl start systemd-zram-setup@zram0.service
+systemctl start dev-zram0.swap
+# Debian 12 / Ubuntu 24.04 上 sysctl --system 会最后再读 /etc/sysctl.conf，补一次 sysctl -p 确保即时生效
 sysctl --system
-zramctl
+sysctl -p /etc/sysctl.d/99-zz-foxvps-memory.conf
+swapon --show && zramctl
 ```
 
 使用纯 ZRAM 时 `vm.swappiness` 调高到 `100`、`vm.page-cluster` 设为 `0`，让系统积极压缩冷内存页腾出空间。如果精简云内核未编译 `zram` 模块导致启动失败，运行下面命令清理配置并恢复默认值，再改用方案 B：
 
 ```bash
-rm -f /etc/systemd/zram-generator.conf /etc/sysctl.d/99-zz-zram.conf
+rm -f /etc/systemd/zram-generator.conf /etc/sysctl.d/99-zz-foxvps-memory.conf
 systemctl daemon-reload
 sysctl -w vm.swappiness=60 vm.page-cluster=3
 ```
@@ -368,8 +372,9 @@ swapon /swapfile
 
 grep -qE '^/swapfile[[:space:]]' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
 
-echo 'vm.swappiness = 10' > /etc/sysctl.d/99-zz-swap.conf
+echo 'vm.swappiness = 10' > /etc/sysctl.d/99-zz-foxvps-memory.conf
 sysctl --system
+sysctl -p /etc/sysctl.d/99-zz-foxvps-memory.conf
 
 swapon --show && free -h
 ```
@@ -389,22 +394,27 @@ swapon --show && free -h
 Debian 13 已经移除了 `/etc/sysctl.conf`，参数必须写入 `/etc/sysctl.d/`。先做下面这 2 行基础配置：
 
 ```bash
-cat > /etc/sysctl.d/99-zz-bbr.conf << 'EOF'
+cat > /etc/sysctl.d/99-zz-foxvps-bbr.conf << 'EOF'
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 EOF
 
 sysctl --system
+sysctl -p /etc/sysctl.d/99-zz-foxvps-bbr.conf
 
 # 核对参数与网卡实际队列
 sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc
 tc qdisc show
 ```
 
-改完 `default_qdisc` 后，已经启动的网卡有时仍停留在 `fq_codel`。确认主网卡名（如 `eth0` 或 `ens3`），需要立即生效时执行：
+改完 `default_qdisc` 后，已经启动的网卡有时仍停留在 `fq_codel`。确认主网卡名（如 `eth0` 或 `ens3`）和当前 root 队列：
 
 ```bash
+# 单队列网卡（如 fq_codel / pfifo_fast）
 tc qdisc replace dev 你的网卡名 root fq
+
+# 多队列网卡（root 为 mq 时保留 mq，让全部发送子队列按新的 default_qdisc=fq 重建）
+tc qdisc replace dev 你的网卡名 root mq
 ```
 
 如果开启原生 BBR + `fq` 后单线程仍然跑不满标称带宽，或者高负载时重传偏高，接着看完整专题：[TCP 调优详解（BBR / BBRv3 / BDP 缓冲 / 限速器整形与回滚）](docs/tcp-tuning.md)。
