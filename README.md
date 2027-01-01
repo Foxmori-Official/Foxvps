@@ -6,10 +6,10 @@
 
 ## 一键脚本
 
-本仓库已提供自托管脚本 [foxvps.sh](foxvps.sh)，所有本机配置只调用系统自带工具，不依赖第三方脚本源。配置文件全部写入 `*.d/` 目录，首次改动前自动保存基线快照，支持 `rollback` 回滚。
+本仓库提供自托管脚本 [foxvps.sh](foxvps.sh)，所有本机配置只调用系统自带工具，不依赖第三方脚本源。启动后会先自动检测系统、内存、硬盘、SSH 端口、密码登录状态和镜像源，把菜单精简为 7 项，选 `1. 一键初始化` 确认一次即可自动跑完。首次改动前会保存基线快照，支持 `rollback` 回滚。
 
 ```bash
-# 直接打开交互菜单
+# 打开 7 项交互菜单（首次以 root 运行自动安装全局命令 foxvps）
 bash <(curl -fsSL https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh)
 
 # 或者先下载查看内容再运行
@@ -18,18 +18,13 @@ less ~/foxvps.sh
 bash ~/foxvps.sh
 ```
 
-常用子命令（执行 `foxvps install` 后可全局直接敲 `foxvps`）：
+常用直达命令（安装后可直接敲 `foxvps`）：
 
 ```bash
-bash ~/foxvps.sh detect                 # 只读机器画像
-bash ~/foxvps.sh init --profile minimal # 更新系统、基础包与上海时区
-bash ~/foxvps.sh ufw --ports 80,443     # 自动放行当前 SSH 端口并启用 UFW
-bash ~/foxvps.sh fail2ban --port auto   # 按 systemd 与当前 SSH 端口配置 Fail2ban
-bash ~/foxvps.sh zram                   # 启用 ZRAM（zstd，ram/2）
-bash ~/foxvps.sh swap --size 2G         # 创建 2GB 传统 SWAP
-bash ~/foxvps.sh bbr                    # 启用原生 BBR + fq（并立即切换主网卡队列）
-bash ~/foxvps.sh tcp --bw 500 --rtt 180 # 按内存/带宽/RTT 推导 TCP 缓冲与起步参数
-bash ~/foxvps.sh rollback               # 按快照回滚（默认保留 SSH 和 Swap）
+foxvps auto       # 自动检测并一键初始化（只确认一次）
+foxvps detect     # 只读机器画像与自动建议
+foxvps tcp        # 按内存、带宽与 RTT 推导 TCP 缓冲与起步参数
+foxvps rollback   # 按快照回滚（默认保留 SSH 和 Swap）
 ```
 
 不想用脚本、想看清每一步具体改了什么，继续往下读手动教程。

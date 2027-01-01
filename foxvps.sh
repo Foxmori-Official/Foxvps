@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Foxvps — 2027 Linux VPS 自托管初始化与配置脚本
+# Foxvps v2.0.0 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
-# 所有本机配置均只调用系统自带工具，不依赖任何第三方脚本源。
-# 所有修改均采用 *.d/ drop-in 文件，首次改动前自动记录基线快照，支持 rollback 回滚。
+# 本机配置只调用系统自带工具，不依赖第三方脚本源。
+# 配置文件均写入 *.d/ 目录，首次改动前自动保存基线快照，支持 rollback 回滚。
 
 set -uo pipefail
 umask 022
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
-VERSION="1.0.0"
+VERSION="2.0.0"
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
 INSTALL_BIN="/usr/local/bin/foxvps"
 
@@ -20,7 +20,7 @@ SNAPSHOT="${STATE_DIR}/baseline.snapshot"
 LOCK_FILE="/var/lock/foxvps.lock"
 LOCK_HELD=0
 
-# Foxvps 托管的配置文件路径（不直接 sed 修改系统主配置）
+# 托管配置文件路径（99-zz- 确保字典序晚于 Debian 12 的 99-sysctl.conf；00- 确保早于 50-cloud-init.conf）
 SYSCTL_BBR="/etc/sysctl.d/99-zz-foxvps-bbr.conf"
 SYSCTL_TCP="/etc/sysctl.d/99-zz-foxvps-tcp.conf"
 SYSCTL_MEM="/etc/sysctl.d/99-zz-foxvps-memory.conf"
@@ -105,7 +105,7 @@ is_uint() {
   [[ "${1:-}" =~ ^[0-9]+$ ]]
 }
 
-# ── 环境探测 ────────────────────────────────────────────────────────────────
+# ── 自动检测 ────────────────────────────────────────────────────────────────
 detect_virt() {
   if command -v systemd-detect-virt >/dev/null 2>&1; then
     systemd-detect-virt 2>/dev/null || echo "unknown"
@@ -115,9 +115,7 @@ detect_virt() {
 }
 
 is_container_virt() {
-  local v
-  v="$(detect_virt)"
-  case "$v" in
+  case "$(detect_virt)" in
     openvz|lxc|lxc-libvirt) return 0 ;;
     *) return 1 ;;
   esac
@@ -141,6 +139,10 @@ detect_root_avail_mb() {
   df -Pm / 2>/dev/null | awk 'NR==2 {print $4}' || echo 0
 }
 
+detect_root_total_gb() {
+  df -Pm / 2>/dev/null | awk 'NR==2 {printf "%d", ($2 + 512) / 1024}' || echo 0
+}
+
 detect_root_fstype() {
   df -T / 2>/dev/null | awk 'NR==2 {print $2}' || echo "unknown"
 }
@@ -156,11 +158,17 @@ detect_ssh_ports() {
   fi
   ports="${ports#"${ports%%[![:space:]]*}"}"
   ports="${ports%"${ports##*[![:space:]]}"}"
-  if [ -z "$ports" ]; then
-    echo "22"
-  else
-    echo "$ports"
+  [ -n "$ports" ] && echo "$ports" || echo "22"
+}
+
+ssh_password_auth_enabled() {
+  mkdir -p /run/sshd 2>/dev/null || true
+  if command -v sshd >/dev/null 2>&1; then
+    local v
+    v="$(sshd -T 2>/dev/null | awk '$1=="passwordauthentication"{print $2; exit}')"
+    [ "$v" = "no" ] && return 1
   fi
+  return 0
 }
 
 ufw_is_active() {
@@ -176,7 +184,59 @@ active_zram_swap() {
   swapon --show=NAME --noheadings 2>/dev/null | grep '^/dev/zram' || true
 }
 
-# ── 基线快照 ────────────────────────────────────────────────────────────────
+recommend_memory_plan() {
+  if is_container_virt; then
+    echo "skip:container"
+    return 0
+  fi
+  if [ -n "$(active_zram_swap)" ] || [ -n "$(active_non_zram_swap)" ]; then
+    echo "skip:active"
+    return 0
+  fi
+  local ram_mb avail_mb
+  ram_mb="$(detect_ram_mb)"
+  avail_mb="$(detect_root_avail_mb)"
+  if [ "$ram_mb" -le 1200 ]; then
+    if modprobe -n zram >/dev/null 2>&1 || [ -e /dev/zram0 ]; then
+      echo "zram"
+    elif [ "$avail_mb" -ge 2500 ]; then
+      echo "swap:1G"
+    else
+      echo "skip:low_disk"
+    fi
+  elif [ "$ram_mb" -le 4500 ]; then
+    if [ "$avail_mb" -ge 4096 ]; then
+      echo "swap:2G"
+    elif modprobe -n zram >/dev/null 2>&1; then
+      echo "zram"
+    else
+      echo "skip:low_disk"
+    fi
+  else
+    echo "skip:enough_ram"
+  fi
+}
+
+detect_docker_region() {
+  local src_files="/etc/apt/sources.list"
+  if [ -d /etc/apt/sources.list.d ]; then
+    src_files="${src_files} $(find /etc/apt/sources.list.d -maxdepth 1 -type f 2>/dev/null | tr '\n' ' ')"
+  fi
+  # shellcheck disable=SC2086
+  if grep -qsEi 'huaweicloud|aliyun|aliyuncs|tsinghua|ustc|tencent|tencentyun|163\.com|\.cn/(debian|ubuntu)' $src_files 2>/dev/null; then
+    echo "cn"
+  else
+    echo "global"
+  fi
+}
+
+short_swap_status() {
+  local line
+  line="$(swapon --show=NAME,SIZE --noheadings 2>/dev/null | awk '{print $1"(" $2 ")"}' | paste -sd, - || true)"
+  [ -n "$line" ] && echo "$line" || echo "无"
+}
+
+# ── 基线快照与自动安装 ──────────────────────────────────────────────────────
 take_snapshot() {
   [ -f "$SNAPSHOT" ] && return 0
   mkdir -p "$STATE_DIR" "$BACKUP_DIR"
@@ -193,7 +253,7 @@ take_snapshot() {
     printf 'ROOT_QDISC=%q\n' "$qdisc"
     printf 'TIMEZONE=%q\n' "$tz"
     printf 'SWAPFILE_PREEXISTED=%q\n' "$swap_existed"
-    local key val
+    local key val safe_key
     for key in \
       net.ipv4.tcp_congestion_control \
       net.core.default_qdisc \
@@ -214,11 +274,63 @@ take_snapshot() {
   ok "已记录首次改动前基线快照: ${SNAPSHOT}"
 }
 
+self_install_quiet() {
+  [ "$(id -u)" -eq 0 ] || return 0
+  local src="${BASH_SOURCE[0]:-$0}"
+  if [ -f "$src" ] && [ -r "$src" ] && [[ "$src" != /dev/fd/* ]]; then
+    if [ -f "$INSTALL_BIN" ] && cmp -s "$src" "$INSTALL_BIN" 2>/dev/null; then
+      return 0
+    fi
+    install -m 755 "$src" "$INSTALL_BIN" 2>/dev/null && \
+      ok "已安装全局命令 ${INSTALL_BIN}，以后直接输入 foxvps 即可打开"
+  elif [ ! -f "$INSTALL_BIN" ]; then
+    if curl -fsSL --max-time 10 "$REPO_RAW_URL" -o "$INSTALL_BIN" 2>/dev/null; then
+      chmod 755 "$INSTALL_BIN"
+      ok "已安装全局命令 ${INSTALL_BIN}，以后直接输入 foxvps 即可打开"
+    fi
+  fi
+}
+
 # ── 1. detect / status（只读）───────────────────────────────────────────────
+print_compact_header() {
+  local os_short kernel virt ram_total ram_avail disk_total disk_avail
+  local iface cc qdisc ufw_st ssh_ports f2b_st swap_st
+
+  os_short="$(grep '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"' | sed 's/ GNU\/Linux//')"
+  kernel="$(uname -r 2>/dev/null | cut -d- -f1)"
+  virt="$(detect_virt)"
+  ram_total="$(free -h 2>/dev/null | awk '/Mem:/ {print $2}')"
+  ram_avail="$(free -h 2>/dev/null | awk '/Mem:/ {print $7}')"
+  disk_total="$(df -h / 2>/dev/null | awk 'NR==2 {print $2}')"
+  disk_avail="$(df -h / 2>/dev/null | awk 'NR==2 {print $4}')"
+  iface="$(detect_default_iface)"
+  qdisc="$(detect_root_qdisc "$iface")"
+  cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo ?)"
+  ssh_ports="$(detect_ssh_ports)"
+  if command -v ufw >/dev/null 2>&1; then
+    ufw_st="$(ufw status 2>/dev/null | head -n 1 | sed 's/^Status: //')"
+  else
+    ufw_st="未装"
+  fi
+  if command -v fail2ban-client >/dev/null 2>&1; then
+    systemctl is-active --quiet fail2ban 2>/dev/null && f2b_st="运行" || f2b_st="未启"
+  else
+    f2b_st="未装"
+  fi
+  swap_st="$(short_swap_status)"
+
+  printf '\n%s================ Foxvps v%s ================%s\n' "$_c_bold" "$VERSION" "$_c_reset"
+  printf '  系统: %s (%s, %s) | 内存: %s (余 %s) | 硬盘: %s (余 %s)\n' \
+    "${os_short:-?}" "$kernel" "$virt" "${ram_total:-?}" "${ram_avail:-?}" "${disk_total:-?}" "${disk_avail:-?}"
+  printf '  网络: %s / %s+%s | UFW: %s | SSH: %s | Fail2ban: %s | Swap: %s\n' \
+    "${iface:-?}" "$cc" "${qdisc:-?}" "$ufw_st" "$ssh_ports" "$f2b_st" "$swap_st"
+  printf '%s-----------------------------------------------%s\n' "$_c_bold" "$_c_reset"
+}
+
 cmd_detect() {
   local os_name kernel virt cpus ram_total ram_avail swap_line zram_line
   local root_fs root_info tmp_fs tmp_info iface qdisc cc def_qdisc
-  local ssh_ports ssh_mode ufw_st f2b_st docker_st tz ntp
+  local ssh_ports ssh_mode pw_auth ufw_st f2b_st docker_st tz ntp docker_reg mem_plan
 
   os_name="$(grep '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')"
   kernel="$(uname -r 2>/dev/null || echo unknown)"
@@ -249,6 +361,7 @@ cmd_detect() {
   else
     ssh_mode="未检测到活跃单元"
   fi
+  ssh_password_auth_enabled && pw_auth="开启" || pw_auth="已关闭"
 
   if command -v ufw >/dev/null 2>&1; then
     ufw_st="$(ufw status 2>/dev/null | head -n 1 | sed 's/^Status: //' || echo unknown)"
@@ -256,26 +369,20 @@ cmd_detect() {
     ufw_st="未安装"
   fi
   if command -v fail2ban-client >/dev/null 2>&1; then
-    if systemctl is-active --quiet fail2ban 2>/dev/null; then
-      f2b_st="运行中"
-    else
-      f2b_st="已安装（未运行）"
-    fi
+    systemctl is-active --quiet fail2ban 2>/dev/null && f2b_st="运行中" || f2b_st="已安装（未运行）"
   else
     f2b_st="未安装"
   fi
   if command -v docker >/dev/null 2>&1; then
-    if systemctl is-active --quiet docker 2>/dev/null; then
-      docker_st="运行中"
-    else
-      docker_st="已安装（未运行）"
-    fi
+    systemctl is-active --quiet docker 2>/dev/null && docker_st="运行中" || docker_st="已安装（未运行）"
   else
     docker_st="未安装"
   fi
 
   tz="$(timedatectl show -p Timezone --value 2>/dev/null || echo unknown)"
   ntp="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo unknown)"
+  docker_reg="$(detect_docker_region)"
+  mem_plan="$(recommend_memory_plan)"
 
   printf '%s=== Foxvps 机器画像（只读）===%s\n' "$_c_bold" "$_c_reset"
   printf '  系统版本:     %s\n' "${os_name:-unknown}"
@@ -285,17 +392,16 @@ cmd_detect() {
   printf '  物理内存:     %s（当前可用 available: %s）\n' "${ram_total:-?}" "${ram_avail:-?}"
   printf '  现有 Swap:    %s\n' "$swap_line"
   printf '  ZRAM 状态:    %s\n' "$zram_line"
+  printf '  自动内存建议: %s\n' "$mem_plan"
   printf '  根分区 (/):   %s | %s\n' "$root_fs" "$root_info"
   printf '  临时 (/tmp):  %s | %s\n' "$tmp_fs" "$tmp_info"
-  if [ "$tmp_fs" = "tmpfs" ]; then
-    printf '                提示: /tmp 位于内存盘，小内存机避免往 /tmp 放大文件\n'
-  fi
+  [ "$tmp_fs" = "tmpfs" ] && printf '                提示: /tmp 位于内存盘，小内存机避免往 /tmp 放大文件\n'
   printf '  默认网卡:     %s（当前 qdisc: %s）\n' "${iface:-unknown}" "${qdisc:-unknown}"
   printf '  TCP 拥塞算法: %s（default_qdisc: %s）\n' "$cc" "$def_qdisc"
-  printf '  SSH 监听端口: %s（模式: %s）\n' "$ssh_ports" "$ssh_mode"
+  printf '  SSH 端口/认证:%s（%s，密码登录: %s）\n' " $ssh_ports" "$ssh_mode" "$pw_auth"
   printf '  UFW 防火墙:   %s\n' "$ufw_st"
   printf '  Fail2ban:     %s\n' "$f2b_st"
-  printf '  Docker:       %s\n' "$docker_st"
+  printf '  Docker:       %s（自动识别镜像源: %s）\n' "$docker_st" "$docker_reg"
   printf '  时区 / NTP:   %s / synchronized=%s\n' "$tz" "$ntp"
   if is_container_virt; then
     warn "检测到容器虚拟化 (${virt})，通常无法自建 SWAP/ZRAM 或修改底层队列规则"
@@ -324,7 +430,100 @@ cmd_status() {
   printf '  当前 wmem_max        = %s\n' "$(sysctl -n net.core.wmem_max 2>/dev/null || echo ?)"
 }
 
-# ── 2. init（更新系统、基础包、时区、hosts）──────────────────────────────────
+# ── 2. auto（核心：自动检测 + 确认一次 + 一路跑完）─────────────────────────
+cmd_auto() {
+  need_root; need_apt; take_lock
+  local yes=0 skip_upgrade=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --yes|-y) yes=1; shift ;;
+      --skip-upgrade) skip_upgrade=1; shift ;;
+      *) die "未知参数: $1" ;;
+    esac
+  done
+
+  local ram_mb disk_gb ssh_ports cur_cc cur_qdisc iface mem_plan
+  local do_journal=0 do_f2b=0 do_bbr=0
+  ram_mb="$(detect_ram_mb)"
+  disk_gb="$(detect_root_total_gb)"
+  ssh_ports="$(detect_ssh_ports)"
+  iface="$(detect_default_iface)"
+  cur_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "")"
+  cur_qdisc="$(detect_root_qdisc "$iface")"
+  mem_plan="$(recommend_memory_plan)"
+
+  [ "$disk_gb" -le 12 ] && do_journal=1
+  ssh_password_auth_enabled && do_f2b=1
+  if [ "$cur_cc" != "bbr" ] || [ "$cur_qdisc" != "fq" ]; then
+    do_bbr=1
+  fi
+
+  printf '\n%s=== 自动检测完成，本次将执行以下操作 ===%s\n' "$_c_bold" "$_c_reset"
+  if [ "$skip_upgrade" -eq 1 ]; then
+    printf '  1. 基础环境: 刷新源 + 安装常用工具 (sudo/curl/wget/ca-certificates/ufw/nano/htop/tmux) + 上海时区（跳过 upgrade）\n'
+  else
+    printf '  1. 基础环境: apt update/upgrade + 安装常用工具 + 上海时区 + 修复 hosts\n'
+  fi
+  if [ "$do_journal" -eq 1 ]; then
+    printf '  2. 系统日志: 硬盘约 %sG（<=12G），限制 journald 上限为 200M/50M\n' "$disk_gb"
+  else
+    printf '  2. 系统日志: 硬盘约 %sG，保留系统默认上限（跳过）\n' "$disk_gb"
+  fi
+  printf '  3. 防火墙:   启用 UFW，先放行当前 SSH 端口 (%s)\n' "$ssh_ports"
+  if [ "$do_f2b" -eq 1 ]; then
+    printf '  4. Fail2ban: 检测到密码登录开启，启用 sshd 防爆破（systemd + 自动联动端口 %s）\n' "$ssh_ports"
+  else
+    printf '  4. Fail2ban: 检测到密码登录已关闭，跳过以省内存\n'
+  fi
+  case "$mem_plan" in
+    zram)           printf '  5. 内存优化: 内存 %sMB，启用 ZRAM（zstd，ram/2，swappiness=100）\n' "$ram_mb" ;;
+    swap:1G)        printf '  5. 内存优化: 内存 %sMB（无 zram 模块），创建 1G SWAP（swappiness=10）\n' "$ram_mb" ;;
+    swap:2G)        printf '  5. 内存优化: 内存 %sMB，创建 2G SWAP（swappiness=10）\n' "$ram_mb" ;;
+    skip:active)    printf '  5. 内存优化: 已有 Swap/ZRAM（%s），跳过\n' "$(short_swap_status)" ;;
+    skip:container) printf '  5. 内存优化: 容器虚拟化 (%s)，跳过\n' "$(detect_virt)" ;;
+    skip:enough_ram) printf '  5. 内存优化: 内存充足（%sMB），跳过\n' "$ram_mb" ;;
+    skip:low_disk)  printf '  5. 内存优化: 磁盘可用空间偏少，跳过\n' ;;
+  esac
+  if [ "$do_bbr" -eq 1 ]; then
+    printf '  6. 网络加速: 启用原生 BBR + fq（并立即切换 %s 队列）\n' "${iface:-主网卡}"
+  else
+    printf '  6. 网络加速: 已启用 BBR + fq，跳过\n'
+  fi
+  printf '\n  （提示: 改 SSH 端口、配密钥、装 Docker 可按需从主菜单单独进入）\n\n'
+
+  if [ "$yes" -eq 0 ] && [ -t 0 ]; then
+    confirm "确认按上述方案自动执行（全程不再重复询问）？" y || die "已取消"
+  fi
+
+  take_snapshot
+  if [ "$skip_upgrade" -eq 1 ]; then
+    cmd_init --profile tools --skip-upgrade
+  else
+    cmd_init --profile tools
+  fi
+  [ "$do_journal" -eq 1 ] && cmd_journal --max 200M --file 50M
+  cmd_ufw --yes
+  [ "$do_f2b" -eq 1 ] && cmd_fail2ban --port auto
+
+  case "$mem_plan" in
+    zram)    cmd_zram ;;
+    swap:1G) cmd_swap --size 1G ;;
+    swap:2G) cmd_swap --size 2G ;;
+  esac
+
+  [ "$do_bbr" -eq 1 ] && cmd_bbr
+
+  printf '\n%s=== 一键初始化已完成 ===%s\n' "$_c_green" "$_c_reset"
+  printf '  UFW: %s | SSH 端口: %s | Swap: %s | 网络: %s+%s\n' \
+    "$(ufw status 2>/dev/null | head -n 1 | sed 's/^Status: //')" \
+    "$(detect_ssh_ports)" \
+    "$(short_swap_status)" \
+    "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo ?)" \
+    "$(detect_root_qdisc "$iface")"
+  info "如需撤销全部变动（默认保留 SSH 和 Swap），运行: foxvps rollback"
+}
+
+# ── 3. init（更新系统、基础包、时区、hosts）──────────────────────────────────
 cmd_init() {
   need_root; need_apt; take_lock
   local profile="minimal" tz="Asia/Shanghai" skip_upgrade=0
@@ -350,11 +549,12 @@ cmd_init() {
     info "已跳过 apt-get upgrade"
   fi
 
-  info "安装基础工具包（sudo curl wget ca-certificates ufw）..."
-  apt_install sudo curl wget ca-certificates ufw
   if [ "$profile" = "tools" ]; then
-    info "安装常用排障工具（nano htop tmux git lsof jq unzip）..."
-    apt_install nano htop tmux git lsof jq unzip
+    info "安装基础与常用工具（sudo curl wget ca-certificates ufw nano htop tmux）..."
+    apt_install sudo curl wget ca-certificates ufw nano htop tmux
+  else
+    info "安装基础工具包（sudo curl wget ca-certificates ufw）..."
+    apt_install sudo curl wget ca-certificates ufw
   fi
 
   if command -v timedatectl >/dev/null 2>&1; then
@@ -370,10 +570,9 @@ cmd_init() {
   fi
 
   ok "基础环境初始化完成"
-  command -v timedatectl >/dev/null 2>&1 && timedatectl | grep -E 'Time zone|synchronized|NTP service' || true
 }
 
-# ── 3. journal（可选：限制系统日志大小）──────────────────────────────────────
+# ── 4. journal（可选：限制系统日志大小）──────────────────────────────────────
 cmd_journal() {
   need_root; take_lock
   local max_use="200M" max_file="50M" off=0
@@ -409,7 +608,7 @@ EOF
   journalctl --disk-usage 2>/dev/null || true
 }
 
-# ── 4. ufw（开启防火墙，先放行所有当前 SSH 端口）────────────────────────────
+# ── 5. ufw ──────────────────────────────────────────────────────────────────
 cmd_ufw() {
   need_root; need_apt; take_lock
   local extra_ports="" yes=0
@@ -421,20 +620,16 @@ cmd_ufw() {
     esac
   done
 
-  if ! command -v ufw >/dev/null 2>&1; then
-    apt_install ufw
-  fi
+  command -v ufw >/dev/null 2>&1 || apt_install ufw
 
   local ssh_ports p
   ssh_ports="$(detect_ssh_ports)"
-  info "检测到当前 SSH 端口: ${ssh_ports}"
   if [ "$yes" -eq 0 ] && [ -t 0 ]; then
     confirm "将先放行 SSH 端口 (${ssh_ports}) 再启用 UFW，是否继续？" y || die "已取消"
   fi
 
   ufw default deny incoming >/dev/null
   ufw default allow outgoing >/dev/null
-
   for p in $ssh_ports; do
     is_uint "$p" && ufw allow "${p}/tcp" comment 'Foxvps SSH' >/dev/null
   done
@@ -454,12 +649,11 @@ cmd_ufw() {
   fi
 
   ufw --force enable >/dev/null || die "UFW 启用失败"
-  ok "UFW 已启用"
+  ok "UFW 已启用（SSH 端口 ${ssh_ports} 已放行；云后台安全组需同步放行）"
   ufw status
-  warn "阿里云 / 腾讯云 / 甲骨文 / AWS 等商家的网页后台还有安全组，新开端口需两边同步放行"
 }
 
-# ── 5. ssh-port（兼容 Ubuntu 24.04/26.04 ssh.socket 与 Debian ssh/sshd）─────
+# ── 6. ssh-port（兼容 Ubuntu 24.04/26.04 ssh.socket 与 Debian ssh/sshd）─────
 restart_ssh_daemon() {
   systemctl daemon-reload
   if systemctl is-active --quiet ssh.socket 2>/dev/null; then
@@ -475,18 +669,14 @@ cmd_ssh_port() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --yes|-y) yes=1; shift ;;
-      *)
-        if [ -z "$port" ]; then
-          port="$1"; shift
-        else
-          die "未知参数: $1"
-        fi
-        ;;
+      *) [ -z "$port" ] && { port="$1"; shift; } || die "未知参数: $1" ;;
     esac
   done
 
   if [ -z "$port" ] && [ -t 0 ]; then
-    read -r -p "输入新的 SSH 端口（22 或 1024-65535，推荐 10000-65535）: " port || die "已取消"
+    warn "NAT 共享 IPv4 机器不要改 SSH 端口，否则端口映射失效"
+    read -r -p "输入新的 SSH 端口（22 或 1024-65535，回车取消）: " port || die "已取消"
+    [ -n "$port" ] || die "已取消"
   fi
   is_uint "$port" || die "端口必须是整数"
   if [ "$port" -ne 22 ] && { [ "$port" -lt 1024 ] || [ "$port" -gt 65535 ]; }; then
@@ -494,8 +684,7 @@ cmd_ssh_port() {
   fi
 
   if [ "$yes" -eq 0 ] && [ -t 0 ]; then
-    warn "NAT 共享 IPv4 机器不要改 SSH 端口，否则端口映射失效"
-    confirm "确认将 SSH 端口调整为 ${port}？" n || die "已取消"
+    confirm "确认将 SSH 端口改为 ${port}？" n || die "已取消"
   fi
 
   local old_ports had_conf=0 prev_conf=""
@@ -507,25 +696,18 @@ cmd_ssh_port() {
 
   if ufw_is_active && [ "$port" -ne 22 ]; then
     ufw allow "${port}/tcp" comment 'Foxvps SSH' >/dev/null || die "UFW 放行新端口 ${port} 失败"
-    ok "UFW 已预先放行 ${port}/tcp"
   fi
 
   mkdir -p /etc/ssh/sshd_config.d /run/sshd
   if [ "$port" -eq 22 ]; then
     rm -f "$SSH_PORT_CONF"
   else
-    cat > "$SSH_PORT_CONF" << EOF
-Port ${port}
-EOF
+    printf 'Port %s\n' "$port" > "$SSH_PORT_CONF"
   fi
 
   if ! sshd -t 2>&1; then
     warn "sshd 配置语法校验失败，正在自动还原..."
-    if [ "$had_conf" -eq 1 ]; then
-      printf '%s\n' "$prev_conf" > "$SSH_PORT_CONF"
-    else
-      rm -f "$SSH_PORT_CONF"
-    fi
+    [ "$had_conf" -eq 1 ] && printf '%s\n' "$prev_conf" > "$SSH_PORT_CONF" || rm -f "$SSH_PORT_CONF"
     die "SSH 端口未修改"
   fi
 
@@ -535,17 +717,17 @@ EOF
   if ss -tlnp 2>/dev/null | grep -qE ":${port}[[:space:]]"; then
     ok "SSH 已在端口 ${port} 监听"
   else
-    warn "暂未在 ss -tlnp 看到 :${port}，请检查旧配置是否覆盖了 Port（运行: grep -rn '^Port' /etc/ssh/）"
+    warn "暂未看到 :${port} 监听，请检查旧配置: grep -rn '^Port' /etc/ssh/"
     return 1
   fi
 
   warn "请保持当前窗口不断开，另开新终端测试: ssh -p ${port} root@你的VPS_IP"
   if [ "$old_ports" != "$port" ] && ufw_is_active; then
-    info "确认新端口登录成功后，再手动删除旧端口放行规则（例如: ufw delete allow 22/tcp）"
+    info "确认新端口登录成功后，再手动删除旧端口规则（例: ufw delete allow 22/tcp）"
   fi
 }
 
-# ── 6. ssh-key（可选：导入公钥 / 防锁死关闭密码登录）────────────────────────
+# ── 7. ssh-key（可选：导入公钥 / 防锁死关闭密码登录）────────────────────────
 has_valid_authorized_key() {
   [ -s /root/.ssh/authorized_keys ] || return 1
   grep -qE '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) ' /root/.ssh/authorized_keys
@@ -581,9 +763,7 @@ cmd_ssh_key() {
   fi
 
   if [ "$disable_pw" -eq 1 ]; then
-    if ! has_valid_authorized_key; then
-      die "未检测到有效的 /root/.ssh/authorized_keys 公钥，已拒绝关闭密码登录（防锁死）"
-    fi
+    has_valid_authorized_key || die "未检测到有效的 /root/.ssh/authorized_keys 公钥，已拒绝关闭密码登录（防锁死）"
     if [ "$yes" -eq 0 ] && [ -t 0 ]; then
       warn "关闭密码登录前，请确认你已在新窗口通过密钥成功登录"
       confirm "确认关闭 SSH 密码登录？" n || die "已取消"
@@ -604,17 +784,16 @@ EOF
     if echo "$eff" | grep -qx 'passwordauthentication no'; then
       ok "密码登录已关闭，仅允许密钥登录"
     else
-      warn "生效值仍包含 passwordauthentication yes，可能被其他先加载的配置覆盖（检查: grep -rn PasswordAuthentication /etc/ssh/）"
+      warn "生效值仍包含 passwordauthentication yes，检查: grep -rn PasswordAuthentication /etc/ssh/"
       return 1
     fi
   elif [ -z "$pubkey" ]; then
-    info "未传入 --pubkey 或 --disable-password。查看说明: foxvps help"
     info "本机生成 Ed25519 密钥: ssh-keygen -t ed25519"
     info "macOS/Linux 上传公钥: ssh-copy-id -i ~/.ssh/id_ed25519.pub -p <端口> root@<IP>"
   fi
 }
 
-# ── 7. fail2ban（自动识别 systemd 后端、UFW/nftables 与 SSH 端口）────────────
+# ── 8. fail2ban（自动识别 systemd 后端、UFW/nftables 与 SSH 端口）────────────
 cmd_fail2ban() {
   need_root; need_apt; take_lock
   local port_arg="auto" maxretry=3 findtime="10m" bantime="24h"
@@ -638,13 +817,10 @@ cmd_fail2ban() {
   else
     f2b_port="$port_arg"
   fi
-
   if ufw_is_active; then
-    banact="ufw"
-    banall="ufw"
+    banact="ufw"; banall="ufw"
   else
-    banact="nftables"
-    banall="nftables[type=allports]"
+    banact="nftables"; banall="nftables[type=allports]"
   fi
 
   mkdir -p "$(dirname "$F2B_CONF")"
@@ -669,15 +845,13 @@ EOF
   sleep 1
   if fail2ban-client status sshd >/dev/null 2>&1; then
     ok "Fail2ban 已启动（backend=systemd, banaction=${banact}, port=${f2b_port}）"
-    fail2ban-client status sshd
   else
     warn "fail2ban 服务已启动，但 sshd jail 尚未就绪"
-    fail2ban-client status || true
     return 1
   fi
 }
 
-# ── 8. zram（官方 systemd-zram-generator + zstd）────────────────────────────
+# ── 9. zram / swap ──────────────────────────────────────────────────────────
 cmd_zram() {
   need_root; take_lock
   local size_arg="auto" algo="zstd" off=0
@@ -691,25 +865,17 @@ cmd_zram() {
   done
 
   if [ "$off" -eq 1 ]; then
-    info "正在关闭并清理 ZRAM..."
     systemctl stop dev-zram0.swap >/dev/null 2>&1 || true
     systemctl stop 'systemd-zram-setup@zram0.service' >/dev/null 2>&1 || true
-    if swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/dev/zram0'; then
-      swapoff /dev/zram0 >/dev/null 2>&1 || true
-    fi
-    if [ -w /sys/block/zram0/reset ]; then
-      echo 1 > /sys/block/zram0/reset 2>/dev/null || true
-    fi
+    swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/dev/zram0' && swapoff /dev/zram0 >/dev/null 2>&1 || true
+    [ -w /sys/block/zram0/reset ] && echo 1 > /sys/block/zram0/reset 2>/dev/null || true
     if [ -f "$ZRAM_BACKUP" ]; then
-      cp -a "$ZRAM_BACKUP" "$ZRAM_CONF"
-      rm -f "$ZRAM_BACKUP"
+      cp -a "$ZRAM_BACKUP" "$ZRAM_CONF"; rm -f "$ZRAM_BACKUP"
     elif [ -f "$ZRAM_OWNED" ] || grep -q 'zram-size' "$ZRAM_CONF" 2>/dev/null; then
       rm -f "$ZRAM_CONF"
     fi
     rm -f "$ZRAM_OWNED"
-    if [ -f "$SYSCTL_MEM" ] && grep -q 'foxvps-zram' "$SYSCTL_MEM" 2>/dev/null; then
-      rm -f "$SYSCTL_MEM"
-    fi
+    [ -f "$SYSCTL_MEM" ] && grep -q 'foxvps-zram' "$SYSCTL_MEM" 2>/dev/null && rm -f "$SYSCTL_MEM"
     systemctl daemon-reload
     sysctl -qw vm.swappiness=60 vm.page-cluster=3 2>/dev/null || true
     ok "ZRAM 已关闭并恢复默认 vm.swappiness=60 / vm.page-cluster=3"
@@ -719,29 +885,19 @@ cmd_zram() {
   is_container_virt && die "容器虚拟化（$(detect_virt)）不支持自建 ZRAM"
   local disk_swap
   disk_swap="$(active_non_zram_swap)"
-  if [ -n "$disk_swap" ]; then
-    die "检测到已有磁盘 Swap (${disk_swap//$'\n'/ })。不建议把 ZRAM 直接叠在磁盘 Swap 上（LRU 反转），如需切换请先关闭磁盘 Swap"
-  fi
-  if ! modprobe zram 2>/dev/null; then
-    die "当前内核未提供 zram 模块，请改用传统磁盘 Swap: foxvps swap --size 2G"
-  fi
+  [ -z "$disk_swap" ] || die "检测到已有磁盘 Swap (${disk_swap//$'\n'/ })。不建议将 ZRAM 直接叠在磁盘 Swap 上，请先关闭磁盘 Swap"
+  modprobe zram 2>/dev/null || die "当前内核未提供 zram 模块，请改用传统磁盘 Swap"
 
-  need_apt
-  take_snapshot
-  if ! dpkg -s systemd-zram-generator >/dev/null 2>&1; then
-    info "安装 systemd-zram-generator..."
-    apt_install systemd-zram-generator
-  fi
+  need_apt; take_snapshot
+  dpkg -s systemd-zram-generator >/dev/null 2>&1 || apt_install systemd-zram-generator
 
   local zram_size_expr="ram / 2"
   if [ "$size_arg" != "auto" ]; then
     is_uint "$size_arg" || die "--size 请填 auto 或 MB 整数（如 512）"
     zram_size_expr="$size_arg"
   fi
-
   if [ -f "$ZRAM_CONF" ] && [ ! -f "$ZRAM_BACKUP" ] && [ ! -f "$ZRAM_OWNED" ]; then
-    mkdir -p "$BACKUP_DIR"
-    cp -a "$ZRAM_CONF" "$ZRAM_BACKUP"
+    mkdir -p "$BACKUP_DIR"; cp -a "$ZRAM_CONF" "$ZRAM_BACKUP"
   fi
 
   cat > "$ZRAM_CONF" << EOF
@@ -751,15 +907,12 @@ compression-algorithm = ${algo}
 swap-priority = 100
 fs-type = swap
 EOF
-
   cat > "$SYSCTL_MEM" << 'EOF'
 # foxvps-zram
 vm.swappiness = 100
 vm.page-cluster = 0
 EOF
-
-  mkdir -p "$STATE_DIR"
-  : > "$ZRAM_OWNED"
+  mkdir -p "$STATE_DIR"; : > "$ZRAM_OWNED"
 
   systemctl daemon-reload
   systemctl restart 'systemd-zram-setup@zram0.service' >/dev/null 2>&1 || true
@@ -767,35 +920,24 @@ EOF
     systemctl start dev-zram0.swap >/dev/null 2>&1 || systemctl start /dev/zram0 >/dev/null 2>&1 || true
   fi
   if ! swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/dev/zram0'; then
-    warn "ZRAM 设备启动失败，正在清理配置并恢复默认值..."
     rm -f "$ZRAM_CONF" "$SYSCTL_MEM" "$ZRAM_OWNED"
     systemctl daemon-reload
     sysctl -qw vm.swappiness=60 vm.page-cluster=3 2>/dev/null || true
-    die "ZRAM 启用失败，请改用 foxvps swap --size 2G"
+    die "ZRAM 启用失败，已自动清理配置，请改用 foxvps swap --size 2G"
   fi
 
   sysctl --system >/dev/null 2>&1 || true
   sysctl -p "$SYSCTL_MEM" >/dev/null 2>&1 || sysctl -qw vm.swappiness=100 vm.page-cluster=0
-  if grep -qsE '^[[:space:]]*vm\.swappiness[[:space:]]*=' /etc/sysctl.conf 2>/dev/null && [ -L /etc/sysctl.d/99-sysctl.conf ]; then
-    info "检测到 /etc/sysctl.conf 中已有 vm.swappiness；当前使用 ${SYSCTL_MEM}（字典序晚于 99-sysctl.conf）覆盖生效"
-  fi
-  ok "ZRAM 已启用（算法 ${algo}，size=${zram_size_expr}，priority=100）"
+  ok "ZRAM 已启用（${algo}，size=${zram_size_expr}，vm.swappiness=100）"
   zramctl 2>/dev/null || true
-  swapon --show 2>/dev/null || true
 }
 
-# ── 9. swap（传统 /swapfile，不误删已有 swap）────────────────────────────────
 parse_size_mb() {
   local raw="$1"
-  if [[ "$raw" =~ ^([0-9]+)[Mm]$ ]]; then
-    echo "${BASH_REMATCH[1]}"
-  elif [[ "$raw" =~ ^([0-9]+)[Gg]$ ]]; then
-    echo $(( BASH_REMATCH[1] * 1024 ))
-  elif [[ "$raw" =~ ^[0-9]+$ ]]; then
-    echo $(( raw * 1024 ))
-  else
-    return 1
-  fi
+  if [[ "$raw" =~ ^([0-9]+)[Mm]$ ]]; then echo "${BASH_REMATCH[1]}"
+  elif [[ "$raw" =~ ^([0-9]+)[Gg]$ ]]; then echo $(( BASH_REMATCH[1] * 1024 ))
+  elif [[ "$raw" =~ ^[0-9]+$ ]]; then echo $(( raw * 1024 ))
+  else return 1; fi
 }
 
 cmd_swap() {
@@ -811,26 +953,20 @@ cmd_swap() {
   done
 
   if [ "$off" -eq 1 ]; then
-    if [ ! -f "$SWAP_OWNED" ]; then
-      die "未找到 ${SWAP_OWNED} 标记，为防止误删原有 Swap，已停止操作"
-    fi
+    [ -f "$SWAP_OWNED" ] || die "未找到 ${SWAP_OWNED} 标记，为防止误删原有 Swap，已停止操作"
     if swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$SWAPFILE"; then
       swapoff "$SWAPFILE" || die "swapoff ${SWAPFILE} 失败（可能内存紧张无法收回）"
     fi
     rm -f "$SWAPFILE" "$SWAP_OWNED"
     sed -i '\|^/swapfile[[:space:]]|d' /etc/fstab
-    if [ -f "$SYSCTL_MEM" ] && grep -q 'foxvps-swap' "$SYSCTL_MEM" 2>/dev/null; then
-      rm -f "$SYSCTL_MEM"
-    fi
+    [ -f "$SYSCTL_MEM" ] && grep -q 'foxvps-swap' "$SYSCTL_MEM" 2>/dev/null && rm -f "$SYSCTL_MEM"
     sysctl -qw vm.swappiness=60 2>/dev/null || true
     ok "已关闭并移除 Foxvps 创建的 ${SWAPFILE}，恢复 vm.swappiness=60"
     return 0
   fi
 
   is_container_virt && die "容器虚拟化（$(detect_virt)）通常无权挂载 Swap"
-  if [ -n "$(active_zram_swap)" ]; then
-    die "检测到 ZRAM 正在运行。不建议把 ZRAM 直接叠在磁盘 Swap 上（LRU 反转），如需切换请先运行: foxvps zram --off"
-  fi
+  [ -z "$(active_zram_swap)" ] || die "检测到 ZRAM 正在运行。不建议将 ZRAM 直接叠在磁盘 Swap 上，请先运行: foxvps zram --off"
   is_uint "$swappiness" && [ "$swappiness" -le 200 ] || die "--swappiness 应为 0-200 的整数"
 
   local size_mb
@@ -840,31 +976,21 @@ cmd_swap() {
   fi
 
   if swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$SWAPFILE"; then
-    if [ -f "$SWAP_OWNED" ]; then
-      info "${SWAPFILE} 已启用（Foxvps 创建），跳过重复创建"
-      swapon --show
-      return 0
-    fi
+    [ -f "$SWAP_OWNED" ] && { info "${SWAPFILE} 已启用（Foxvps 创建），跳过"; return 0; }
     die "${SWAPFILE} 已存在且非 Foxvps 创建，请勿覆盖"
   fi
-  if [ -e "$SWAPFILE" ]; then
-    die "${SWAPFILE} 已存在但未启用，请先确认用途后再操作"
-  fi
+  [ -e "$SWAPFILE" ] && die "${SWAPFILE} 已存在但未启用，请先确认用途后再操作"
 
   local avail_mb
   avail_mb="$(detect_root_avail_mb)"
-  if [ "$avail_mb" -lt $(( size_mb + 1024 )) ]; then
-    die "根分区可用空间仅 ${avail_mb}MB，创建 ${size_mb}MB Swap 后余量不足 1GB"
-  fi
+  [ "$avail_mb" -ge $(( size_mb + 1024 )) ] || die "根分区可用空间仅 ${avail_mb}MB，创建 ${size_mb}MB Swap 后余量不足 1GB"
 
   take_snapshot
   info "创建 ${size_mb}MB Swap 文件（${SWAPFILE}）..."
-  local fstype
-  fstype="$(detect_root_fstype)"
-  if [ "$fstype" = "btrfs" ]; then
+  if [ "$(detect_root_fstype)" = "btrfs" ]; then
     touch "$SWAPFILE"
-    command -v chattr >/dev/null 2>&1 && chattr +C "$SWAPFILE" 2>/dev/null || warn "btrfs 未能执行 chattr +C，可能挂载失败"
-    dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none || { rm -f "$SWAPFILE"; die "dd 创建 swapfile 失败"; }
+    command -v chattr >/dev/null 2>&1 && chattr +C "$SWAPFILE" 2>/dev/null || warn "btrfs 未能执行 chattr +C"
+    dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none || { rm -f "$SWAPFILE"; die "dd 创建失败"; }
   else
     fallocate -l "${size_mb}M" "$SWAPFILE" 2>/dev/null \
       || dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none \
@@ -873,66 +999,49 @@ cmd_swap() {
 
   chmod 600 "$SWAPFILE"
   if ! mkswap "$SWAPFILE" >/dev/null 2>&1 || ! swapon "$SWAPFILE" 2>&1; then
-    rm -f "$SWAPFILE"
-    die "mkswap / swapon 失败，已清理临时文件"
+    rm -f "$SWAPFILE"; die "mkswap / swapon 失败，已清理"
   fi
-
   grep -qE '^/swapfile[[:space:]]' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
   cat > "$SYSCTL_MEM" << EOF
 # foxvps-swap
 vm.swappiness = ${swappiness}
 EOF
-  mkdir -p "$STATE_DIR"
-  : > "$SWAP_OWNED"
+  mkdir -p "$STATE_DIR"; : > "$SWAP_OWNED"
 
   sysctl --system >/dev/null 2>&1 || true
   sysctl -p "$SYSCTL_MEM" >/dev/null 2>&1 || sysctl -qw "vm.swappiness=${swappiness}"
-  if grep -qsE '^[[:space:]]*vm\.swappiness[[:space:]]*=' /etc/sysctl.conf 2>/dev/null && [ -L /etc/sysctl.d/99-sysctl.conf ]; then
-    info "检测到 /etc/sysctl.conf 中已有 vm.swappiness；当前使用 ${SYSCTL_MEM}（字典序晚于 99-sysctl.conf）覆盖生效"
-  fi
   ok "传统 Swap 已启用（${size_mb}MB，vm.swappiness=${swappiness}）"
-  swapon --show && free -h
 }
 
-# ── 10. bbr（原生 BBRv1 + fq，即时生效到主网卡）──────────────────────────────
+# ── 10. bbr / tcp ───────────────────────────────────────────────────────────
 apply_fq_to_default_iface() {
   local iface cur
   iface="$(detect_default_iface)"
-  [ -n "$iface" ] || return 0
-  command -v tc >/dev/null 2>&1 || return 0
+  [ -n "$iface" ] && command -v tc >/dev/null 2>&1 || return 0
   cur="$(detect_root_qdisc "$iface")"
-  if [ "$cur" = "fq" ]; then
-    info "网卡 ${iface} 已在使用 fq 队列"
-    return 0
-  fi
+  [ "$cur" = "fq" ] && return 0
   if tc qdisc replace dev "$iface" root fq 2>/dev/null; then
-    ok "已将网卡 ${iface} 的队列从 ${cur:-unknown} 切换为 fq"
+    ok "已将网卡 ${iface} 队列从 ${cur:-unknown} 切换为 fq"
   else
-    warn "未能即时切换网卡 ${iface} 队列为 fq（容器环境常见限制），重启后可能生效"
+    warn "未能即时切换网卡 ${iface} 队列为 fq（重启后或容器环境限制）"
   fi
 }
 
 cmd_bbr() {
   need_root; take_lock
   modprobe tcp_bbr 2>/dev/null || true
-  if ! sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
-    die "当前内核不支持原生 BBR（需要 Linux 4.9+）"
-  fi
+  sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr || die "当前内核不支持原生 BBR（需要 Linux 4.9+）"
 
   cat > "$SYSCTL_BBR" << 'EOF'
 # foxvps-bbr (原生 BBRv1 + fq，不替换内核)
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 EOF
-
-  sysctl -p "$SYSCTL_BBR" >/dev/null 2>&1 || sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr >/dev/null
+  sysctl -p "$SYSCTL_BBR" >/dev/null 2>&1 || sysctl -qw net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr
   apply_fq_to_default_iface
-
   ok "原生 BBR + fq 已启用"
-  sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc
 }
 
-# ── 11. tcp（按内存 × 带宽 × RTT 推导缓冲与基础 TCP 参数）───────────────────
 cmd_tcp() {
   need_root; take_lock
   local bw="" rtt="" off=0
@@ -953,16 +1062,14 @@ cmd_tcp() {
   fi
 
   if [ -z "$bw" ] && [ -t 0 ]; then
-    read -r -p "输入 VPS 标称端口带宽 Mbps（默认 500）: " bw || die "已取消"
+    read -r -p "输入 VPS 标称带宽 Mbps（默认 500）: " bw || die "已取消"
     bw="${bw:-500}"
   fi
   if [ -z "$rtt" ] && [ -t 0 ]; then
-    read -r -p "输入到目标地区典型往返延迟 RTT ms（跨海一般 180）: " rtt || die "已取消"
+    read -r -p "输入到目标地区 RTT ms（跨海一般 180）: " rtt || die "已取消"
     rtt="${rtt:-180}"
   fi
-  bw="${bw:-500}"
-  rtt="${rtt:-180}"
-
+  bw="${bw:-500}"; rtt="${rtt:-180}"
   is_uint "$bw" && [ "$bw" -ge 1 ] && [ "$bw" -le 100000 ] || die "--bw 应为 1-100000 的整数（Mbps）"
   is_uint "$rtt" && [ "$rtt" -ge 1 ] && [ "$rtt" -le 2000 ] || die "--rtt 应为 1-2000 的整数（ms）"
 
@@ -972,17 +1079,12 @@ cmd_tcp() {
   local ram_mb cap_mb bdp_bytes target_mb buf_mb buf_bytes tcp_mem_line=""
   ram_mb="$(detect_ram_mb)"
   if [ "$ram_mb" -le 1024 ]; then
-    cap_mb=8
-    tcp_mem_line="net.ipv4.tcp_mem = 65536 98304 131072"
-  elif [ "$ram_mb" -le 2048 ]; then
-    cap_mb=32
-  elif [ "$ram_mb" -le 4096 ]; then
-    cap_mb=64
-  else
-    cap_mb=128
+    cap_mb=8; tcp_mem_line="net.ipv4.tcp_mem = 65536 98304 131072"
+  elif [ "$ram_mb" -le 2048 ]; then cap_mb=32
+  elif [ "$ram_mb" -le 4096 ]; then cap_mb=64
+  else cap_mb=128
   fi
 
-  # BDP = bw(Mbps) * 1000000 / 8 * rtt(ms) / 1000 = bw * rtt * 125 (bytes)
   bdp_bytes=$(( bw * rtt * 125 ))
   target_mb=$(( (bdp_bytes * 2 + 1048575) / 1048576 ))
   buf_mb="$target_mb"
@@ -991,7 +1093,7 @@ cmd_tcp() {
   buf_bytes=$(( buf_mb * 1048576 ))
 
   cat > "$SYSCTL_TCP" << EOF
-# foxvps-tcp（按内存 ${ram_mb}MB / 带宽 ${bw}Mbps / RTT ${rtt}ms 推导，2×BDP 上限受内存约束为 ${cap_mb}MB）
+# foxvps-tcp（内存 ${ram_mb}MB / 带宽 ${bw}Mbps / RTT ${rtt}ms，2×BDP=${target_mb}MB，内存上限=${cap_mb}MB）
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 
@@ -1006,115 +1108,75 @@ ${tcp_mem_line}
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_mtu_probing = 1
 EOF
-
-  # 去除可能留下的空行多余格式不影响 sysctl，但顺手保证干净
   sed -i '/^$/N;/^\n$/D' "$SYSCTL_TCP"
   sysctl -p "$SYSCTL_TCP" >/dev/null 2>&1 || die "sysctl -p ${SYSCTL_TCP} 应用失败"
   apply_fq_to_default_iface
-
-  ok "TCP 缓冲与起步参数已应用（推导 2×BDP=${target_mb}MB，内存上限=${cap_mb}MB，实际写入=${buf_mb}MB）"
-  sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc net.core.rmem_max net.core.wmem_max \
-    net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.ipv4.tcp_slow_start_after_idle net.ipv4.tcp_mtu_probing
-  info "如需进一步实测商家限速器拐点并做 HTB+fq 出向整形，可运行: foxvps tools tcpfit"
+  ok "TCP 参数已应用（2×BDP=${target_mb}MB，内存上限=${cap_mb}MB，实际写入=${buf_mb}MB）"
 }
 
-# ── 12. docker（海外官方 / 大陆 LinuxMirrors / 阿里云参数）────────────────────
+# ── 11. docker（自动识别国内/海外源）────────────────────────────────────────
 cmd_docker() {
   need_root
-  local region="global" yes=0
+  local region="auto" yes=0
   while [ $# -gt 0 ]; do
     case "$1" in
-      --region) region="${2:-global}"; shift 2 ;;
+      --region) region="${2:-auto}"; shift 2 ;;
       --yes|-y) yes=1; shift ;;
       *) die "未知参数: $1" ;;
     esac
   done
 
-  if [ "$region" = "global" ] && [ -t 0 ] && [ "$yes" -eq 0 ]; then
-    printf '选择 Docker 安装源:\n  1) 海外官方源 (get.docker.com)\n  2) 大陆 LinuxMirrors (linuxmirrors.cn/docker.sh)\n  3) 阿里云参数 (--mirror Aliyun)\n'
-    local choice
-    read -r -p "请选择 [1-3, 默认 1]: " choice || die "已取消"
-    case "${choice:-1}" in
-      1) region="global" ;;
-      2) region="cn" ;;
-      3) region="aliyun" ;;
-      *) die "无效选项" ;;
-    esac
+  if [ "$region" = "auto" ]; then
+    region="$(detect_docker_region)"
+    info "自动识别软件源地区: $([ "$region" = "cn" ] && echo "大陆（使用 LinuxMirrors）" || echo "海外（使用 get.docker.com）")"
   fi
 
   case "$region" in
     global)
-      info "即将执行: curl -fsSL https://get.docker.com | sh"
-      if [ "$yes" -eq 0 ] && [ -t 0 ]; then confirm "继续安装？" y || die "已取消"; fi
       curl -fsSL https://get.docker.com | sh || die "Docker 安装失败"
       ;;
     cn)
-      info "即将执行: bash <(curl -sSL https://linuxmirrors.cn/docker.sh)"
-      if [ "$yes" -eq 0 ] && [ -t 0 ]; then confirm "继续运行 LinuxMirrors 安装脚本？" y || die "已取消"; fi
       bash <(curl -sSL https://linuxmirrors.cn/docker.sh) || die "LinuxMirrors 安装失败"
       ;;
     aliyun)
-      info "即将执行: curl -fsSL https://get.docker.com | sh -s -- --mirror Aliyun"
-      if [ "$yes" -eq 0 ] && [ -t 0 ]; then confirm "继续安装？" y || die "已取消"; fi
       curl -fsSL https://get.docker.com | sh -s -- --mirror Aliyun || die "Docker 安装失败"
       ;;
     *)
-      die "--region 仅支持 global / cn / aliyun"
+      die "--region 仅支持 auto / global / cn / aliyun"
       ;;
   esac
 
   systemctl enable docker --now >/dev/null 2>&1 || true
   docker compose version || true
-  warn "Docker 映射端口会绕过 UFW。数据库或内部后台请绑定 -p 127.0.0.1:端口:端口"
+  warn "Docker 映射端口会绕过 UFW。内部数据库或后台请绑定 -p 127.0.0.1:端口:端口"
 }
 
-# ── 13. tools（调用活跃官方第三方验机/进阶工具）──────────────────────────────
+# ── 12. tools（外部验机 / tcpfit）───────────────────────────────────────────
 cmd_tools() {
-  local name="" yes=0
+  local name=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --yes|-y) yes=1; shift ;;
+      --yes|-y) shift ;;
       *) name="$1"; shift ;;
     esac
   done
 
-  if [ -z "$name" ] && [ -t 0 ]; then
-    printf '选择外部工具:\n'
-    printf '  1) Bench.sh（快速看硬件与多地测速，1-3 分钟）\n'
-    printf '  2) NextTrace（安装并用于查三网回程路由）\n'
-    printf '  3) NodeQuality（综合体检，15-20 分钟）\n'
-    printf '  4) tcpfit（下载到 ~/tcpfit.sh 并先跑只读 detect）\n'
-    local c
-    read -r -p "请选择 [1-4]: " c || die "已取消"
-    case "$c" in
-      1) name="bench" ;;
-      2) name="nexttrace" ;;
-      3) name="nodequality" ;;
-      4) name="tcpfit" ;;
-      *) die "无效选项" ;;
-    esac
-  fi
-
   case "$name" in
     bench)
       info "来源: https://github.com/teddysun/across (bench.sh)"
-      if [ "$yes" -eq 0 ] && [ -t 0 ]; then confirm "确认运行？" y || die "已取消"; fi
       bash <(curl -fsSL https://raw.githubusercontent.com/teddysun/across/master/bench.sh)
       ;;
     nexttrace)
       info "来源: https://github.com/nxtrace/NTrace-core"
-      if [ "$yes" -eq 0 ] && [ -t 0 ]; then confirm "确认安装 NextTrace？" y || die "已取消"; fi
       bash <(curl -fsSL https://raw.githubusercontent.com/nxtrace/NTrace-core/main/nt_install.sh)
-      info "示例回程测试: nexttrace 101.227.255.45  |  nexttrace 202.106.0.20  |  nexttrace 211.136.192.6"
+      info "回程示例: nexttrace 101.227.255.45 | nexttrace 202.106.0.20 | nexttrace 211.136.192.6"
       ;;
     nodequality)
       info "来源: https://run.NodeQuality.com（公开结果前记得遮挡 IP 和主机名）"
-      if [ "$yes" -eq 0 ] && [ -t 0 ]; then confirm "确认运行？" y || die "已取消"; fi
       bash <(curl -fsSL https://run.NodeQuality.com)
       ;;
     tcpfit)
-      info "来源: https://github.com/Kylin010/tcpfit（仅下载并执行只读 detect）"
-      if [ "$yes" -eq 0 ] && [ -t 0 ]; then confirm "确认下载并运行 tcpfit detect？" y || die "已取消"; fi
+      info "来源: https://github.com/Kylin010/tcpfit（下载到 ~/tcpfit.sh 并先跑只读 detect）"
       curl -fsSL https://raw.githubusercontent.com/Kylin010/tcpfit/main/tcpfit.sh -o "${HOME}/tcpfit.sh"
       bash "${HOME}/tcpfit.sh" detect
       info "如需调优（会改系统），做好快照后手动运行: bash ~/tcpfit.sh"
@@ -1125,7 +1187,7 @@ cmd_tools() {
   esac
 }
 
-# ── 14. rollback / install / uninstall ──────────────────────────────────────
+# ── 13. rollback / install / uninstall ──────────────────────────────────────
 cmd_rollback() {
   need_root; take_lock
   local purge_swap=0 include_ssh=0 yes=0
@@ -1144,17 +1206,12 @@ cmd_rollback() {
   fi
 
   rm -f "$SYSCTL_BBR" "$SYSCTL_TCP"
-
-  if [ -f "$ZRAM_OWNED" ]; then
-    cmd_zram --off || true
-  elif [ -f "$SYSCTL_MEM" ]; then
-    rm -f "$SYSCTL_MEM"
+  if [ -f "$ZRAM_OWNED" ]; then cmd_zram --off || true
+  elif [ -f "$SYSCTL_MEM" ]; then rm -f "$SYSCTL_MEM"
   fi
 
-  if [ "$purge_swap" -eq 1 ] && [ -f "$SWAP_OWNED" ]; then
-    cmd_swap --off || true
-  elif [ -f "$SWAP_OWNED" ]; then
-    info "已保留 Foxvps 创建的 /swapfile（如需一并删除请加 --purge-swap）"
+  if [ "$purge_swap" -eq 1 ] && [ -f "$SWAP_OWNED" ]; then cmd_swap --off || true
+  elif [ -f "$SWAP_OWNED" ]; then info "已保留 Foxvps 创建的 /swapfile（如需一并删除请加 --purge-swap）"
   fi
 
   if [ -f "$JOURNAL_CONF" ]; then
@@ -1165,7 +1222,6 @@ cmd_rollback() {
   if [ -f "$F2B_CONF" ]; then
     rm -f "$F2B_CONF"
     if systemctl is-active --quiet fail2ban 2>/dev/null; then
-      # Debian 12/13 默认无 rsyslog，移除自定义 backend=systemd 配置后默认 defaults-debian.conf 会因缺少 auth.log 启动失败
       if [ -f /var/log/auth.log ]; then
         systemctl restart fail2ban 2>/dev/null || true
       else
@@ -1178,10 +1234,7 @@ cmd_rollback() {
   if [ "$include_ssh" -eq 1 ]; then
     rm -f "$SSH_PORT_CONF" "$SSH_AUTH_CONF"
     mkdir -p /run/sshd 2>/dev/null || true
-    if sshd -t 2>/dev/null; then
-      restart_ssh_daemon || true
-      ok "已移除 SSH drop-in 并重载 SSH（请另开窗口确认）"
-    fi
+    sshd -t 2>/dev/null && restart_ssh_daemon || true
   fi
 
   sysctl --system >/dev/null 2>&1 || true
@@ -1203,7 +1256,6 @@ cmd_rollback() {
       tc qdisc replace dev "$DEFAULT_IFACE" root "$ROOT_QDISC" 2>/dev/null || true
     fi
   fi
-
   ok "回滚完成"
 }
 
@@ -1224,121 +1276,171 @@ cmd_uninstall() {
   local yes=0
   [ "${1:-}" = "--yes" ] || [ "${1:-}" = "-y" ] && yes=1
   if [ "$yes" -eq 0 ] && [ -t 0 ]; then
-    if confirm "卸载前是否先执行回滚（保留 SSH 和 Swap）？" n; then
-      cmd_rollback --yes
-    fi
+    confirm "卸载前是否先执行回滚（保留 SSH 和 Swap）？" n && cmd_rollback --yes
   fi
   rm -f "$INSTALL_BIN"
-  ok "已移除 ${INSTALL_BIN}（快照与状态目录 ${STATE_DIR} 已保留，如需清理可手动删除）"
+  ok "已移除 ${INSTALL_BIN}（快照目录 ${STATE_DIR} 已保留，如需清理可手动删除）"
 }
 
-# ── 交互向导与菜单 ──────────────────────────────────────────────────────────
-wizard() {
-  info "按推荐顺序执行常用初始化步骤（每一步都会先询问）："
-  if confirm "1/5 更新系统并安装基础包 + 设置上海时区？" y; then
-    local prof="minimal"
-    confirm "    是否额外安装 nano htop tmux git lsof jq unzip？" n && prof="tools"
-    cmd_init --profile "$prof"
-  fi
-  if confirm "2/5 开启 UFW 防火墙（自动先放行当前 SSH 端口）？" y; then
-    local ports=""
-    read -r -p "    额外放行的 TCP 端口（逗号分隔，例如 80,443；回车跳过）: " ports || true
-    if [ -n "$ports" ]; then cmd_ufw --ports "$ports" --yes; else cmd_ufw --yes; fi
-  fi
-  if confirm "3/5 安装并配置 Fail2ban（保留密码登录时建议开启）？" y; then
-    cmd_fail2ban --port auto
-  fi
-  if ! is_container_virt; then
-    local ram_mb
-    ram_mb="$(detect_ram_mb)"
-    printf '    当前内存约 %s MB（512M-1G 建议 ZRAM，1G-4G 建议 SWAP，4G+ 可跳过）\n' "$ram_mb"
-    if [ "$ram_mb" -le 1200 ] && confirm "4/5 开启 ZRAM（zstd，ram/2）？" y; then
-      cmd_zram
-    elif [ "$ram_mb" -le 4500 ] && confirm "4/5 创建传统 2G SWAP？" n; then
-      cmd_swap --size 2G
-    fi
-  fi
-  if confirm "5/5 开启原生 BBR + fq？" y; then
-    cmd_bbr
-  fi
-  ok "向导执行完毕"
-}
-
+# ── 精简子菜单与主菜单（7 项）───────────────────────────────────────────────
 pause_key() {
   printf '\n'
-  read -r -p "按回车返回菜单..." _ || true
+  read -r -p "按回车返回..." _ || true
+}
+
+menu_security() {
+  while true; do
+    printf '\n--- 安全与 SSH ---\n'
+    printf '  1. 开启 UFW 防火墙（自动先放行 SSH 端口 %s）\n' "$(detect_ssh_ports)"
+    printf '  2. 修改 SSH 端口（NAT 机跳过）\n'
+    printf '  3. 配置 Fail2ban 防爆破（自动识别端口与防火墙）\n'
+    printf '  4. 导入 SSH 公钥 / 关闭密码登录（可选）\n'
+    printf '  0. 返回\n'
+    local c
+    read -r -p "请选择: " c || return 0
+    case "$c" in
+      1)
+         local ep=""
+         read -r -p "额外放行 TCP 端口（如 80,443；回车仅放行 SSH）: " ep || true
+         if [ -n "$ep" ]; then (cmd_ufw --ports "$ep" --yes) || true; else (cmd_ufw --yes) || true; fi
+         pause_key ;;
+      2) (cmd_ssh_port) || true; pause_key ;;
+      3) (cmd_fail2ban --port auto) || true; pause_key ;;
+      4)
+         local pk=""
+         read -r -p "粘贴公钥整行内容（回车跳过导入）: " pk || true
+         if [ -n "$pk" ]; then
+           if confirm "导入后同时关闭密码登录？" n; then (cmd_ssh_key --pubkey "$pk" --disable-password) || true
+           else (cmd_ssh_key --pubkey "$pk") || true; fi
+         elif confirm "直接关闭密码登录（需已有 authorized_keys）？" n; then
+           (cmd_ssh_key --disable-password) || true
+         fi
+         pause_key ;;
+      0|q|Q) return 0 ;;
+      *) warn "无效选项: ${c}" ;;
+    esac
+  done
+}
+
+menu_memory() {
+  local plan
+  plan="$(recommend_memory_plan)"
+  printf '\n--- 内存优化（当前 Swap: %s | 自动推荐: %s）---\n' "$(short_swap_status)" "$plan"
+  printf '  1. 按推荐自动配置\n'
+  printf '  2. 开启 ZRAM（zstd，ram/2）\n'
+  printf '  3. 创建传统 SWAP（默认 2G）\n'
+  printf '  4. 关闭并清理 Foxvps 配置的 ZRAM / SWAP\n'
+  printf '  0. 返回\n'
+  local c
+  read -r -p "请选择: " c || return 0
+  case "$c" in
+    1)
+       case "$plan" in
+         zram)    (cmd_zram) || true ;;
+         swap:1G) (cmd_swap --size 1G) || true ;;
+         swap:2G) (cmd_swap --size 2G) || true ;;
+         *) info "无需或不支持自动配置（${plan}）" ;;
+       esac
+       pause_key ;;
+    2) (cmd_zram) || true; pause_key ;;
+    3)
+       local sz=""
+       read -r -p "SWAP 大小（默认 2G，可选 512M/1G/2G/4G）: " sz || true
+       (cmd_swap --size "${sz:-2G}") || true
+       pause_key ;;
+    4)
+       [ -f "$ZRAM_OWNED" ] && { (cmd_zram --off) || true; }
+       [ -f "$SWAP_OWNED" ] && { (cmd_swap --off) || true; }
+       [ ! -f "$ZRAM_OWNED" ] && [ ! -f "$SWAP_OWNED" ] && info "未检测到 Foxvps 创建的 ZRAM 或 SWAP"
+       pause_key ;;
+    0|q|Q) return 0 ;;
+    *) warn "无效选项: ${c}" ;;
+  esac
+}
+
+menu_network() {
+  printf '\n--- 网络与 TCP 调优 ---\n'
+  printf '  1. 开启原生 BBR + fq（推荐）\n'
+  printf '  2. 按带宽和 RTT 推导 TCP 缓冲\n'
+  printf '  3. 下载并运行 tcpfit detect（只读）\n'
+  printf '  4. 移除 Foxvps TCP 缓冲参数\n'
+  printf '  0. 返回\n'
+  local c
+  read -r -p "请选择: " c || return 0
+  case "$c" in
+    1) (cmd_bbr) || true; pause_key ;;
+    2) (cmd_tcp) || true; pause_key ;;
+    3) (cmd_tools tcpfit) || true; pause_key ;;
+    4) (cmd_tcp --off) || true; pause_key ;;
+    0|q|Q) return 0 ;;
+    *) warn "无效选项: ${c}" ;;
+  esac
+}
+
+menu_tools() {
+  printf '\n--- 新机验机（调用官方活跃工具）---\n'
+  printf '  1. Bench.sh（快速看硬件与测速，1-3 分钟）\n'
+  printf '  2. NextTrace（安装并查三网回程）\n'
+  printf '  3. NodeQuality（综合体检，15-20 分钟）\n'
+  printf '  0. 返回\n'
+  local c
+  read -r -p "请选择: " c || return 0
+  case "$c" in
+    1) (cmd_tools bench) || true; pause_key ;;
+    2) (cmd_tools nexttrace) || true; pause_key ;;
+    3) (cmd_tools nodequality) || true; pause_key ;;
+    0|q|Q) return 0 ;;
+    *) warn "无效选项: ${c}" ;;
+  esac
+}
+
+menu_manage() {
+  printf '\n--- 详情、回滚与卸载 ---\n'
+  printf '  1. 查看完整机器画像与托管文件\n'
+  printf '  2. 限制系统日志（10G 以内小硬盘可选）\n'
+  printf '  3. 回滚配置（默认保留 SSH 和 Swap）\n'
+  printf '  4. 卸载 foxvps 命令\n'
+  printf '  0. 返回\n'
+  local c
+  read -r -p "请选择: " c || return 0
+  case "$c" in
+    1) cmd_status; pause_key ;;
+    2) (cmd_journal) || true; pause_key ;;
+    3) (cmd_rollback) || true; pause_key ;;
+    4) (cmd_uninstall) || true; exit 0 ;;
+    0|q|Q) return 0 ;;
+    *) warn "无效选项: ${c}" ;;
+  esac
 }
 
 menu_loop() {
   need_root
+  self_install_quiet
   while true; do
-    printf '\n%s================ Foxvps v%s ================%s\n' "$_c_bold" "$VERSION" "$_c_reset"
-    printf '  1. 机器画像（只读）        detect\n'
-    printf '  2. 查看当前状态（只读）    status\n'
-    printf '  3. 更新系统 + 基础包 + 时区 init\n'
-    printf '  4. 限制系统日志（小盘可选） journal\n'
-    printf '  5. 开启 UFW 防火墙         ufw\n'
-    printf '  6. 修改 SSH 端口           ssh-port\n'
-    printf '  7. 配置 Fail2ban 防爆破    fail2ban\n'
-    printf '  8. SSH 密钥 / 关密码（可选）ssh-key\n'
-    printf '  9. 开启 ZRAM（zstd）       zram\n'
-    printf ' 10. 创建传统 SWAP（2G）     swap\n'
-    printf ' 11. 开启原生 BBR + fq       bbr\n'
-    printf ' 12. 按 BDP 推导 TCP 缓冲    tcp\n'
-    printf ' 13. 安装 Docker             docker\n'
-    printf ' 14. 推荐配置向导            wizard\n'
-    printf ' 15. 外部验机 / tcpfit 入口  tools\n'
-    printf ' 16. 回滚配置                rollback\n'
-    printf ' 17. 安装 foxvps 命令        install\n'
+    print_compact_header
+    printf '  1. 一键初始化      自动检测配置并一次跑完（推荐）\n'
+    printf '  2. 安全与 SSH      UFW / 改 SSH 端口 / Fail2ban / 密钥\n'
+    printf '  3. 内存优化        自动推荐 ZRAM 或 SWAP / 关闭清理\n'
+    printf '  4. 网络与 TCP 调优 原生 BBR+fq / 按机推导缓冲 / tcpfit\n'
+    printf '  5. 安装 Docker     自动识别国内或海外源\n'
+    printf '  6. 新机验机        Bench.sh / NextTrace / NodeQuality\n'
+    printf '%s-----------------------------------------------%s\n' "$_c_bold" "$_c_reset"
+    printf '  7. 详情、回滚与卸载\n'
     printf '  0. 退出\n'
-    printf '==============================================\n'
+    printf '%s===============================================%s\n' "$_c_bold" "$_c_reset"
     local choice
     if ! read -r -p "请输入编号: " choice; then
       printf '\n'
       exit 0
     fi
     case "$choice" in
-      1)  cmd_detect; pause_key ;;
-      2)  cmd_status; pause_key ;;
-      3)
-          local p="minimal"
-          confirm "是否同时安装 nano htop tmux git lsof jq unzip？" n && p="tools"
-          (cmd_init --profile "$p") || true
-          pause_key ;;
-      4)  (cmd_journal) || true; pause_key ;;
-      5)
-          local ep=""
-          read -r -p "额外放行 TCP 端口（逗号分隔如 80,443，回车仅放行 SSH）: " ep || true
-          if [ -n "$ep" ]; then (cmd_ufw --ports "$ep") || true; else (cmd_ufw) || true; fi
-          pause_key ;;
-      6)  (cmd_ssh_port) || true; pause_key ;;
-      7)  (cmd_fail2ban --port auto) || true; pause_key ;;
-      8)
-          local pk=""
-          read -r -p "粘贴公钥整行内容（回车跳过导入）: " pk || true
-          if [ -n "$pk" ]; then
-            if confirm "导入后是否同时关闭密码登录？" n; then
-              (cmd_ssh_key --pubkey "$pk" --disable-password) || true
-            else
-              (cmd_ssh_key --pubkey "$pk") || true
-            fi
-          elif confirm "是否直接关闭密码登录（需已有 authorized_keys）？" n; then
-            (cmd_ssh_key --disable-password) || true
-          fi
-          pause_key ;;
-      9)  (cmd_zram) || true; pause_key ;;
-      10)
-          local sz=""
-          read -r -p "SWAP 大小（默认 2G，可选 512M/1G/2G/4G）: " sz || true
-          (cmd_swap --size "${sz:-2G}") || true
-          pause_key ;;
-      11) (cmd_bbr) || true; pause_key ;;
-      12) (cmd_tcp) || true; pause_key ;;
-      13) (cmd_docker) || true; pause_key ;;
-      14) (wizard) || true; pause_key ;;
-      15) (cmd_tools) || true; pause_key ;;
-      16) (cmd_rollback) || true; pause_key ;;
-      17) (cmd_install) || true; pause_key ;;
+      1) (cmd_auto) || true; pause_key ;;
+      2) menu_security ;;
+      3) menu_memory ;;
+      4) menu_network ;;
+      5) (cmd_docker --region auto) || true; pause_key ;;
+      6) menu_tools ;;
+      7) menu_manage ;;
       0|q|Q) exit 0 ;;
       *) warn "无效选项: ${choice}" ;;
     esac
@@ -1347,11 +1449,12 @@ menu_loop() {
 
 usage() {
   cat << EOF
-Foxvps v${VERSION} — 2027 Linux VPS 自托管初始化与配置脚本
+Foxvps v${VERSION} — 2027 Linux VPS 自动检测与一键配置脚本
 适用系统: Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 
 用法:
-  foxvps                                交互式菜单
+  foxvps                                交互式菜单（7 项精简菜单，首次自动安装全局命令）
+  foxvps auto [--skip-upgrade] [--yes]  自动检测并一键初始化（只确认一次）
   foxvps detect                         只读机器画像
   foxvps status                         只读状态与托管文件清单
   foxvps init [--profile minimal|tools] [--tz Asia/Shanghai] [--skip-upgrade]
@@ -1364,11 +1467,10 @@ Foxvps v${VERSION} — 2027 Linux VPS 自托管初始化与配置脚本
   foxvps swap [--size 2G] [--swappiness 10] | --off
   foxvps bbr
   foxvps tcp [--bw 500] [--rtt 180] | --off
-  foxvps docker [--region global|cn|aliyun] [--yes]
-  foxvps tools [bench|nexttrace|nodequality|tcpfit] [--yes]
+  foxvps docker [--region auto|global|cn|aliyun] [--yes]
+  foxvps tools [bench|nexttrace|nodequality|tcpfit]
   foxvps rollback [--purge-swap] [--include-ssh] [--yes]
-  foxvps install                        安装到 /usr/local/bin/foxvps
-  foxvps uninstall [--yes]
+  foxvps install / uninstall [--yes]
   foxvps help | --version
 EOF
 }
@@ -1376,16 +1478,13 @@ EOF
 main() {
   local cmd="${1:-}"
   if [ -z "$cmd" ]; then
-    if [ -t 0 ]; then
-      menu_loop
-    else
-      usage
-    fi
+    [ -t 0 ] && menu_loop || usage
     return 0
   fi
   shift || true
   case "$cmd" in
     menu)      menu_loop ;;
+    auto)      cmd_auto "$@" ;;
     detect)    cmd_detect "$@" ;;
     status)    cmd_status "$@" ;;
     init)      cmd_init "$@" ;;
