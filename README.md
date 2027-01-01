@@ -222,16 +222,50 @@ fail2ban-client status sshd
 
 ### 4. 配置 Ed25519 密钥并关闭密码登录（可选）
 
-密钥登录安全性更高，但多设备使用时需要管理私钥文件，操作门槛比密码登录高一些。如果只在固定电脑上使用、或者同时管理多台服务器希望免密登录，可以按下面步骤开启；平时习惯用强密码的机器跳过这一步即可。
+密钥登录安全性更高，但多设备使用时需要管理私钥文件，操作门槛比密码登录高一些。如果只在固定电脑上使用、或者同时管理多台服务器希望免密登录，可以按下面 4 步开启；平时习惯用强密码的机器跳过这一步即可。
 
-先在你自己的电脑终端（Mac / Linux / Windows PowerShell）生成密钥并上传公钥（第 2 步改过端口就把 `55555` 换成实际端口，没改则去掉 `-p 55555`）：
+**第 1 步：在你自己的电脑上生成密钥（不是在 VPS 上）**
+
+打开你电脑本地的终端（macOS 的“终端”、Linux 终端或 Windows 的 PowerShell），运行：
 
 ```bash
 ssh-keygen -t ed25519
-ssh-copy-id -p 55555 root@你的VPS_IP
 ```
 
-上传后立刻新开一个终端窗口运行 `ssh -p 55555 root@你的VPS_IP`，确认不用输密码就能登录进去。确认成功再回到 VPS 上关掉密码登录：
+过程中会有两处提示：
+- 提示保存路径（`Enter file in which to save the key`）时直接回车，使用默认位置（macOS / Linux 在 `~/.ssh/`，Windows 在 `C:\Users\你的用户名\.ssh\`）。
+- 提示 `Enter passphrase` 时，想免密直接连就连续回车留空；想多一层口令保护就输入一个私钥密码并回车确认。
+
+生成后会得到两个文件：
+- `id_ed25519`（无后缀）：私钥，只留在你自己的电脑上，不要发给任何人，也不要传到服务器。
+- `id_ed25519.pub`（带 `.pub`）：公钥，下面要传到 VPS 上。
+
+**第 2 步：把公钥传到 VPS**
+
+第 2 小节改过 SSH 端口就把下面命令里的 `55555` 换成实际端口；没改端口就把 `-p 55555` 整段删掉。执行时会要求输入一次当前 VPS 密码：
+
+- **macOS / Linux 终端**：
+  ```bash
+  ssh-copy-id -i ~/.ssh/id_ed25519.pub -p 55555 root@你的VPS_IP
+  ```
+- **Windows PowerShell**（Windows 自带终端没有 `ssh-copy-id`，用下面这行）：
+  ```powershell
+  Get-Content $HOME\.ssh\id_ed25519.pub | ssh -p 55555 root@你的VPS_IP "mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+  ```
+
+如果平时用的是 Termius、FinalShell、MobaXterm 等客户端，也可以在其密钥管理里导入或生成密钥，再把 `id_ed25519.pub` 里的那一整行文本追加到 VPS 的 `/root/.ssh/authorized_keys` 中。
+
+**第 3 步：新开终端测试免密登录**
+
+保持当前已连上的 VPS 窗口不要关，新开一个本地终端运行（没改端口去掉 `-p 55555`）：
+
+```bash
+ssh -p 55555 root@你的VPS_IP
+```
+
+确认不再询问 VPS 密码、直接能登进服务器（若第 1 步设了私钥口令，这里会问私钥口令而不是 VPS 密码）。
+
+**第 4 步：确认成功后再在 VPS 上关闭密码登录**
 
 ```bash
 cat > /etc/ssh/sshd_config.d/99-foxvps-auth.conf << 'EOF'
