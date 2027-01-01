@@ -273,7 +273,7 @@ tc qdisc replace dev 你的网卡名 root fq
 先下载并运行 `Kylin010/tcpfit` 的只读画像，确认确实存在问题再进入交互调优菜单：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Kylin010/tcpfit/main/tcpfit.sh -o ~/tcpfit.sh
+curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/Kylin010/tcpfit/main/tcpfit.sh -o ~/tcpfit.sh
 bash ~/tcpfit.sh detect
 # 仅在做好快照并保留 VNC 控制台后，运行：
 # bash ~/tcpfit.sh

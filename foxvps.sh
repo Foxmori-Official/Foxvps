@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.12 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.13 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.12"
+VERSION="2.5.13"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -101,26 +101,25 @@ apt_update_once() {
     return 0
   fi
   [ -n "$apt_err" ] && printf '%s\n' "$apt_err" >&2
-  if grep -qE 'Release file for .* is not valid yet' <<< "$apt_err"; then
-    if LC_ALL=C awk '/^E:/ && $0 !~ /Release file for .* is not valid yet|Updates for this repository will not be applied/ {bad=1} END{exit !bad}' <<< "$apt_err"; then
-      die "apt-get update 失败（请先校对系统时间 timedatectl set-ntp true 并检查软件源配置）"
-    fi
-    warn "检测到系统时钟落后于镜像站 Release 文件时间戳（is not valid yet），请尽快核对 NTP 对时（如 timedatectl set-ntp true）"
-    warn "保持 GPG 签名与 Check-Date/Valid-Until 校验，放宽 Max-FutureTime=86400 重试 apt-get update..."
-    LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get "${APT_NET_OPTS[@]}" \
-      -o Acquire::Max-FutureTime=86400 update -qq 9>&- \
-      || die "apt-get update 仍然失败，请先校对系统时间（timedatectl set-ntp true）并检查软件源配置"
-    APT_UPDATED=1
-    return 0
-  fi
-  if grep -qE 'Release file for .* is expired' <<< "$apt_err"; then
-    if LC_ALL=C awk '/^E:/ && $0 !~ /Release file for .* is expired|Updates for this repository will not be applied/ {bad=1} END{exit !bad}' <<< "$apt_err"; then
+  local err_has_future=0 err_has_exp=0
+  LC_ALL=C awk '/^E:[[:space:]]+Release file for (https?|mirror\+file):\/\/[^[:space:]]+ is not valid yet \(invalid for another [^)]+\)\. Updates for this repository will not be applied\.$/ {hit=1} END{exit !hit}' <<< "$apt_err" && err_has_future=1
+  LC_ALL=C awk '/^E:[[:space:]]+Release file for (https?|mirror\+file):\/\/[^[:space:]]+ is expired \(invalid since [^)]+\)\. Updates for this repository will not be applied\.$/ {hit=1} END{exit !hit}' <<< "$apt_err" && err_has_exp=1
+  if [ "$err_has_future" -eq 1 ] || [ "$err_has_exp" -eq 1 ]; then
+    if LC_ALL=C awk '/^E:/ && $0 !~ /^E:[[:space:]]+Release file for (https?|mirror\+file):\/\/[^[:space:]]+ is (expired \(invalid since [^)]+\)|not valid yet \(invalid for another [^)]+\))\. Updates for this repository will not be applied\.$/ {bad=1} END{exit !bad}' <<< "$apt_err"; then
       die "apt-get update 失败"
     fi
-    warn "检测到镜像站 Release 文件已过期（常见于云商镜像站同步延迟）"
-    warn "保持 GPG 签名校验，跳过 Valid-Until 检查重试 apt-get update（后续建议换源或注释过期仓库）..."
-    LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get "${APT_NET_OPTS[@]}" -o Acquire::Check-Valid-Until=false update -qq 9>&- \
-      || die "apt-get update 仍然失败，请检查 /etc/apt/sources.list"
+    local -a retry_opts=()
+    if [ "$err_has_future" -eq 1 ]; then
+      warn "检测到系统时钟落后于镜像站 Release 文件时间戳（is not valid yet），请尽快核对 NTP 对时（如 timedatectl set-ntp true）"
+      retry_opts+=(-o Acquire::Max-FutureTime=86400)
+    fi
+    if [ "$err_has_exp" -eq 1 ]; then
+      warn "检测到镜像站 Release 文件已过期（常见于云商镜像站同步延迟），将保持 GPG 校验并仅在 14 天有限窗口内重试（建议尽快换源）"
+      retry_opts+=(-o Acquire::Min-ValidTime=1209600)
+    fi
+    warn "保持 GPG 签名校验与有界时间戳窗口（Max-FutureTime=86400 / Min-ValidTime=1209600）重试 apt-get update..."
+    LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get "${APT_NET_OPTS[@]}" "${retry_opts[@]}" update -qq 9>&- \
+      || die "apt-get update 仍然失败，请核对系统时间（timedatectl set-ntp true）与 /etc/apt/sources.list"
     APT_UPDATED=1
     return 0
   fi
@@ -440,6 +439,13 @@ iface_uses_fq() {
   return 1
 }
 
+is_custom_shaper_qdisc() {
+  case "${1:-}" in
+    htb|hfsc|cbq|cake|tbf|netem|prio|drr|qfq|ets|taprio|cbs) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 detect_ram_mb() {
   LC_ALL=C awk '/MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 0
 }
@@ -589,7 +595,7 @@ ssh_password_auth_enabled() {
           line = tolower($0)
           if (line ~ /^[[:space:]]*#/) next
           if (line ~ /^[[:space:]]*match[[:space:]]+/) { in_match = 1; next }
-          if (in_match && line ~ /^[[:space:]]*(passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication)[[:space:]]+yes([[:space:]]|$)/) hit = 1
+          if (in_match && line ~ /^[[:space:]]*(passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication)([[:space:]]*=[[:space:]]*|[[:space:]]+)"?yes"?([[:space:]]|#|$)/) hit = 1
         }
         END { exit !hit }
       ' "${mfiles[@]}" 2>/dev/null; then
@@ -876,6 +882,8 @@ is_distro_apt_line() {
           esac
         done
         trusted_keyring=1
+      else
+        return 1
       fi
     done
   fi
@@ -953,38 +961,39 @@ _deb822_verified_pgp_stanzas() {
       if (st_uri > 0) {
         st_idx++
         if (st_b > 0 && !st_in) {
-          print "@@STANZA " st_idx
+          print "C STANZA " st_idx
           for (i = 1; i <= b_cnt; i++) print pgp_buf[i]
         }
       }
       reset_s()
     }
-    function push_b(s) { b_cnt++; pgp_buf[b_cnt] = s }
-    function handle_f(field, val,    n, arr, i) {
+    function push_c(s) { b_cnt++; pgp_buf[b_cnt] = "C " s }
+    function push_d(s) { b_cnt++; pgp_buf[b_cnt] = "D " s }
+    function handle_f(field, val,    n, arr, i, end_pos) {
       if (field == "uris") {
         n = split(val, arr, /[[:space:]]+/)
         for (i = 1; i <= n; i++) if (arr[i] != "") st_uri++
       } else if (field == "signed-by") {
         if (val == "") return
         if (st_in) {
-          push_b(val)
+          push_d(val)
           if (val ~ /^-----END PGP PUBLIC KEY BLOCK-----[[:space:]]*$/) {
-            push_b("@@BLOCK_END")
+            push_c("END")
             st_in = 0
           }
           return
         }
         if (val ~ /^-----BEGIN PGP PUBLIC KEY BLOCK-----/) {
           st_b++
-          push_b("@@BLOCK_START")
+          push_c("START")
           if (val ~ /-----END PGP PUBLIC KEY BLOCK-----[[:space:]]*$/) {
             end_pos = index(val, "-----END PGP PUBLIC KEY BLOCK-----")
-            push_b(substr(val, 1, end_pos - 1))
-            push_b("-----END PGP PUBLIC KEY BLOCK-----")
-            push_b("@@BLOCK_END")
+            push_d(substr(val, 1, end_pos - 1))
+            push_d("-----END PGP PUBLIC KEY BLOCK-----")
+            push_c("END")
             st_in = 0
           } else {
-            push_b(val)
+            push_d(val)
             st_in = 1
           }
         }
@@ -1012,43 +1021,51 @@ _deb822_verified_pgp_stanzas() {
     }
     END { flush_s() }
   ' "$f" 2>/dev/null || true)"
-  local out="," line cur_s="" s_ok=1 s_blk_cnt=0 in_blk=0 blk_fprs="" fpr_line fpr_cnt=0
+  local out="," line payload cur_s="" s_ok=1 s_blk_cnt=0 in_blk=0 blk_fprs="" fpr_line fpr_cnt=0
   while IFS= read -r line; do
-    if [[ "$line" == "@@STANZA "* ]]; then
-      if [ -n "$cur_s" ] && [ "$s_ok" -eq 1 ] && [ "$s_blk_cnt" -ge 1 ]; then
-        out+="${cur_s},"
-      fi
-      cur_s="${line#@@STANZA }"
-      s_ok=1
-      s_blk_cnt=0
-      in_blk=0
-    elif [ "$line" = "@@BLOCK_START" ]; then
-      : > "$tmp_blk"
-      in_blk=1
-    elif [ "$line" = "@@BLOCK_END" ]; then
-      in_blk=0
-      s_blk_cnt=$(( s_blk_cnt + 1 ))
-      fpr_cnt=0
-      if blk_fprs="$(LC_ALL=C gpg --batch --no-default-keyring --homedir "$gpg_home" --with-colons --show-keys "$tmp_blk" 2>/dev/null | awk -F: '$1=="fpr" && $10!="" {print $10}')"; then
-        while IFS= read -r fpr_line; do
-          [ -n "$fpr_line" ] || continue
-          fpr_cnt=$(( fpr_cnt + 1 ))
-          if [[ "$official_fprs" != *" ${fpr_line} "* ]]; then
-            s_ok=0
-            break
+    case "$line" in
+      "C STANZA "*)
+        if [ -n "$cur_s" ] && [ "$s_ok" -eq 1 ] && [ "$s_blk_cnt" -ge 1 ]; then
+          out+="${cur_s},"
+        fi
+        cur_s="${line#C STANZA }"
+        s_ok=1
+        s_blk_cnt=0
+        in_blk=0
+        ;;
+      "C START")
+        : > "$tmp_blk"
+        in_blk=1
+        ;;
+      "C END")
+        in_blk=0
+        s_blk_cnt=$(( s_blk_cnt + 1 ))
+        fpr_cnt=0
+        if blk_fprs="$(LC_ALL=C gpg --batch --no-default-keyring --homedir "$gpg_home" --with-colons --show-keys "$tmp_blk" 2>/dev/null | awk -F: '$1=="fpr" && $10!="" {print $10}')"; then
+          while IFS= read -r fpr_line; do
+            [ -n "$fpr_line" ] || continue
+            fpr_cnt=$(( fpr_cnt + 1 ))
+            if [[ "$official_fprs" != *" ${fpr_line} "* ]]; then
+              s_ok=0
+              break
+            fi
+          done <<< "$blk_fprs"
+          [ "$fpr_cnt" -ge 1 ] || s_ok=0
+        else
+          s_ok=0
+        fi
+        ;;
+      "D "*)
+        if [ "$in_blk" -eq 1 ]; then
+          payload="${line#D }"
+          if [ "$payload" = "." ]; then
+            printf '\n' >> "$tmp_blk"
+          else
+            printf '%s\n' "$payload" >> "$tmp_blk"
           fi
-        done <<< "$blk_fprs"
-        [ "$fpr_cnt" -ge 1 ] || s_ok=0
-      else
-        s_ok=0
-      fi
-    elif [ "$in_blk" -eq 1 ]; then
-      if [ "$line" = "." ]; then
-        printf '\n' >> "$tmp_blk"
-      else
-        printf '%s\n' "$line" >> "$tmp_blk"
-      fi
-    fi
+        fi
+        ;;
+    esac
   done <<< "$extracted"
   if [ -n "$cur_s" ] && [ "$s_ok" -eq 1 ] && [ "$s_blk_cnt" -ge 1 ]; then
     out+="${cur_s},"
@@ -1058,181 +1075,12 @@ _deb822_verified_pgp_stanzas() {
   return 0
 }
 
-is_distro_sources_file() {
-  local f="$1" os_id="$2" codename="$3" host_arch="" verified_pgp=""
-  case "$f" in
-    *.sources)
-      host_arch="$(dpkg --print-architecture 2>/dev/null || true)"
-      verified_pgp="$(_deb822_verified_pgp_stanzas "$f" "$os_id")"
-      LC_ALL=C awk -v os_id="$os_id" -v codename="$codename" -v host_arch="$host_arch" -v verified_pgp="$verified_pgp" '
-        function is_known_host(h) {
-          h = tolower(h)
-          if (h ~ /^(deb|security|archive|cdn-fastly\.deb|cdn-aws\.deb|ftp\.[a-z0-9-]+)\.debian\.org$/) return 1
-          if (h ~ /^([a-z0-9-]+\.)*(archive|security|ports|changelogs)\.ubuntu\.com$/) return 1
-          if (h ~ /^(mirrors?|repo|deb)\.(aliyun\.com|aliyuncs\.com|cloud\.aliyuncs\.com|tuna\.tsinghua\.edu\.cn|ustc\.edu\.cn|cloud\.tencent\.com|tencentyun\.com|huaweicloud\.com|myhuaweicloud\.com|163\.com|bfsu\.edu\.cn|sjtu\.edu\.cn|zju\.edu\.cn|nju\.edu\.cn|pku\.edu\.cn|lzu\.edu\.cn|iscas\.ac\.cn|volces\.com|jdcloud\.com|ucloud\.cn|ksyun\.com|hetzner\.(com|de)|digitalocean\.com|linode\.com|vultr\.com|ovh\.(net|com)|scaleway\.com|leaseweb\.(net|com)|xtom\.(com|jp|de|hk|nl|us)|edge\.kernel\.org|rackspace\.com|yandex\.ru|cloudfront\.net|fastly\.net)$/) return 1
-          if (h ~ /^[a-z0-9-]+\.mirrors?\.(ovh\.(net|com)|hetzner\.(com|de)|digitalocean\.com|linode\.com|vultr\.com|scaleway\.com|leaseweb\.(net|com)|aliyun\.com|aliyuncs\.com|tencent\.com|tencentyun\.com|huaweicloud\.com|myhuaweicloud\.com)$/) return 1
-          return 0
-        }
-        function reset_stanza() {
-          st_uri_cnt = 0; st_host_cnt = 0; st_suite_match = 0; st_suite_bad = 0; st_third_party = 0; st_has_signed = 0; st_trusted_signed = 0; st_inline_signed = 0; st_in_pgp_block = 0; st_disabled = 0; st_has_deb = 0; st_has_deb_src = 0; st_bad_type = 0; st_bad_arch = 0; cur_field = ""
-        }
-        function flush_stanza(    i) {
-          if (st_third_party || st_in_pgp_block || st_bad_type || st_bad_arch) bad = 1
-          if (st_uri_cnt > 0) {
-            st_idx++
-            if (st_has_deb_src && !st_has_deb) bad = 1
-            if (st_suite_bad) bad = 1
-            if (codename != "" && !st_suite_match) bad = 1
-            if (st_has_signed && !st_trusted_signed && !st_inline_signed) bad = 1
-            if (st_inline_signed && index(verified_pgp, "," st_idx ",") == 0) bad = 1
-            if (!st_has_signed || st_inline_signed) {
-              for (i = 1; i <= st_host_cnt; i++) {
-                if (!is_known_host(st_hosts[i])) bad = 1
-              }
-            }
-            if (!st_disabled) total_uris += st_uri_cnt
-          }
-          reset_stanza()
-        }
-        function check_mirror_file(mf,    mline, mn, marr, m_cnt, h) {
-          m_cnt = 0
-          while ((getline mline < mf) > 0) {
-            sub(/#.*$/, "", mline)
-            sub(/\r$/, "", mline)
-            sub(/^[[:space:]]+/, "", mline)
-            mn = split(mline, marr, /[[:space:]]+/)
-            if (mn < 1 || marr[1] == "") continue
-            if (marr[1] !~ /^https?:\/\/[^\/[:space:]]+\/(debian|debian-security|ubuntu|ubuntu-ports)\/?$/) {
-              st_third_party = 1
-              continue
-            }
-            m_cnt++
-            h = marr[1]; sub(/^https?:\/\//, "", h); sub(/\/.*/, "", h)
-            st_host_cnt++; st_hosts[st_host_cnt] = h
-          }
-          close(mf)
-          if (m_cnt == 0) st_third_party = 1
-        }
-        function check_field(field, val,    n, arr, i, h, ac) {
-          if (field == "enabled") {
-            if (tolower(val) ~ /^(no|false|off|disable|without|0)[[:space:]]*$/) st_disabled = 1
-          } else if (field == "types") {
-            n = split(val, arr, /[[:space:]]+/)
-            for (i = 1; i <= n; i++) {
-              if (arr[i] == "") continue
-              if (arr[i] == "deb") st_has_deb = 1
-              else if (arr[i] == "deb-src") st_has_deb_src = 1
-              else st_bad_type = 1
-            }
-          } else if (field == "architectures") {
-            n = split(val, arr, /[[:space:]]+/)
-            ac = 0
-            for (i = 1; i <= n; i++) {
-              if (arr[i] == "") continue
-              ac++
-              if (host_arch != "" && arr[i] != host_arch) st_bad_arch = 1
-            }
-            if (host_arch != "" && ac > 1) st_bad_arch = 1
-          } else if (field == "uris") {
-            n = split(val, arr, /[[:space:]]+/)
-            for (i = 1; i <= n; i++) {
-              if (arr[i] == "") continue
-              st_uri_cnt++
-              if (arr[i] ~ /^mirror\+file:/) {
-                check_mirror_file(substr(arr[i], 13))
-                continue
-              }
-              if (arr[i] !~ /^https?:\/\/[^\/[:space:]]+\/(debian|debian-security|ubuntu|ubuntu-ports)\/?$/) { st_third_party = 1; continue }
-              h = arr[i]; sub(/^https?:\/\//, "", h); sub(/\/.*/, "", h)
-              st_host_cnt++; st_hosts[st_host_cnt] = h
-            }
-          } else if (field == "signed-by") {
-            st_has_signed = 1
-            if (val == "") return
-            if (st_in_pgp_block) {
-              if (val ~ /^-----END PGP PUBLIC KEY BLOCK-----[[:space:]]*$/) st_in_pgp_block = 0
-              return
-            }
-            if (val ~ /^-----BEGIN PGP PUBLIC KEY BLOCK-----/) {
-              st_inline_signed = 1
-              st_in_pgp_block = 1
-              if (val ~ /-----END PGP PUBLIC KEY BLOCK-----[[:space:]]*$/) st_in_pgp_block = 0
-              return
-            }
-            if (os_id == "debian" && val ~ /^\/(usr\/share\/keyrings|etc\/apt\/trusted\.gpg\.d)\/debian-archive-keyring\.(gpg|pgp)[[:space:]]*$/) st_trusted_signed = 1
-            else if (os_id == "ubuntu" && val ~ /^\/(usr\/share\/keyrings|etc\/apt\/trusted\.gpg\.d)\/ubuntu-archive-keyring\.gpg[[:space:]]*$/) st_trusted_signed = 1
-            else st_third_party = 1
-          } else if (field == "suites") {
-            n = split(val, arr, /[[:space:]]+/)
-            for (i = 1; i <= n; i++) {
-              if (arr[i] == "") continue
-              if (codename != "") {
-                if (arr[i] ~ ("^" codename "(-(updates|backports|backports-sloppy|security|proposed|proposed-updates))?$")) st_suite_match = 1
-                else st_suite_bad = 1
-              } else {
-                st_suite_match = 1
-              }
-            }
-          } else if (field == "components") {
-            n = split(val, arr, /[[:space:]]+/)
-            for (i = 1; i <= n; i++) {
-              if (arr[i] == "") continue
-              if (os_id == "debian" && arr[i] !~ /^(main|contrib|non-free|non-free-firmware)$/) st_third_party = 1
-              else if (os_id == "ubuntu" && arr[i] !~ /^(main|restricted|universe|multiverse)$/) st_third_party = 1
-            }
-          }
-        }
-        BEGIN {
-          bad = 0; total_uris = 0; st_idx = 0; reset_stanza()
-        }
-        /^[[:space:]]*#/ { next }
-        /^[[:space:]]*$/ { flush_stanza(); next }
-        /^[[:space:]]+/ {
-          if (cur_field != "") {
-            val = $0; sub(/^[[:space:]]+/, "", val)
-            check_field(cur_field, val)
-          }
-          next
-        }
-        {
-          if ($0 ~ /^[A-Za-z][A-Za-z0-9-]*:[[:space:]]*/) {
-            colon = index($0, ":")
-            cur_field = tolower(substr($0, 1, colon - 1))
-            val = substr($0, colon + 1)
-            sub(/^[[:space:]]+/, "", val)
-            check_field(cur_field, val)
-          } else {
-            cur_field = ""
-          }
-        }
-        END {
-          flush_stanza()
-          if (bad || total_uris == 0) exit 1
-          exit 0
-        }
-      ' "$f" 2>/dev/null
-      return $?
-      ;;
-    *.list)
-      local line count=0
-      while IFS= read -r line || [ -n "$line" ]; do
-        [[ "$line" =~ ^[[:space:]]*deb(-src)?[[:space:]]+ ]] || continue
-        count=$(( count + 1 ))
-        is_distro_apt_line "$line" "$os_id" "$codename" || return 1
-      done < "$f"
-      [ "$count" -gt 0 ]
-      return $?
-      ;;
-  esac
-  return 1
-}
-
-_extract_nondistro_deb822_stanzas() {
-  local f="$1" os_id="$2" codename="$3" host_arch="" verified_pgp=""
-  [ -f "$f" ] || return 0
+_scan_deb822_file() {
+  local f="$1" os_id="$2" codename="$3" mode="${4:-is_distro}" host_arch="" verified_pgp=""
+  [ -f "$f" ] || return 1
   host_arch="$(dpkg --print-architecture 2>/dev/null || true)"
   verified_pgp="$(_deb822_verified_pgp_stanzas "$f" "$os_id")"
-  LC_ALL=C awk -v os_id="$os_id" -v codename="$codename" -v host_arch="$host_arch" -v verified_pgp="$verified_pgp" '
+  LC_ALL=C awk -v os_id="$os_id" -v codename="$codename" -v host_arch="$host_arch" -v verified_pgp="$verified_pgp" -v mode="$mode" '
     function is_known_host(h) {
       h = tolower(h)
       if (h ~ /^(deb|security|archive|cdn-fastly\.deb|cdn-aws\.deb|ftp\.[a-z0-9-]+)\.debian\.org$/) return 1
@@ -1249,7 +1097,7 @@ _extract_nondistro_deb822_stanzas() {
       if (st_third_party || st_in_pgp_block || st_bad_type || st_bad_arch) st_bad = 1
       if (st_uri_cnt > 0) {
         st_idx++
-        if (st_has_deb_src && !st_has_deb) st_bad = 1
+        if (!st_has_deb && !st_has_deb_src) st_bad = 1
         if (st_suite_bad) st_bad = 1
         if (codename != "" && !st_suite_match) st_bad = 1
         if (st_has_signed && !st_trusted_signed && !st_inline_signed) st_bad = 1
@@ -1259,8 +1107,11 @@ _extract_nondistro_deb822_stanzas() {
             if (!is_known_host(st_hosts[i])) st_bad = 1
           }
         }
+        if (!st_disabled) total_uris += st_uri_cnt
+        if (!st_bad && !st_disabled && st_has_deb_src) distro_deb_src = 1
       }
-      if ((st_bad || st_disabled) && st_uri_cnt > 0) {
+      if (st_bad) bad = 1
+      if (mode == "extract_nondistro" && (st_bad || st_disabled) && st_uri_cnt > 0) {
         if (out_cnt > 0) print ""
         for (i = 1; i <= st_line_cnt; i++) print st_lines[i]
         out_cnt++
@@ -1286,9 +1137,12 @@ _extract_nondistro_deb822_stanzas() {
       close(mf)
       if (m_cnt == 0) st_third_party = 1
     }
-    function check_field(field, val,    n, arr, i, h, ac) {
+    function check_field(field, val,    n, arr, i, h, ac, en_l) {
       if (field == "enabled") {
-        if (tolower(val) ~ /^(no|false|off|disable|without|0)[[:space:]]*$/) st_disabled = 1
+        en_l = tolower(val)
+        if (en_l ~ /^(no|false|off|disable|without|0)[[:space:]]*$/) st_disabled = 1
+        else if (en_l ~ /^(yes|true|on|enable|with|1)[[:space:]]*$/) {}
+        else st_third_party = 1
       } else if (field == "types") {
         n = split(val, arr, /[[:space:]]+/)
         for (i = 1; i <= n; i++) {
@@ -1353,14 +1207,16 @@ _extract_nondistro_deb822_stanzas() {
           if (os_id == "debian" && arr[i] !~ /^(main|contrib|non-free|non-free-firmware)$/) st_third_party = 1
           else if (os_id == "ubuntu" && arr[i] !~ /^(main|restricted|universe|multiverse)$/) st_third_party = 1
         }
+      } else {
+        st_third_party = 1
       }
     }
     BEGIN {
-      out_cnt = 0; st_idx = 0; reset_stanza()
+      bad = 0; total_uris = 0; out_cnt = 0; st_idx = 0; distro_deb_src = 0; reset_stanza()
     }
     /^[[:space:]]*$/ { flush_stanza(); next }
     {
-      st_line_cnt++; st_lines[st_line_cnt] = $0
+      if (mode == "extract_nondistro") { st_line_cnt++; st_lines[st_line_cnt] = $0 }
     }
     /^[[:space:]]*#/ { next }
     /^[[:space:]]+/ {
@@ -1383,8 +1239,38 @@ _extract_nondistro_deb822_stanzas() {
     }
     END {
       flush_stanza()
+      if (mode == "is_distro") exit ((bad || total_uris == 0) ? 1 : 0)
+      if (mode == "has_distro_deb_src") exit (distro_deb_src ? 0 : 1)
+      exit 0
     }
   ' "$f" 2>/dev/null
+}
+
+is_distro_sources_file() {
+  local f="$1" os_id="$2" codename="$3"
+  case "$f" in
+    *.sources)
+      _scan_deb822_file "$f" "$os_id" "$codename" is_distro
+      return $?
+      ;;
+    *.list)
+      local line count=0
+      while IFS= read -r line || [ -n "$line" ]; do
+        [[ "$line" =~ ^[[:space:]]*deb(-src)?[[:space:]]+ ]] || continue
+        count=$(( count + 1 ))
+        is_distro_apt_line "$line" "$os_id" "$codename" || return 1
+      done < "$f"
+      [ "$count" -gt 0 ]
+      return $?
+      ;;
+  esac
+  return 1
+}
+
+_extract_nondistro_deb822_stanzas() {
+  local f="$1" os_id="$2" codename="$3"
+  [ -f "$f" ] || return 0
+  _scan_deb822_file "$f" "$os_id" "$codename" extract_nondistro
 }
 
 list_distro_apt_files() {
@@ -1438,7 +1324,7 @@ short_swap_status() {
 take_snapshot() {
   [ -f "$SNAPSHOT" ] && return 0
   mkdir -p "$STATE_DIR" "$BACKUP_DIR"
-  local iface qdisc tz swap_existed ufw_active snap_tmp
+  local iface qdisc tz swap_existed ufw_active f2b_active=0 f2b_enabled=0 snap_tmp
   iface="$(detect_default_iface)"
   qdisc="$(detect_root_qdisc "$iface")"
   tz="$(detect_timezone)"
@@ -1446,6 +1332,8 @@ take_snapshot() {
   if [ -e "$SWAPFILE" ] || [ -L "$SWAPFILE" ]; then swap_existed=1; fi
   ufw_active=0
   ufw_is_active && ufw_active=1
+  systemctl is-active --quiet fail2ban 2>/dev/null && f2b_active=1 || true
+  systemctl is-enabled --quiet fail2ban 2>/dev/null && f2b_enabled=1 || true
 
   snap_tmp="$(mktemp "${SNAPSHOT}.XXXXXX")" || die "创建基线快照临时文件失败"
   {
@@ -1455,6 +1343,8 @@ take_snapshot() {
     printf 'TIMEZONE=%q\n' "$tz"
     printf 'SWAPFILE_PREEXISTED=%q\n' "$swap_existed"
     printf 'UFW_WAS_ACTIVE=%q\n' "$ufw_active"
+    printf 'F2B_WAS_ACTIVE=%q\n' "$f2b_active"
+    printf 'F2B_WAS_ENABLED=%q\n' "$f2b_enabled"
     local key val safe_key
     for key in "${SNAPSHOT_SYSCTL_KEYS[@]}"; do
       val="$(sysctl -n "$key" 2>/dev/null | tr '\t' ' ' | tr -s ' ' || true)"
@@ -1712,7 +1602,7 @@ cmd_auto() {
   ssh_password_auth_enabled && do_f2b=1
   local cur_def_qdisc=""
   cur_def_qdisc="$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "")"
-  if [ "$is_ctr" -eq 0 ] && { [ "$cur_cc" != "bbr" ] || [ "$cur_def_qdisc" != "fq" ] || ! iface_uses_fq "$iface"; }; then
+  if [ "$is_ctr" -eq 0 ] && { [ "$cur_cc" != "bbr" ] || [ "$cur_def_qdisc" != "fq" ] || { ! iface_uses_fq "$iface" && ! is_custom_shaper_qdisc "$cur_qdisc"; }; }; then
     do_bbr=1
   fi
   if [ "$ram_mb" -le 1200 ] && [ "$skip_upgrade" -eq 0 ]; then
@@ -1751,6 +1641,8 @@ cmd_auto() {
     printf '  6. 网络加速: 容器虚拟化 (%s) 不支持修改内核 BBR，跳过\n' "$(detect_virt)"
   elif [ "$do_bbr" -eq 1 ]; then
     printf '  6. 网络加速: 启用原生 BBR + fq（并立即切换 %s 队列）\n' "${iface:-主网卡}"
+  elif is_custom_shaper_qdisc "$cur_qdisc"; then
+    printf '  6. 网络加速: 已启用 BBR，检测到自定义流控队列 (%s)，跳过\n' "$cur_qdisc"
   else
     printf '  6. 网络加速: 已启用 BBR + fq，跳过\n'
   fi
@@ -2986,7 +2878,7 @@ cmd_ssh_port() {
     [ -f "$scf" ] && [ "$scf" != "$SSH_PORT_CONF" ] && ssh_cfg_files+=("$scf")
   done
   if [ "${#ssh_cfg_files[@]}" -gt 0 ]; then
-    other_ports="$(LC_ALL=C grep -inHE '^[[:space:]]*Port[[:space:]]+[0-9]+' "${ssh_cfg_files[@]}" 2>/dev/null || true)"
+    other_ports="$(LC_ALL=C grep -inHE '^[[:space:]]*Port([[:space:]]*=[[:space:]]*|[[:space:]]+)[0-9]+' "${ssh_cfg_files[@]}" 2>/dev/null || true)"
   fi
   if [ -n "$other_ports" ]; then
     warn "检测到其他 SSH 配置包含显式 Port 指令（可能累加多端口或覆盖 22）:"
@@ -3183,14 +3075,18 @@ EOF
   fi
   unset -f _rollback_ssh_port_attempt
 
-  if systemctl is-active --quiet fail2ban 2>/dev/null && [ -f "$F2B_CONF" ]; then
+  if systemctl is-active --quiet fail2ban 2>/dev/null; then
     local synced_ports
     synced_ports="$(detect_ssh_ports | tr ' ' ',')"
     synced_ports="${synced_ports:-$port}"
-    if sync_fail2ban_sshd_ports "$synced_ports"; then
-      ok "已同步更新 Fail2ban [sshd] port 配置为 ${synced_ports}"
+    if [ -f "$F2B_OWNED" ] && [ -f "$F2B_CONF" ]; then
+      if sync_fail2ban_sshd_ports "$synced_ports"; then
+        ok "已同步更新 Fail2ban [sshd] port 配置为 ${synced_ports}"
+      else
+        warn "同步 Fail2ban [sshd] 端口为 ${synced_ports} 失败，请手动运行 foxvps fail2ban --port ${synced_ports}"
+      fi
     else
-      warn "同步 Fail2ban [sshd] 端口为 ${synced_ports} 失败，请手动运行 foxvps fail2ban --port ${synced_ports}"
+      warn "检测到 Fail2ban 正在运行但 ${F2B_CONF} 非 Foxvps 托管，未自动修改；请手动更新 Fail2ban [sshd] port 为 ${synced_ports} 并重启 fail2ban"
     fi
   fi
 
@@ -3593,58 +3489,9 @@ cmd_ssh_key() {
       return 0
     }
 
-    local probe_addr="203.0.113.1" client_ip=""
+    local probe_addr="203.0.113.1" client_ip="" ctx_valid_ak="" valid_ak=""
     client_ip="$(detect_ssh_client_ip)"
     [ -n "$client_ip" ] && probe_addr="$client_ip"
-
-    local cfg_u pr_u pk_u auth_methods strict_m ak_cfg deny_users allow_users deny_groups allow_groups
-    local target_uid target_groups matched=0 pat grp
-    if ! cfg_u="$(LC_ALL=C sshd -T -C "user=${target_user},host=remote.invalid,addr=${probe_addr}" 2>/dev/null)" || [ -z "$cfg_u" ]; then
-      unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree
-      die "无法通过 sshd -T -C 校验用户 ${target_user} 的生效 SSH 配置，已拒绝关闭密码登录（防锁死）"
-    fi
-    if is_loopback_ip "$probe_addr"; then
-      local cfg_remote="" pr_r="" pk_r="" am_r=""
-      if ! cfg_remote="$(LC_ALL=C sshd -T -C "user=${target_user},host=remote.invalid,addr=203.0.113.1" 2>/dev/null)" || [ -z "$cfg_remote" ]; then
-        unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree
-        die "当前来源为回环地址 (${probe_addr})，且无法通过 sshd -T -C 校验远端地址生效配置，已拒绝关闭密码登录（防锁死）"
-      fi
-      pr_r="$(printf '%s\n' "$cfg_remote" | awk '$1=="permitrootlogin"{print $2; exit}')"
-      pk_r="$(printf '%s\n' "$cfg_remote" | awk '$1=="pubkeyauthentication"{print $2; exit}')"
-      am_r="$(printf '%s\n' "$cfg_remote" | LC_ALL=C awk '$1=="authenticationmethods"{for(i=2;i<=NF;i++) printf "%s%s",(i>2?" ":""),tolower($i); exit}')"
-      if [ "$target_user" = "root" ] && { [ "$pr_r" = "no" ] || [ "$pr_r" = "forced-commands-only" ]; }; then
-        unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree
-        die "当前来源为回环地址，但对远端地址 PermitRootLogin=${pr_r}，已拒绝仅凭 root 关闭密码登录"
-      fi
-      if [ "$pk_r" = "no" ]; then
-        unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree
-        die "当前来源为回环地址，但对远端地址 PubkeyAuthentication=no，已拒绝关闭密码登录"
-      fi
-      if [ -n "$am_r" ]; then
-        local -a amr_toks=()
-        local amr_ok=0 amr_item
-        read -r -a amr_toks <<< "$am_r"
-        for amr_item in "${amr_toks[@]}"; do
-          if [ "$amr_item" = "any" ] || [ "$amr_item" = "publickey" ]; then
-            amr_ok=1
-            break
-          fi
-        done
-        if [ "$amr_ok" -ne 1 ]; then
-          unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree
-          die "当前来源为回环地址，但对远端地址 AuthenticationMethods=${am_r} 不允许单公钥登录，已拒绝关闭密码登录"
-        fi
-      fi
-    fi
-    pr_u="$(printf '%s\n' "$cfg_u" | awk '$1=="permitrootlogin"{print $2; exit}')"
-    pk_u="$(printf '%s\n' "$cfg_u" | awk '$1=="pubkeyauthentication"{print $2; exit}')"
-    auth_methods="$(printf '%s\n' "$cfg_u" | LC_ALL=C awk '$1=="authenticationmethods"{for(i=2;i<=NF;i++) printf "%s%s",(i>2?" ":""),tolower($i); exit}')"
-    strict_m="$(printf '%s\n' "$cfg_u" | awk '$1=="strictmodes"{print $2; exit}')"
-    ak_cfg="$(printf '%s\n' "$cfg_u" | awk '$1=="authorizedkeysfile"{for(i=2;i<=NF;i++) printf "%s%s",(i>2?" ":""),$i; exit}')"
-    deny_users="$(printf '%s\n' "$cfg_u" | awk '$1=="denyusers"{for(i=2;i<=NF;i++) print $i}')"
-    allow_users="$(printf '%s\n' "$cfg_u" | awk '$1=="allowusers"{for(i=2;i<=NF;i++) print $i}')"
-    deny_groups="$(printf '%s\n' "$cfg_u" | awk '$1=="denygroups"{for(i=2;i<=NF;i++) print $i}')"
-    allow_groups="$(printf '%s\n' "$cfg_u" | awk '$1=="allowgroups"{for(i=2;i<=NF;i++) print $i}')"
 
     local -a ma_files=()
     local maf
@@ -3654,116 +3501,144 @@ cmd_ssh_key() {
       warn "检测到 sshd 配置存在 Match Address 规则，请确认公网来源 IP 仍允许 ${target_user} 使用公钥登录"
     fi
 
-    if [ "$target_user" = "root" ] && { [ "$pr_u" = "no" ] || [ "$pr_u" = "forced-commands-only" ]; }; then
-      unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree
-      die "当前 PermitRootLogin=${pr_u}，不能仅凭 root 关闭密码登录（请传 --user <可登录用户>）"
-    fi
-    if [ "$pk_u" = "no" ]; then
-      unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree
-      die "当前 PubkeyAuthentication=no，请先开启公钥认证后再关闭密码登录"
-    fi
-    if [ -n "$auth_methods" ]; then
-      local -a am_toks=()
-      local am_ok=0 am_item
-      read -r -a am_toks <<< "$auth_methods"
-      for am_item in "${am_toks[@]}"; do
-        if [ "$am_item" = "any" ] || [ "$am_item" = "publickey" ]; then
-          am_ok=1
+    _verify_ssh_context() {
+      local p_ip="$1" chk_cip="$2" ctx_label="$3"
+      local cfg_u pr_u pk_u auth_methods strict_m ak_cfg deny_users allow_users deny_groups allow_groups
+      local target_uid target_groups pat grp
+      local -a am_toks=() ak_raw_toks=() ak_candidates=()
+      local am_ok=0 am_item tok resolved
+      ctx_valid_ak=""
+
+      if ! cfg_u="$(LC_ALL=C sshd -T -C "user=${target_user},host=remote.invalid,addr=${p_ip}" 2>/dev/null)" || [ -z "$cfg_u" ]; then
+        unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree _verify_ssh_context
+        die "[${ctx_label}] 无法通过 sshd -T -C 校验用户 ${target_user} 的生效 SSH 配置，已拒绝关闭密码登录（防锁死）"
+      fi
+      pr_u="$(printf '%s\n' "$cfg_u" | awk '$1=="permitrootlogin"{print $2; exit}')"
+      pk_u="$(printf '%s\n' "$cfg_u" | awk '$1=="pubkeyauthentication"{print $2; exit}')"
+      auth_methods="$(printf '%s\n' "$cfg_u" | LC_ALL=C awk '$1=="authenticationmethods"{for(i=2;i<=NF;i++) printf "%s%s",(i>2?" ":""),tolower($i); exit}')"
+      strict_m="$(printf '%s\n' "$cfg_u" | awk '$1=="strictmodes"{print $2; exit}')"
+      ak_cfg="$(printf '%s\n' "$cfg_u" | awk '$1=="authorizedkeysfile"{for(i=2;i<=NF;i++) printf "%s%s",(i>2?" ":""),$i; exit}')"
+      deny_users="$(printf '%s\n' "$cfg_u" | awk '$1=="denyusers"{for(i=2;i<=NF;i++) print $i}')"
+      allow_users="$(printf '%s\n' "$cfg_u" | awk '$1=="allowusers"{for(i=2;i<=NF;i++) print $i}')"
+      deny_groups="$(printf '%s\n' "$cfg_u" | awk '$1=="denygroups"{for(i=2;i<=NF;i++) print $i}')"
+      allow_groups="$(printf '%s\n' "$cfg_u" | awk '$1=="allowgroups"{for(i=2;i<=NF;i++) print $i}')"
+
+      if [ "$target_user" = "root" ] && { [ "$pr_u" = "no" ] || [ "$pr_u" = "forced-commands-only" ]; }; then
+        unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree _verify_ssh_context
+        die "[${ctx_label}] PermitRootLogin=${pr_u}，不能仅凭 root 关闭密码登录（请传 --user <可登录用户>）"
+      fi
+      if [ "$pk_u" = "no" ]; then
+        unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree _verify_ssh_context
+        die "[${ctx_label}] PubkeyAuthentication=no，请先开启公钥认证后再关闭密码登录"
+      fi
+      if [ -n "$auth_methods" ]; then
+        read -r -a am_toks <<< "$auth_methods"
+        for am_item in "${am_toks[@]}"; do
+          if [ "$am_item" = "any" ] || [ "$am_item" = "publickey" ]; then
+            am_ok=1
+            break
+          fi
+        done
+        if [ "$am_ok" -ne 1 ]; then
+          unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree _verify_ssh_context
+          die "[${ctx_label}] 检测到 AuthenticationMethods=${auth_methods}（要求多因素或非单公钥认证），关闭密码/键盘交互认证会导致 SSH 锁死，已拒绝操作"
+        fi
+      fi
+      if [ -n "$deny_users" ]; then
+        while IFS= read -r pat; do
+          [ -n "$pat" ] || continue
+          if _ssh_user_host_matches "$target_user" "$chk_cip" "$pat" deny; then
+            unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree _verify_ssh_context
+            die "[${ctx_label}] 检测到 DenyUsers 规则 (${pat}) 禁止用户 ${target_user} 登录，已拒绝关闭密码登录"
+          fi
+        done <<< "$deny_users"
+      fi
+      if [ -n "$allow_users" ]; then
+        local allow_pos=0 allow_neg=0
+        while IFS= read -r pat; do
+          [ -n "$pat" ] || continue
+          if [[ "$pat" == !* ]]; then
+            if _ssh_user_host_matches "$target_user" "$chk_cip" "${pat#!}" deny; then
+              allow_neg=1
+            fi
+          elif _ssh_user_host_matches "$target_user" "$chk_cip" "$pat" allow; then
+            allow_pos=1
+          fi
+        done <<< "$allow_users"
+        if [ "$allow_neg" -eq 1 ] || [ "$allow_pos" -ne 1 ]; then
+          unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree _verify_ssh_context
+          die "[${ctx_label}] 检测到 AllowUsers 限制且未匹配当前用户/来源或命中否定规则 (${target_user}@${chk_cip:-unknown})，已拒绝关闭密码登录"
+        fi
+      fi
+      target_groups="$(id -Gn "$target_user" 2>/dev/null || true)"
+      if [ -n "$deny_groups" ] && [ -n "$target_groups" ]; then
+        while IFS= read -r pat; do
+          [ -n "$pat" ] || continue
+          for grp in $target_groups; do
+            if [[ "$grp" == $pat ]]; then
+              unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree _verify_ssh_context
+              die "[${ctx_label}] 检测到 DenyGroups 规则 (${pat}) 命中用户组 ${grp}，已拒绝关闭密码登录"
+            fi
+          done
+        done <<< "$deny_groups"
+      fi
+      if [ -n "$allow_groups" ]; then
+        local grp_pos=0 grp_neg=0
+        while IFS= read -r pat; do
+          [ -n "$pat" ] || continue
+          for grp in $target_groups; do
+            if [[ "$pat" == !* ]]; then
+              if [[ "$grp" == ${pat#!} ]]; then
+                grp_neg=1
+              fi
+            elif [[ "$grp" == $pat ]]; then
+              grp_pos=1
+            fi
+          done
+        done <<< "$allow_groups"
+        if [ "$grp_neg" -eq 1 ] || [ "$grp_pos" -ne 1 ]; then
+          unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree _verify_ssh_context
+          die "[${ctx_label}] 检测到 AllowGroups 限制且未匹配用户 ${target_user} 的用户组或命中否定规则，已拒绝关闭密码登录"
+        fi
+      fi
+
+      target_uid="$(id -u "$target_user" 2>/dev/null || echo -1)"
+      [ -n "$ak_cfg" ] || ak_cfg=".ssh/authorized_keys .ssh/authorized_keys2"
+      read -r -a ak_raw_toks <<< "$ak_cfg"
+      for tok in "${ak_raw_toks[@]}"; do
+        [ -n "$tok" ] && [ "$tok" != "none" ] || continue
+        resolved="$(_expand_ssh_ak_path "$tok" "$target_home" "$target_user" "$target_uid")"
+        [[ "$resolved" == /* ]] || resolved="${target_home}/${resolved}"
+        ak_candidates+=("$resolved")
+      done
+      for resolved in "${ak_candidates[@]}"; do
+        if has_valid_authorized_key "$resolved" "$chk_cip"; then
+          if ! _user_can_read_file "$target_user" "$resolved"; then
+            warn "[${ctx_label}] 检测到用户 ${target_user} 无法读取 ${resolved}（或无法穿越父目录，例如文件/目录为 root:root 0600/0700），跳过该文件"
+            continue
+          fi
+          if [ "$strict_m" != "no" ]; then
+            if ! _check_strict_modes_tree "$resolved" "$target_home" "$target_uid"; then
+              warn "[${ctx_label}] 检测到 ${resolved} 或其父目录属主/权限不满足 OpenSSH StrictModes（需归属 ${target_user}/root 且无组/其他写权限），跳过该文件"
+              continue
+            fi
+          fi
+          ctx_valid_ak="$resolved"
           break
         fi
       done
-      if [ "$am_ok" -ne 1 ]; then
-        unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree
-        die "检测到 AuthenticationMethods=${auth_methods}（要求多因素或非单公钥认证），关闭密码/键盘交互认证会导致 SSH 锁死，已拒绝操作"
+      if [ -z "$ctx_valid_ak" ]; then
+        unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree _verify_ssh_context
+        die "[${ctx_label}] 未检测到满足 OpenSSH StrictModes 且有效的公钥文件（已排除受限/过期/来源不匹配或带 command= 的条目），已拒绝关闭密码登录（防锁死）"
       fi
-    fi
-    if [ -n "$deny_users" ]; then
-      while IFS= read -r pat; do
-        [ -n "$pat" ] || continue
-        if _ssh_user_host_matches "$target_user" "$client_ip" "$pat" deny; then
-          unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree
-          die "检测到 DenyUsers 规则 (${pat}) 禁止用户 ${target_user} 登录，已拒绝关闭密码登录"
-        fi
-      done <<< "$deny_users"
-    fi
-    if [ -n "$allow_users" ]; then
-      local allow_pos=0 allow_neg=0
-      while IFS= read -r pat; do
-        [ -n "$pat" ] || continue
-        if [[ "$pat" == !* ]]; then
-          if _ssh_user_host_matches "$target_user" "$client_ip" "${pat#!}" deny; then
-            allow_neg=1
-          fi
-        elif _ssh_user_host_matches "$target_user" "$client_ip" "$pat" allow; then
-          allow_pos=1
-        fi
-      done <<< "$allow_users"
-      if [ "$allow_neg" -eq 1 ] || [ "$allow_pos" -ne 1 ]; then
-        unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree
-        die "检测到 AllowUsers 限制且未匹配当前用户/来源或命中否定规则 (${target_user}@${client_ip:-unknown})，已拒绝关闭密码登录"
-      fi
-    fi
-    target_groups="$(id -Gn "$target_user" 2>/dev/null || true)"
-    if [ -n "$deny_groups" ] && [ -n "$target_groups" ]; then
-      while IFS= read -r pat; do
-        [ -n "$pat" ] || continue
-        for grp in $target_groups; do
-          if [[ "$grp" == $pat ]]; then
-            unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree
-            die "检测到 DenyGroups 规则 (${pat}) 命中用户组 ${grp}，已拒绝关闭密码登录"
-          fi
-        done
-      done <<< "$deny_groups"
-    fi
-    if [ -n "$allow_groups" ]; then
-      local grp_pos=0 grp_neg=0
-      while IFS= read -r pat; do
-        [ -n "$pat" ] || continue
-        for grp in $target_groups; do
-          if [[ "$pat" == !* ]]; then
-            if [[ "$grp" == ${pat#!} ]]; then
-              grp_neg=1
-            fi
-          elif [[ "$grp" == $pat ]]; then
-            grp_pos=1
-          fi
-        done
-      done <<< "$allow_groups"
-      if [ "$grp_neg" -eq 1 ] || [ "$grp_pos" -ne 1 ]; then
-        unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree
-        die "检测到 AllowGroups 限制且未匹配用户 ${target_user} 的用户组或命中否定规则，已拒绝关闭密码登录"
-      fi
-    fi
+    }
 
-    target_uid="$(id -u "$target_user" 2>/dev/null || echo -1)"
-    local -a ak_raw_toks=() ak_candidates=()
-    local tok resolved valid_ak=""
-    [ -n "$ak_cfg" ] || ak_cfg=".ssh/authorized_keys .ssh/authorized_keys2"
-    read -r -a ak_raw_toks <<< "$ak_cfg"
-    for tok in "${ak_raw_toks[@]}"; do
-      [ -n "$tok" ] && [ "$tok" != "none" ] || continue
-      resolved="$(_expand_ssh_ak_path "$tok" "$target_home" "$target_user" "$target_uid")"
-      [[ "$resolved" == /* ]] || resolved="${target_home}/${resolved}"
-      ak_candidates+=("$resolved")
-    done
-    for resolved in "${ak_candidates[@]}"; do
-      if has_valid_authorized_key "$resolved" "$client_ip"; then
-        if ! _user_can_read_file "$target_user" "$resolved"; then
-          warn "检测到用户 ${target_user} 无法读取 ${resolved}（或无法穿越父目录，例如文件/目录为 root:root 0600/0700），跳过该文件"
-          continue
-        fi
-        if [ "$strict_m" != "no" ]; then
-          if ! _check_strict_modes_tree "$resolved" "$target_home" "$target_uid"; then
-            warn "检测到 ${resolved} 或其父目录属主/权限不满足 OpenSSH StrictModes（需归属 ${target_user}/root 且无组/其他写权限），跳过该文件"
-            continue
-          fi
-        fi
-        valid_ak="$resolved"
-        break
-      fi
-    done
-    unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree
-    [ -n "$valid_ak" ] || die "未检测到满足 OpenSSH StrictModes 且有效的公钥文件（已排除受限/过期/来源不匹配或带 command= 的条目），已拒绝关闭密码登录（防锁死）"
+    _verify_ssh_context "$probe_addr" "$client_ip" "当前来源(${probe_addr})"
+    valid_ak="$ctx_valid_ak"
+    if is_loopback_ip "$probe_addr"; then
+      _verify_ssh_context "203.0.113.1" "203.0.113.1" "远端公网探测(203.0.113.1)"
+    fi
+    unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree _verify_ssh_context
 
     warn "关闭密码登录前，请确认你已在新窗口通过密钥成功登录（用户: ${target_user}，公钥: ${valid_ak}）"
     require_confirm "确认关闭 SSH 密码登录（含键盘交互认证）？" n "$yes"
@@ -4413,6 +4288,10 @@ apply_fq_to_default_iface() {
     return 0
   fi
   cur="$(detect_root_qdisc "$iface")"
+  if is_custom_shaper_qdisc "$cur"; then
+    warn "检测到网卡 ${iface} 已配置自定义流控/限速队列 (${cur})，已跳过即时覆盖为 fq 以免破坏现有规则（仅写入 default_qdisc=fq）"
+    return 0
+  fi
   if [ "$cur" = "mq" ]; then
     tc qdisc replace dev "$iface" root mq 2>/dev/null || true
     if iface_uses_fq "$iface"; then
@@ -4531,7 +4410,7 @@ validate_downloaded_script() {
 # ── 11. docker（自动识别国内/海外源）────────────────────────────────────────
 cmd_docker() {
   need_root; take_lock
-  local region="auto" yes=0 reinstall=0 registry="docker.1ms.run" registry_explicit=0
+  local region="auto" yes=0 reinstall=0 registry="registry.hub.docker.com" registry_explicit=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --region) [ $# -ge 2 ] || die "$1 需要参数值"; region="$2"; shift 2 ;;
@@ -4595,7 +4474,11 @@ cmd_docker() {
       fi
       validate_downloaded_script "$tmp_script" bash || { rm -rf "$tmp_dir"; trap - EXIT INT TERM; die "LinuxMirrors 脚本内容校验失败（非有效 bash 脚本）"; }
       if [ "$yes" -eq 1 ]; then
-        info "使用 LinuxMirrors 非交互安装（软件源: mirrors.aliyun.com/docker-ce，镜像加速: ${registry}；可通过 --registry 自定义）"
+        if [ "$registry_explicit" -eq 0 ]; then
+          info "使用 LinuxMirrors 非交互安装（软件源: mirrors.aliyun.com/docker-ce，默认使用官方 Docker Hub registry.hub.docker.com；如需镜像加速请传入 --registry <你的加速域名>）"
+        else
+          info "使用 LinuxMirrors 非交互安装（软件源: mirrors.aliyun.com/docker-ce，镜像加速: ${registry}）"
+        fi
         bash "$tmp_script" \
           --source mirrors.aliyun.com/docker-ce \
           --source-registry "$registry" \
@@ -4890,12 +4773,25 @@ write_apt_sources() {
   fi
 
   # 禁用额外重复的系统源文件（如 cloud-init 生成的 debian.list），不影响第三方源；使用 mktemp+mv 避免跟随符号链接
-  local wr_tmp
+  local wr_tmp extra_has_deb_src=0 ex_line
   while IFS= read -r extra_f; do
     [ -n "$extra_f" ] && [ -f "$extra_f" ] || continue
     case "$extra_f" in
       /etc/apt/sources.list|/etc/apt/sources.list.d/debian.sources|/etc/apt/sources.list.d/ubuntu.sources) continue ;;
       *)
+        case "$extra_f" in
+          *.sources)
+            _scan_deb822_file "$extra_f" "$os_id" "$codename" has_distro_deb_src && extra_has_deb_src=1
+            ;;
+          *.list)
+            while IFS= read -r ex_line || [ -n "$ex_line" ]; do
+              if [[ "$ex_line" =~ ^[[:space:]]*deb-src[[:space:]] ]] && is_distro_apt_line "$ex_line" "$os_id" "$codename"; then
+                extra_has_deb_src=1
+                break
+              fi
+            done < "$extra_f"
+            ;;
+        esac
         wr_tmp="$(mktemp "$(dirname "$extra_f")/.foxvps.XXXXXX")" || die "创建临时文件失败"
         _MIRROR_STAGE_TMP="$wr_tmp"
         printf '# Disabled by Foxvps mirror (original backed up)\n' > "$wr_tmp"
@@ -4907,48 +4803,17 @@ write_apt_sources() {
   done < <(list_distro_apt_files)
 
   if [ -n "$target_deb822" ]; then
-    local preserved_stanzas="" deb_types="deb"
+    local preserved_stanzas="" deb_types="deb" sl_line
     preserved_stanzas="$(_extract_nondistro_deb822_stanzas "$target_deb822" "$os_id" "$codename")"
-    if LC_ALL=C awk -v os_id="$os_id" '
-      function reset_s() { u_ok=0; u_bad=0; dis=0; hd=0; hs=0; tbad=0; sbad=0; cf="" }
-      function flush_s() {
-        if (u_ok > 0 && !u_bad && !dis && hd && hs && !tbad && !sbad) hit = 1
-        reset_s()
-      }
-      function hf(f, v,    n, a, i) {
-        if (f == "enabled" && tolower(v) ~ /^(no|false|off|disable|without|0)[[:space:]]*$/) dis = 1
-        else if (f == "types") {
-          n = split(v, a, /[[:space:]]+/)
-          for (i = 1; i <= n; i++) {
-            if (a[i] == "") continue
-            if (a[i] == "deb") hd = 1
-            else if (a[i] == "deb-src") hs = 1
-            else tbad = 1
-          }
-        } else if (f == "uris") {
-          n = split(v, a, /[[:space:]]+/)
-          for (i = 1; i <= n; i++) {
-            if (a[i] == "") continue
-            if (a[i] ~ /^https?:\/\/[^\/[:space:]]+\/(debian|debian-security|ubuntu|ubuntu-ports)\/?$/) u_ok++
-            else u_bad = 1
-          }
-        } else if (f == "signed-by" && v != "") {
-          if (os_id == "debian" && v ~ /^\/(usr\/share\/keyrings|etc\/apt\/trusted\.gpg\.d)\/debian-archive-keyring\.(gpg|pgp)[[:space:]]*$/) {}
-          else if (os_id == "ubuntu" && v ~ /^\/(usr\/share\/keyrings|etc\/apt\/trusted\.gpg\.d)\/ubuntu-archive-keyring\.gpg[[:space:]]*$/) {}
-          else sbad = 1
-        }
-      }
-      BEGIN { hit = 0; reset_s() }
-      /^[[:space:]]*#/ { next }
-      /^[[:space:]]*$/ { flush_s(); next }
-      /^[[:space:]]+/ { if (cf != "") { v = $0; sub(/^[[:space:]]+/, "", v); hf(cf, v) } next }
-      /^[A-Za-z][A-Za-z0-9-]*:[[:space:]]*/ {
-        c = index($0, ":"); cf = tolower(substr($0, 1, c - 1)); v = substr($0, c + 1); sub(/^[[:space:]]+/, "", v); hf(cf, v); next
-      }
-      { cf = "" }
-      END { flush_s(); exit !hit }
-    ' "$target_deb822" 2>/dev/null; then
+    if [ "$extra_has_deb_src" -eq 1 ] || _scan_deb822_file "$target_deb822" "$os_id" "$codename" has_distro_deb_src; then
       deb_types="deb deb-src"
+    elif [ -f /etc/apt/sources.list ]; then
+      while IFS= read -r sl_line || [ -n "$sl_line" ]; do
+        if [[ "$sl_line" =~ ^[[:space:]]*deb-src[[:space:]] ]] && is_distro_apt_line "$sl_line" "$os_id" "$codename"; then
+          deb_types="deb deb-src"
+          break
+        fi
+      done < /etc/apt/sources.list
     fi
     wr_tmp="$(mktemp "$(dirname "$target_deb822")/.foxvps.XXXXXX")" || die "创建临时文件失败"
     _MIRROR_STAGE_TMP="$wr_tmp"
@@ -4992,7 +4857,7 @@ write_apt_sources() {
       _MIRROR_STAGE_TMP=""
     fi
   else
-    local preserved="" sl_line has_distro_src=0
+    local preserved="" sl_line has_distro_src="$extra_has_deb_src"
     if [ -f /etc/apt/sources.list ]; then
       while IFS= read -r sl_line || [ -n "$sl_line" ]; do
         [[ "$sl_line" =~ ^[[:space:]]*deb(-src)?[[:space:]] ]] || continue
@@ -5163,14 +5028,14 @@ cmd_mirror() {
   else
     [ -n "$apt_err" ] && printf '%s\n' "$apt_err" >&2
     local mirror_has_exp=0 mirror_has_future=0 err_has_exp=0 err_has_future=0
-    grep -qE 'Release file for .* is expired' <<< "$apt_err" && err_has_exp=1
-    grep -qE 'Release file for .* is not valid yet' <<< "$apt_err" && err_has_future=1
+    LC_ALL=C awk '/^E:[[:space:]]+Release file for (https?|mirror\+file):\/\/[^[:space:]]+ is expired \(invalid since [^)]+\)\. Updates for this repository will not be applied\.$/ {hit=1} END{exit !hit}' <<< "$apt_err" && err_has_exp=1
+    LC_ALL=C awk '/^E:[[:space:]]+Release file for (https?|mirror\+file):\/\/[^[:space:]]+ is not valid yet \(invalid for another [^)]+\)\. Updates for this repository will not be applied\.$/ {hit=1} END{exit !hit}' <<< "$apt_err" && err_has_future=1
     if [ -n "$mirror_host_pat" ] && [ "$err_has_exp" -eq 1 ] \
-      && MIRROR_HOST_PAT="$mirror_host_pat" awk '/Release file for .* is expired/ && $0 ~ ENVIRON["MIRROR_HOST_PAT"] {hit=1} END{exit !hit}' <<< "$apt_err"; then
+      && LC_ALL=C MIRROR_HOST_PAT="$mirror_host_pat" awk '$0 ~ ("^E:[[:space:]]+Release file for https?://" ENVIRON["MIRROR_HOST_PAT"] "[^[:space:]]* is expired \\(invalid since ") {hit=1} END{exit !hit}' <<< "$apt_err"; then
       mirror_has_exp=1
     fi
     if [ -n "$mirror_host_pat" ] && [ "$err_has_future" -eq 1 ] \
-      && MIRROR_HOST_PAT="$mirror_host_pat" awk '/Release file for .* is not valid yet/ && $0 ~ ENVIRON["MIRROR_HOST_PAT"] {hit=1} END{exit !hit}' <<< "$apt_err"; then
+      && LC_ALL=C MIRROR_HOST_PAT="$mirror_host_pat" awk '$0 ~ ("^E:[[:space:]]+Release file for https?://" ENVIRON["MIRROR_HOST_PAT"] "[^[:space:]]* is not valid yet \\(invalid for another ") {hit=1} END{exit !hit}' <<< "$apt_err"; then
       mirror_has_future=1
     fi
     if [ "$mirror_has_exp" -eq 1 ]; then
@@ -5178,7 +5043,7 @@ cmd_mirror() {
     elif [ "$mirror_has_future" -eq 1 ]; then
       warn "检测到系统时钟落后于新切换 ${label} 镜像站 Release 时间戳（is not valid yet），请先校对系统时间（如 timedatectl set-ntp true）后再换源，已自动还原"
     elif [ "$err_has_exp" -eq 1 ] || [ "$err_has_future" -eq 1 ]; then
-      if LC_ALL=C awk '/^E:/ && $0 !~ /Release file for .* is (expired|not valid yet)|Updates for this repository will not be applied/ {bad=1} END{exit !bad}' <<< "$apt_err"; then
+      if LC_ALL=C awk '/^E:/ && $0 !~ /^E:[[:space:]]+Release file for (https?|mirror\+file):\/\/[^[:space:]]+ is (expired \(invalid since [^)]+\)|not valid yet \(invalid for another [^)]+\))\. Updates for this repository will not be applied\.$/ {bad=1} END{exit !bad}' <<< "$apt_err"; then
         warn "apt-get update 存在除日期/过期外的其他错误，将自动还原"
       else
         local -a retry_opts=()
@@ -5186,11 +5051,11 @@ cmd_mirror() {
           warn "检测到保留的第三方仓库时间戳超前（is not valid yet），保持 GPG 校验并放宽 Max-FutureTime=86400 重试校验新源..."
           retry_opts+=(-o Acquire::Max-FutureTime=86400)
         elif [ "$err_has_exp" -eq 1 ] && [ "$err_has_future" -eq 0 ]; then
-          warn "检测到保留的第三方仓库 Release 文件已过期，保持 GPG 校验跳过 Valid-Until 重试校验新源..."
-          retry_opts+=(-o Acquire::Check-Valid-Until=false)
+          warn "检测到保留的第三方仓库 Release 文件已过期，保持 GPG 校验并放宽 Min-ValidTime=1209600（14 天上限）重试校验新源..."
+          retry_opts+=(-o Acquire::Min-ValidTime=1209600)
         else
-          warn "检测到保留的第三方仓库同时存在过期与时间戳超前错误，保持 GPG 校验并放宽 Max-FutureTime=86400 / 跳过 Valid-Until 重试校验新源..."
-          retry_opts+=(-o Acquire::Max-FutureTime=86400 -o Acquire::Check-Valid-Until=false)
+          warn "检测到保留的第三方仓库同时存在过期与时间戳超前错误，保持 GPG 校验并放宽 Max-FutureTime=86400 / Min-ValidTime=1209600（14 天上限）重试校验新源..."
+          retry_opts+=(-o Acquire::Max-FutureTime=86400 -o Acquire::Min-ValidTime=1209600)
         fi
         LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get "${APT_NET_OPTS[@]}" \
           "${retry_opts[@]}" update -qq 9>&- && apt_ok=1 || apt_ok=0
@@ -5321,13 +5186,40 @@ cmd_rollback() {
       warn "恢复原 ${F2B_CONF} 失败（保留原备份）"
     fi
   elif [ -f "$F2B_OWNED" ]; then
+    local snap_f2b_active="" snap_f2b_enabled=""
+    if [ -f "$SNAPSHOT" ]; then
+      snap_f2b_active="$( (source "$SNAPSHOT"; printf '%s' "${F2B_WAS_ACTIVE:-}") 2>/dev/null || true )"
+      snap_f2b_enabled="$( (source "$SNAPSHOT"; printf '%s' "${F2B_WAS_ENABLED:-}") 2>/dev/null || true )"
+    fi
     rm -f "$F2B_CONF" "$F2B_OWNED"
-    if [ -f /var/log/auth.log ]; then
-      systemctl is-active --quiet fail2ban 2>/dev/null && systemctl restart fail2ban 9>&- 2>/dev/null || true
-    elif systemctl is-active --quiet fail2ban 2>/dev/null || systemctl is-enabled --quiet fail2ban 2>/dev/null; then
-      systemctl stop fail2ban 9>&- 2>/dev/null || true
-      systemctl disable fail2ban 9>&- >/dev/null 2>&1 || true
-      info "已停止并禁用 fail2ban（移除 ${F2B_CONF} 后系统无 /var/log/auth.log，保留默认配置重启会报错）"
+    if [ "$snap_f2b_active" = "0" ] && [ "$snap_f2b_enabled" = "0" ]; then
+      if systemctl is-active --quiet fail2ban 2>/dev/null || systemctl is-enabled --quiet fail2ban 2>/dev/null; then
+        systemctl stop fail2ban 9>&- 2>/dev/null || true
+        systemctl disable fail2ban 9>&- >/dev/null 2>&1 || true
+        info "已停止并禁用由 Foxvps 启用的 fail2ban"
+      fi
+    else
+      local f2b_cfg_ok=0
+      if command -v fail2ban-client >/dev/null 2>&1; then
+        fail2ban-client -t >/dev/null 2>&1 && f2b_cfg_ok=1
+      elif [ -f /var/log/auth.log ]; then
+        f2b_cfg_ok=1
+      fi
+      if [ "$f2b_cfg_ok" -eq 1 ]; then
+        if systemctl is-active --quiet fail2ban 2>/dev/null; then
+          if systemctl restart fail2ban 9>&- 2>/dev/null; then
+            info "已移除 ${F2B_CONF} 并重载既有 fail2ban 服务"
+          else
+            systemctl stop fail2ban 9>&- 2>/dev/null || true
+            systemctl disable fail2ban 9>&- >/dev/null 2>&1 || true
+            warn "移除 ${F2B_CONF} 后 fail2ban 配置校验/重启失败，已停止并禁用 fail2ban"
+          fi
+        fi
+      elif systemctl is-active --quiet fail2ban 2>/dev/null || systemctl is-enabled --quiet fail2ban 2>/dev/null; then
+        systemctl stop fail2ban 9>&- 2>/dev/null || true
+        systemctl disable fail2ban 9>&- >/dev/null 2>&1 || true
+        warn "移除 ${F2B_CONF} 后 fail2ban 配置校验/重启失败，已停止并禁用 fail2ban"
+      fi
     fi
   elif [ -f "$F2B_CONF" ] || [ -L "$F2B_CONF" ]; then
     info "检测到无托管标记的 ${F2B_CONF}（可能为手动配置），未自动删除"
@@ -5515,11 +5407,15 @@ cmd_rollback() {
               [ "$rb_sock_acted" -eq 1 ] && rm -f "$SSH_SOCKET_BACKUP"
               [ "$rb_sock_acted" -eq 2 ] && rm -f "${SSH_SOCKET_BACKUP}.absent"
               info "已还原 SSH 配置并重启（监听端口: ${final_ports}）"
-              if [ "$f2b_restored_from_backup" -eq 0 ] && systemctl is-active --quiet fail2ban 2>/dev/null && [ -f "$F2B_CONF" ]; then
-                if sync_fail2ban_sshd_ports "$(printf '%s' "$final_ports" | tr ' ' ',')"; then
-                  info "已同步 Fail2ban [sshd] 端口为 $(printf '%s' "$final_ports" | tr ' ' ',')"
+              if [ "$f2b_restored_from_backup" -eq 0 ] && systemctl is-active --quiet fail2ban 2>/dev/null; then
+                if [ -f "$F2B_OWNED" ] && [ -f "$F2B_CONF" ]; then
+                  if sync_fail2ban_sshd_ports "$(printf '%s' "$final_ports" | tr ' ' ',')"; then
+                    info "已同步 Fail2ban [sshd] 端口为 $(printf '%s' "$final_ports" | tr ' ' ',')"
+                  else
+                    warn "同步 Fail2ban [sshd] 端口为 $(printf '%s' "$final_ports" | tr ' ' ',') 失败"
+                  fi
                 else
-                  warn "同步 Fail2ban [sshd] 端口为 $(printf '%s' "$final_ports" | tr ' ' ',') 失败"
+                  info "检测到 Fail2ban 正在运行且非 Foxvps 托管配置，未自动修改；如 SSH 端口已变化请手动核对 Fail2ban [sshd] port (${final_ports// /,})"
                 fi
               fi
             else
@@ -5618,8 +5514,13 @@ cmd_rollback() {
         pfifo_fast|noqueue|unknown)
           tc qdisc del dev "$DEFAULT_IFACE" root 2>/dev/null || true
           ;;
-        *)
+        fq|fq_codel|codel|sfq|pfifo|bfifo|choke|pie|fq_pie)
           tc qdisc replace dev "$DEFAULT_IFACE" root "$ROOT_QDISC" 2>/dev/null || true
+          ;;
+        *)
+          if [ "$(detect_root_qdisc "$DEFAULT_IFACE")" != "$ROOT_QDISC" ]; then
+            warn "原网卡队列为自定义/带参队列 (${ROOT_QDISC})，无法通过无参 tc replace 还原，请按需手动恢复或重启生效"
+          fi
           ;;
       esac
     fi
@@ -5883,7 +5784,7 @@ Foxvps v${VERSION} — 2027 Linux VPS 自动检测与一键配置脚本
   foxvps swap [--size 2G] [--swappiness 10] | --off
   foxvps bbr
   foxvps mirror [official|aliyun|tuna|ustc|tencent|restore|status] [--http] [--yes]
-  foxvps docker [--region auto|global|cn|aliyun] [--registry <HOST>] [--reinstall] [--yes]  (--registry 仅 cn 生效)
+  foxvps docker [--region auto|global|cn|aliyun] [--registry <HOST>] [--reinstall] [--yes]  (--registry 仅 cn 生效，默认 registry.hub.docker.com)
   foxvps tools <bench|nexttrace|nodequality> [--yes]
   foxvps rollback [--purge-swap] [--include-ssh] [--yes]  按快照回滚（含时区与由 Foxvps 开启的 UFW；默认保留 SSH 和 Swap）
   foxvps install / uninstall [--yes]

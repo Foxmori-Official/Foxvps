@@ -231,7 +231,7 @@ ListenStream=
 ListenStream=55555
 ```
 
-看到新端口已在监听后，另开终端用 `ssh -p 55555 root@你的VPS_IP` 测试登录。确认能登进去，再回到 VPS 执行 `ufw delete allow ssh`。如果 `ss -tlnp` 里看到 `22` 仍开着，用 `grep -rniE '^[[:space:]]*Port[[:space:]]+[0-9]+' /etc/ssh/` 检查并注释旧的 `Port 22`，再执行一次重启命令。
+看到新端口已在监听后，另开终端用 `ssh -p 55555 root@你的VPS_IP` 测试登录。确认能登进去，再回到 VPS 执行 `ufw delete allow ssh`。如果 `ss -tlnp` 里看到 `22` 仍开着，用 `grep -rniE '^[[:space:]]*Port([[:space:]]*=[[:space:]]*|[[:space:]]+)[0-9]+' /etc/ssh/` 检查并注释旧的 `Port 22`，再执行一次重启命令。
 
 ### 3. 安装 Fail2ban 防爆破（推荐，保留密码登录时建议装）
 
@@ -455,7 +455,7 @@ docker compose version
 
 **大陆服务器（国内镜像源）：**
 
-使用开源脚本 [LinuxMirrors](https://github.com/SuperManito/LinuxMirrors)（运行后可交互选择阿里云、腾讯云、清华等软件源，并按需配置 Docker Hub 镜像加速）：
+使用开源脚本 [LinuxMirrors](https://github.com/SuperManito/LinuxMirrors)（运行后可交互选择阿里云、腾讯云、清华等软件源，并按需配置 Docker Hub 镜像加速；使用 `foxvps docker --region cn --yes` 非交互安装时，软件源用 `mirrors.aliyun.com/docker-ce`，Docker Hub 默认走官方 `registry.hub.docker.com`，如需加速请显式传 `--registry <你的加速域名>`）：
 
 ```bash
 bash <(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://linuxmirrors.cn/docker.sh) --close-firewall false
