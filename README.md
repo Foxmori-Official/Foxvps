@@ -127,7 +127,11 @@ timedatectl
 若以后运行 `sudo` 时出现 `sudo: unable to resolve host xxx: Name or service not known`，说明系统主机名没写进本地解析，不影响命令执行，补一行即可消除：
 
 ```bash
-grep -q "$(hostname)" /etc/hosts || echo "127.0.0.1 $(hostname)" >> /etc/hosts
+HN="$(hostname)"
+awk -v h="$HN" '!/^[[:space:]]*#/ {for(i=2;i<=NF;i++) if($i==h){found=1}} END{exit !found}' /etc/hosts || {
+  [ -s /etc/hosts ] && [ "$(tail -c 1 /etc/hosts | wc -l | tr -d ' ')" -eq 0 ] && printf '\n' >> /etc/hosts
+  printf '127.0.0.1 %s\n' "$HN" >> /etc/hosts
+}
 ```
 
 ### 3. 限制系统日志大小（可选，10GB 以内小硬盘再做）
@@ -227,15 +231,11 @@ Debian 12 / 13 默认不装 `rsyslog`，磁盘上没有 `/var/log/auth.log`，�
 apt install -y fail2ban python3-systemd
 
 cat > /etc/fail2ban/jail.d/99-foxvps.local << 'EOF'
-[DEFAULT]
-ignoreip = 127.0.0.1/8 ::1
-backend = systemd
-banaction = ufw
-banaction_allports = ufw
-
 [sshd]
 enabled = true
 backend = systemd
+banaction = ufw
+banaction_allports = ufw
 # 若第 2 步改了 SSH 端口，这里同步改为实际数字，如 55555（不要写行内 # 注释）
 port = ssh
 maxretry = 3
@@ -247,7 +247,7 @@ systemctl enable fail2ban --now
 fail2ban-client status sshd
 ```
 
-如果没装 UFW，把两处 `ufw` 分别换成 `nftables` 和 `nftables[type=allports]`。
+如果未启用 UFW，先执行 `apt install -y nftables`，再把上面两处 `ufw` 分别换成 `nftables` 和 `nftables[type=allports]`。
 
 ### 4. 配置 Ed25519 密钥并关闭密码登录（可选）
 
@@ -440,7 +440,7 @@ docker compose version
 使用开源脚本 [LinuxMirrors](https://github.com/SuperManito/LinuxMirrors)（运行后可交互选择阿里云、腾讯云、清华等软件源，并按需配置 Docker Hub 镜像加速）：
 
 ```bash
-bash <(curl -sSL https://linuxmirrors.cn/docker.sh)
+bash <(curl -sSL https://linuxmirrors.cn/docker.sh) --close-firewall false
 systemctl enable docker --now
 docker compose version
 ```

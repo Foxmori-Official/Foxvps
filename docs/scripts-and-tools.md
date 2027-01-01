@@ -6,7 +6,7 @@
 
 | 脚本类型 | 实际改动的文件 / 命令 | 风险等级 | 建议做法 |
 | --- | --- | --- | --- |
-| 一键开原生 BBR | 写入 `default_qdisc=fq` 和 `tcp_congestion_control=bbr` 到 `/etc/sysctl.d/`（旧脚本写已移除的 `/etc/sysctl.conf`） | 低 | 自己写 2 行配置，见 [README 第五步](../README.md#五网络与-tcp-调优) |
+| 一键开原生 BBR | 写入 `default_qdisc=fq` 和 `tcp_congestion_control=bbr` 到 `/etc/sysctl.d/`（旧脚本写 Debian 13 已移除的 `/etc/sysctl.conf`） | 低 | 自己写 2 行配置，见 [README 第五步](../README.md#五网络与-tcp-调优) |
 | 一键装 BBRv3 | 替换整个 Linux 内核，修改 GRUB 引导项并重启 | 高 | 普通机器不建议换核，见 [TCP 调优详解](tcp-tuning.md) |
 | 传统死参数 TCP 调优 | 往 sysctl 塞入固定大缓冲、端口范围、连接回收参数 | 中 | 不盲抄固定值，按 BDP 和内存推导 |
 | 实测型 TCP 调优（`tcpfit`） | 测规格、BDP 和限速器拐点，按需改参数与 HTB+`fq`，改前存快照 | 中高 | 确认单流跑不满再先跑只读 `detect` |

@@ -285,7 +285,7 @@ bash ~/tcpfit.sh detect
 
 如果变慢、重传增加或者想恢复原状：
 
-- **档位二回滚**：删除 `/etc/sysctl.d/99-zz-foxvps-tcp.conf` 后，单跑 `sysctl --system` 不会把已改动的运行中内核参数复位到默认值；需按第一步记录的基线值用 `sysctl -w` 逐项写回，或直接重启机器生效。需要恢复队列规则时，单队列执行 `tc qdisc replace dev 你的网卡名 root fq_codel`，多队列 `mq` 网卡执行 `tc qdisc del dev 你的网卡名 root`（或重启网络/机器）。
+- **档位二回滚**：删除 `/etc/sysctl.d/99-zz-foxvps-tcp.conf` 后，单跑 `sysctl --system` 不会把已改动的运行中内核参数复位到默认值；需按第一步记录的基线值用 `sysctl -w` 逐项写回，或直接重启机器生效。需要恢复队列规则时，单队列执行 `tc qdisc replace dev 你的网卡名 root fq_codel`，多队列 `mq` 网卡执行 `tc qdisc del dev 你的网卡名 root`（或重启网络/机器）。该文件属于手动配置，`foxvps rollback` 不会自动删除它，需要按上述步骤手动回滚。
 - **档位三（`tcpfit`）回滚**：直接运行 `tcpfit rollback` 按首次快照还原；完全不用了再运行 `tcpfit uninstall`。
 
 ---
