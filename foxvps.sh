@@ -2552,6 +2552,7 @@ ufw_has_scoped_allow() {
         if (tl ~ /\./ || (tl ~ /:/ && !is_port_spec(tl))) return 0
         return port_matches_spec(tl, tp)
       }
+      BEGIN { ans = 1 }
       {
         if (!match($0, /^\[[[:space:]]*[0-9]+\]/)) next
         line = substr($0, RLENGTH + 1)
@@ -2576,13 +2577,13 @@ ufw_has_scoped_allow() {
         n_dt = split(to_part, dt_arr, /[[:space:]]+/)
         to_has_dst_ip = (n_dt >= 1 && is_ip_cidr(dt_arr[1])) ? 1 : 0
         if (!port_matches_spec(to_part, p)) next
-        if (act == "DENY" || act == "REJECT") exit 1
+        if (act == "DENY" || act == "REJECT") { ans = 1; exit }
         if (act == "ALLOW" || act == "LIMIT") {
-          if (to_has_iface || from_has_iface || to_has_dst_ip || !from_is_any_unrestricted || !is_unrestricted_allow_to(to_part, p)) exit 0
-          exit 1
+          if (to_has_iface || from_has_iface || to_has_dst_ip || !from_is_any_unrestricted || !is_unrestricted_allow_to(to_part, p)) { ans = 0; exit }
+          ans = 1; exit
         }
       }
-      END { exit 1 }
+      END { exit ans }
     '
     return $?
   fi
@@ -2608,6 +2609,7 @@ ufw_has_scoped_allow() {
       }
       return 0
     }
+    BEGIN { ans = 1 }
     {
       line = tolower($0)
       sub(/[[:space:]]+comment[[:space:]]+.*$/, "", line)
@@ -2653,13 +2655,13 @@ ufw_has_scoped_allow() {
       else if (port_tok_cnt == 0) port_hit = 1
       else { clean_ft = free_tok; gsub(/['\''"]/, "", clean_ft); port_hit = (clean_ft == "openssh" || clean_ft == "ssh") ? ((p == 22) ? 1 : 0) : port_matches_spec(clean_ft, p) }
       if (!port_hit) next
-      if (act == "deny" || act == "reject") exit 1
+      if (act == "deny" || act == "reject") { ans = 1; exit }
       src_is_any = (src == "" || src == "any" || src == "anywhere" || src == "0.0.0.0/0" || src == "::/0")
       dst_is_any = (dst == "" || dst == "any" || dst == "anywhere" || dst == "0.0.0.0/0" || dst == "::/0")
-      if (has_iface || !src_is_any || !dst_is_any || src_port_spec != "" || src_app != "") exit 0
-      exit 1
+      if (has_iface || !src_is_any || !dst_is_any || src_port_spec != "" || src_app != "") { ans = 0; exit }
+      ans = 1; exit
     }
-    END { exit 1 }
+    END { exit ans }
   '
 }
 
