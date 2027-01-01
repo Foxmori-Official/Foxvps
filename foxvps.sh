@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.22 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.23 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.22"
+VERSION="2.5.23"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -6836,11 +6836,11 @@ cmd_mirror() {
   fi
   label="$(mirror_label "$target")"
   case "$target" in
-    official) mirror_host_pat='(deb\.debian\.org|archive\.ubuntu\.com|security\.ubuntu\.com|ports\.ubuntu\.com)/(debian|debian-security|ubuntu|ubuntu-ports)/' ;;
-    aliyun)   mirror_host_pat='mirrors\.aliyun\.com/(debian|debian-security|ubuntu|ubuntu-ports)/' ;;
-    tuna)     mirror_host_pat='mirrors\.tuna\.tsinghua\.edu\.cn/(debian|debian-security|ubuntu|ubuntu-ports)/' ;;
-    ustc)     mirror_host_pat='mirrors\.ustc\.edu\.cn/(debian|debian-security|ubuntu|ubuntu-ports)/' ;;
-    tencent)  mirror_host_pat='mirrors\.cloud\.tencent\.com/(debian|debian-security|ubuntu|ubuntu-ports)/' ;;
+    official) mirror_host_pat='(deb\.debian\.org|archive\.ubuntu\.com|security\.ubuntu\.com|ports\.ubuntu\.com)/(debian|debian-security|ubuntu|ubuntu-ports)(/|[[:space:]]|'\''|$)' ;;
+    aliyun)   mirror_host_pat='mirrors\.aliyun\.com/(debian|debian-security|ubuntu|ubuntu-ports)(/|[[:space:]]|'\''|$)' ;;
+    tuna)     mirror_host_pat='mirrors\.tuna\.tsinghua\.edu\.cn/(debian|debian-security|ubuntu|ubuntu-ports)(/|[[:space:]]|'\''|$)' ;;
+    ustc)     mirror_host_pat='mirrors\.ustc\.edu\.cn/(debian|debian-security|ubuntu|ubuntu-ports)(/|[[:space:]]|'\''|$)' ;;
+    tencent)  mirror_host_pat='mirrors\.cloud\.tencent\.com/(debian|debian-security|ubuntu|ubuntu-ports)(/|[[:space:]]|'\''|$)' ;;
   esac
 
   require_confirm "将系统软件源切换为 ${label}（${scheme}，保留第三方源如 docker.sources），是否继续？" y "$yes"
