@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.9 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.10 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.9"
+VERSION="2.5.10"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -413,27 +413,13 @@ sshd_dump_config() {
 }
 
 detect_ssh_ports() {
-  local cfg raw="" p
-  cfg="$(sshd_dump_config)"
-  if [ -n "$cfg" ]; then
-    raw="$(printf '%s\n' "$cfg" | awk '
-      $1=="port" && $2~/^[0-9]+$/ { ports[++pc] = $2 }
-      $1=="listenaddress" {
-        has_la = 1
-        if ($2 ~ /^127\./ || $2 ~ /^\[?::1\]?:/) next
-        n = split($2, a, ":")
-        if (n >= 2 && a[n] ~ /^[0-9]+$/) print a[n]
-      }
-      END {
-        if (!has_la) {
-          for (i = 1; i <= pc; i++) print ports[i]
-        }
-      }')"
-  fi
+  local cfg="" raw="" p sock_active=0 sock_authoritative=0
   if systemctl is-active --quiet ssh.socket 2>/dev/null; then
+    sock_active=1
     local sock_listen
     sock_listen="$(LC_ALL=C systemctl show -p Listen --value ssh.socket 2>/dev/null || true)"
     if [ -n "$sock_listen" ]; then
+      sock_authoritative=1
       local -a sock_toks=()
       local sline tok
       while IFS= read -r sline || [ -n "$sline" ]; do
@@ -451,9 +437,26 @@ detect_ssh_ports() {
       done <<< "$sock_listen"
     fi
   fi
+  if [ "$sock_authoritative" -eq 0 ]; then
+    cfg="$(sshd_dump_config)"
+    if [ -n "$cfg" ]; then
+      raw="$(printf '%s\n' "$cfg" | awk '
+        $1=="port" && $2~/^[0-9]+$/ { ports[++pc] = $2 }
+        $1=="listenaddress" {
+          has_la = 1
+          if ($2 ~ /^127\./ || $2 ~ /^\[?::1\]?:/) next
+          n = split($2, a, ":")
+          if (n >= 2 && a[n] ~ /^[0-9]+$/) print a[n]
+        }
+        END {
+          if (!has_la) {
+            for (i = 1; i <= pc; i++) print ports[i]
+          }
+        }')"
+    fi
+  fi
   if command -v ss >/dev/null 2>&1; then
-    local main_pid="" ss_ports="" sock_active=0
-    systemctl is-active --quiet ssh.socket 2>/dev/null && sock_active=1
+    local main_pid="" ss_ports=""
     main_pid="$(systemctl show -p MainPID --value ssh.service 2>/dev/null || true)"
     if [ -z "$main_pid" ] || [ "$main_pid" = "0" ]; then
       main_pid="$(systemctl show -p MainPID --value sshd.service 2>/dev/null || true)"
@@ -543,8 +546,9 @@ ufw_is_active() {
 sync_fail2ban_sshd_ports() {
   local ports_csv="$1" tmp
   [ -f "$F2B_CONF" ] || return 0
-  tmp="$(mktemp "${F2B_CONF}.XXXXXX")" || return 1
-  awk -v newp="$ports_csv" '
+  [ ! -L "$F2B_CONF" ] || return 1
+  tmp="$(mktemp)" || return 1
+  if ! awk -v newp="$ports_csv" '
     /^\[/ {
       if (in_sshd && !done) { print "port = " newp; done = 1 }
       in_sshd = ($0 ~ /^\[sshd\][[:space:]]*$/)
@@ -560,7 +564,11 @@ sync_fail2ban_sshd_ports() {
       if (in_sshd && !done) print "port = " newp
       else if (!seen_sshd) { print ""; print "[sshd]"; print "port = " newp }
     }
-  ' "$F2B_CONF" > "$tmp" && chmod --reference="$F2B_CONF" "$tmp" 2>/dev/null && mv -f "$tmp" "$F2B_CONF" || { rm -f "$tmp"; return 1; }
+  ' "$F2B_CONF" > "$tmp" || ! replace_file_atomic "$F2B_CONF" "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  rm -f "$tmp"
   systemctl reload fail2ban 9>&- 2>/dev/null || systemctl restart fail2ban 9>&- 2>/dev/null || return 1
 }
 
@@ -821,15 +829,15 @@ is_distro_sources_file() {
           return 0
         }
         function reset_stanza() {
-          st_uri_cnt = 0; st_host_cnt = 0; st_suite_match = 0; st_suite_bad = 0; st_third_party = 0; st_has_signed = 0; st_trusted_signed = 0; st_disabled = 0; cur_field = ""
+          st_uri_cnt = 0; st_host_cnt = 0; st_suite_match = 0; st_suite_bad = 0; st_third_party = 0; st_has_signed = 0; st_trusted_signed = 0; st_inline_signed = 0; st_disabled = 0; cur_field = ""
         }
         function flush_stanza(    i) {
           if (st_third_party) bad = 1
           if (st_uri_cnt > 0) {
             if (st_suite_bad) bad = 1
             if (codename != "" && !st_suite_match) bad = 1
-            if (st_has_signed && !st_trusted_signed) bad = 1
-            if (!st_has_signed) {
+            if (st_has_signed && !st_trusted_signed && !st_inline_signed) bad = 1
+            if (!st_has_signed || st_inline_signed) {
               for (i = 1; i <= st_host_cnt; i++) {
                 if (!is_known_host(st_hosts[i])) bad = 1
               }
@@ -876,6 +884,8 @@ is_distro_sources_file() {
           } else if (field == "signed-by") {
             st_has_signed = 1
             if (val == "") return
+            if (st_inline_signed) return
+            if (val ~ /^-----BEGIN PGP PUBLIC KEY BLOCK-----/) { st_inline_signed = 1; return }
             if (val ~ /^\/(usr\/share\/keyrings|etc\/apt\/trusted\.gpg\.d)\/(debian-archive-keyring\.(gpg|pgp)|ubuntu-archive-keyring\.gpg)[[:space:]]*$/) st_trusted_signed = 1
             else st_third_party = 1
           } else if (field == "suites") {
@@ -956,7 +966,7 @@ _extract_nondistro_deb822_stanzas() {
       return 0
     }
     function reset_stanza() {
-      st_uri_cnt = 0; st_host_cnt = 0; st_suite_match = 0; st_suite_bad = 0; st_third_party = 0; st_has_signed = 0; st_trusted_signed = 0; st_disabled = 0; cur_field = ""; st_line_cnt = 0
+      st_uri_cnt = 0; st_host_cnt = 0; st_suite_match = 0; st_suite_bad = 0; st_third_party = 0; st_has_signed = 0; st_trusted_signed = 0; st_inline_signed = 0; st_disabled = 0; cur_field = ""; st_line_cnt = 0
     }
     function flush_stanza(    i, st_bad) {
       st_bad = 0
@@ -964,8 +974,8 @@ _extract_nondistro_deb822_stanzas() {
       if (st_uri_cnt > 0) {
         if (st_suite_bad) st_bad = 1
         if (codename != "" && !st_suite_match) st_bad = 1
-        if (st_has_signed && !st_trusted_signed) st_bad = 1
-        if (!st_has_signed) {
+        if (st_has_signed && !st_trusted_signed && !st_inline_signed) st_bad = 1
+        if (!st_has_signed || st_inline_signed) {
           for (i = 1; i <= st_host_cnt; i++) {
             if (!is_known_host(st_hosts[i])) st_bad = 1
           }
@@ -1016,6 +1026,8 @@ _extract_nondistro_deb822_stanzas() {
       } else if (field == "signed-by") {
         st_has_signed = 1
         if (val == "") return
+        if (st_inline_signed) return
+        if (val ~ /^-----BEGIN PGP PUBLIC KEY BLOCK-----/) { st_inline_signed = 1; return }
         if (val ~ /^\/(usr\/share\/keyrings|etc\/apt\/trusted\.gpg\.d)\/(debian-archive-keyring\.(gpg|pgp)|ubuntu-archive-keyring\.gpg)[[:space:]]*$/) st_trusted_signed = 1
         else st_third_party = 1
       } else if (field == "suites") {
@@ -1712,6 +1724,15 @@ _ufw_first_blocking_num() {
       sub(/[[:space:]]+$/, "", s)
       return s
     }
+    function is_port_spec(s,    n, arr, k) {
+      sub(/\/tcp$/, "", s)
+      if (s == "") return 0
+      n = split(s, arr, ",")
+      for (k = 1; k <= n; k++) {
+        if (arr[k] !~ /^[0-9]+(:[0-9]+)?$/) return 0
+      }
+      return 1
+    }
     function port_matches_spec(to_s, tp,    tl, n, dt, spec, k, parts, rng) {
       tl = tolower(trim(to_s))
       if (tl == "" || tl == "anywhere" || tl == "any") return 1
@@ -1724,7 +1745,7 @@ _ufw_first_blocking_num() {
       }
       if (spec == "anywhere" || spec == "any") return 1
       if (spec ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 0
-      if (spec ~ /\./ || (spec ~ /:/ && spec !~ /^[0-9]+:[0-9]+(\/tcp)?$/)) {
+      if (spec ~ /\./ || (spec ~ /:/ && !is_port_spec(spec))) {
         if (n == 1) return 1
       }
       sub(/\/tcp$/, "", spec)
@@ -1783,12 +1804,20 @@ _ufw_first_blocking_num() {
       sub(/\/[Tt][Cc][Pp]$/, "", from_tok)
       from_l = tolower(from_tok)
       from_is_any = (from_l == "anywhere" || from_l == "0.0.0.0/0" || from_l == "::/0")
+      from_has_src_port_or_app = 0
+      if (from_part ~ /[[:space:]]/) {
+        from_has_src_port_or_app = 1
+      } else if (is_port_spec(from_l)) {
+        from_has_src_port_or_app = 1
+      } else if (!from_is_any && from_l !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/ && from_l !~ /:/) {
+        from_has_src_port_or_app = 1
+      }
       if (act == "ALLOW") {
         if (!to_has_iface && !from_has_iface && from_is_any_unrestricted && is_exact_allow_to(to_part, p)) {
           print rnum "|ALLOW|any"
         }
       } else if (act == "DENY" || act == "REJECT") {
-        if (port_matches_spec(to_part, p)) {
+        if (!from_has_src_port_or_app && port_matches_spec(to_part, p)) {
           print rnum "|DENY|" (from_is_any ? "any" : from_tok)
         }
       }
@@ -1929,9 +1958,12 @@ ufw_has_blocking_rule() {
           }
         }
         allow_ok = (!has_iface && src_is_any && dst_is_any && src_port_spec == "" && src_app == "") ? 1 : 0
+        src_unrestricted = (src_port_spec == "" && src_app == "") ? 1 : 0
         src_out = src_is_any ? "any" : src
-        if (applies_v4) emit_fam("v4", act, allow_ok, port_hit, src_out)
-        if (applies_v6) emit_fam("v6", act, allow_ok, port_hit, src_out)
+        if (act == "allow" || src_unrestricted) {
+          if (applies_v4) emit_fam("v4", act, allow_ok, port_hit, src_out)
+          if (applies_v6) emit_fam("v6", act, allow_ok, port_hit, src_out)
+        }
       }
     ')"
 
@@ -2079,7 +2111,7 @@ for idx, (tmp, comment_txt) in enumerate(target_rules, 1):
         if not has_iface and dst_any and src_any and sport == "any" and sapp == "-" and (dport == "any" or dport == str(port)):
             sys.exit(1)
     elif action in ("deny", "reject"):
-        if port_matches(dport, port) and src_matches(cip, src):
+        if sport == "any" and sapp == "-" and port_matches(dport, port) and src_matches(cip, src):
             print(offset + idx)
             sys.exit(0)
 sys.exit(1)
@@ -2555,6 +2587,7 @@ cmd_ssh_port() {
       if [ "$af_val" != "inet6" ]; then
         if printf '%s\n' "$sshd_cfg_nv4" | awk '
           $1=="listenaddress" {
+            if ($2 ~ /^127\./ || $2 ~ /^\[?::1\]?:/) next
             cnt++
             if ($2 ~ /^\[/ || $2 ~ /^::/) v6++
           }
@@ -3999,9 +4032,9 @@ cmd_bbr() {
   local was_bbr_owned=0 created_bbr_bak=0 had_prev_bbr=0 bbr_mutated=0 bbr_prev_tmp=""
   [ -f "$BBR_OWNED" ] && was_bbr_owned=1
   if [ -f "$SYSCTL_BBR" ] || [ -L "$SYSCTL_BBR" ]; then
-    bbr_prev_tmp="$(mktemp)" || { cleanup_snapshot_if_idle; die "创建临时文件失败"; }
-    if ! cp -a "$SYSCTL_BBR" "$bbr_prev_tmp"; then
-      rm -f "$bbr_prev_tmp"
+    bbr_prev_tmp="$(mktemp -d)" || { cleanup_snapshot_if_idle; die "创建临时目录失败"; }
+    if ! cp -a "$SYSCTL_BBR" "${bbr_prev_tmp}/bbr.conf"; then
+      rm -rf "$bbr_prev_tmp"
       cleanup_snapshot_if_idle
       die "备份现有 ${SYSCTL_BBR} 失败，已中止"
     fi
@@ -4010,8 +4043,8 @@ cmd_bbr() {
 
   _rollback_bbr_attempt() {
     if [ "${bbr_mutated:-0}" -eq 1 ]; then
-      if [ "${had_prev_bbr:-0}" -eq 1 ] && [ -n "${bbr_prev_tmp:-}" ] && { [ -f "$bbr_prev_tmp" ] || [ -L "$bbr_prev_tmp" ]; }; then
-        restore_file_atomic "$bbr_prev_tmp" "$SYSCTL_BBR" 2>/dev/null || warn "还原 ${SYSCTL_BBR} 失败"
+      if [ "${had_prev_bbr:-0}" -eq 1 ] && [ -n "${bbr_prev_tmp:-}" ] && { [ -f "${bbr_prev_tmp}/bbr.conf" ] || [ -L "${bbr_prev_tmp}/bbr.conf" ]; }; then
+        restore_file_atomic "${bbr_prev_tmp}/bbr.conf" "$SYSCTL_BBR" 2>/dev/null || warn "还原 ${SYSCTL_BBR} 失败"
         sysctl -p "$SYSCTL_BBR" >/dev/null 2>&1 || true
       else
         rm -f "$SYSCTL_BBR"
@@ -4019,7 +4052,7 @@ cmd_bbr() {
       [ "${was_bbr_owned:-0}" -eq 0 ] && rm -f "$BBR_OWNED"
     fi
     [ "${created_bbr_bak:-0}" -eq 1 ] && rm -f "$SYSCTL_BBR_BACKUP"
-    [ -n "${bbr_prev_tmp:-}" ] && rm -f "$bbr_prev_tmp"
+    [ -n "${bbr_prev_tmp:-}" ] && rm -rf "$bbr_prev_tmp"
     cleanup_snapshot_if_idle
   }
   trap '_rollback_bbr_attempt; unset -f _rollback_bbr_attempt; trap - INT TERM; exit 130' INT
@@ -4057,7 +4090,7 @@ EOF
   fi
   trap - INT TERM
   unset -f _rollback_bbr_attempt
-  [ -n "$bbr_prev_tmp" ] && rm -f "$bbr_prev_tmp"
+  [ -n "$bbr_prev_tmp" ] && rm -rf "$bbr_prev_tmp"
   if [ "$(sysctl -n net.core.default_qdisc 2>/dev/null)" != "fq" ]; then
     warn "net.core.default_qdisc 未生效为 fq（可能缺少 sch_fq 模块），请检查内核模块"
   fi
@@ -4445,9 +4478,11 @@ write_apt_sources() {
       /etc/apt/sources.list|/etc/apt/sources.list.d/debian.sources|/etc/apt/sources.list.d/ubuntu.sources) continue ;;
       *)
         wr_tmp="$(mktemp "$(dirname "$extra_f")/.foxvps.XXXXXX")" || die "创建临时文件失败"
+        _MIRROR_STAGE_TMP="$wr_tmp"
         printf '# Disabled by Foxvps mirror (original backed up)\n' > "$wr_tmp"
         chmod 644 "$wr_tmp" 2>/dev/null || true
-        mv -f "$wr_tmp" "$extra_f" || { rm -f "$wr_tmp"; die "写入 ${extra_f} 失败"; }
+        mv -f "$wr_tmp" "$extra_f" || { rm -f "$wr_tmp"; _MIRROR_STAGE_TMP=""; die "写入 ${extra_f} 失败"; }
+        _MIRROR_STAGE_TMP=""
         ;;
     esac
   done < <(list_distro_apt_files)
@@ -4456,6 +4491,7 @@ write_apt_sources() {
     local preserved_stanzas=""
     preserved_stanzas="$(_extract_nondistro_deb822_stanzas "$target_deb822" "$os_id" "$codename")"
     wr_tmp="$(mktemp "$(dirname "$target_deb822")/.foxvps.XXXXXX")" || die "创建临时文件失败"
+    _MIRROR_STAGE_TMP="$wr_tmp"
     {
       printf '# Managed by Foxvps mirror (%s)\n' "$mirror_key"
       printf 'Types: deb\n'
@@ -4477,11 +4513,13 @@ write_apt_sources() {
       warn "检测到 ${target_deb822} 包含非发行版或已禁用源段，已原样保留；如为旧自定义镜像请手动清理"
     fi
     chmod 644 "$wr_tmp" 2>/dev/null || true
-    mv -f "$wr_tmp" "$target_deb822" || { rm -f "$wr_tmp"; die "写入 ${target_deb822} 失败"; }
+    mv -f "$wr_tmp" "$target_deb822" || { rm -f "$wr_tmp"; _MIRROR_STAGE_TMP=""; die "写入 ${target_deb822} 失败"; }
+    _MIRROR_STAGE_TMP=""
     if [ -f /etc/apt/sources.list ] && grep -qE '^[[:space:]]*deb(-src)?[[:space:]]' /etc/apt/sources.list 2>/dev/null; then
       # 逐行精准判断：仅注释发行版官方/镜像源行，原样保留任何第三方 deb 行
       local sl_tmp sl_line
       sl_tmp="$(mktemp "/etc/apt/.foxvps.XXXXXX")" || die "创建临时文件失败"
+      _MIRROR_STAGE_TMP="$sl_tmp"
       while IFS= read -r sl_line || [ -n "$sl_line" ]; do
         if [[ "$sl_line" =~ ^[[:space:]]*deb(-src)?[[:space:]] ]] && is_distro_apt_line "$sl_line" "$os_id" "$codename"; then
           printf '# [Foxvps mirror] %s\n' "$sl_line" >> "$sl_tmp"
@@ -4490,7 +4528,8 @@ write_apt_sources() {
         fi
       done < /etc/apt/sources.list
       chmod --reference=/etc/apt/sources.list "$sl_tmp" 2>/dev/null || chmod 644 "$sl_tmp" 2>/dev/null || true
-      mv -f "$sl_tmp" /etc/apt/sources.list || { rm -f "$sl_tmp"; die "更新 /etc/apt/sources.list 失败"; }
+      mv -f "$sl_tmp" /etc/apt/sources.list || { rm -f "$sl_tmp"; _MIRROR_STAGE_TMP=""; die "更新 /etc/apt/sources.list 失败"; }
+      _MIRROR_STAGE_TMP=""
     fi
   else
     local preserved="" sl_line
@@ -4502,6 +4541,7 @@ write_apt_sources() {
       done < /etc/apt/sources.list
     fi
     wr_tmp="$(mktemp "/etc/apt/.foxvps.XXXXXX")" || die "创建临时文件失败"
+    _MIRROR_STAGE_TMP="$wr_tmp"
     cat > "$wr_tmp" << EOF
 # Managed by Foxvps mirror (${mirror_key})
 deb ${main_uri} ${codename} ${comps}
@@ -4513,7 +4553,8 @@ EOF
       printf '\n# Preserved non-distro entries\n%s' "$preserved" >> "$wr_tmp"
     fi
     chmod 644 "$wr_tmp" 2>/dev/null || true
-    mv -f "$wr_tmp" /etc/apt/sources.list || { rm -f "$wr_tmp"; die "写入 /etc/apt/sources.list 失败"; }
+    mv -f "$wr_tmp" /etc/apt/sources.list || { rm -f "$wr_tmp"; _MIRROR_STAGE_TMP=""; die "写入 /etc/apt/sources.list 失败"; }
+    _MIRROR_STAGE_TMP=""
   fi
 }
 
@@ -4601,7 +4642,7 @@ cmd_mirror() {
   esac
   [ -n "$codename" ] || die "无法从 /etc/os-release 识别 VERSION_CODENAME"
 
-  local scheme="https" label tmp_prev was_owned=0 apt_mutated=0 mirror_committed=0 mirror_host_pat="" apt_err="" apt_ok=0
+  local scheme="https" label tmp_prev was_owned=0 apt_mutated=0 mirror_committed=0 mirror_host_pat="" apt_err="" apt_ok=0 _MIRROR_STAGE_TMP=""
   if [ "$use_http" -eq 1 ] || ! apt_https_ready; then
     scheme="http"
   fi
@@ -4623,6 +4664,7 @@ cmd_mirror() {
     die "备份当前软件源状态失败，未做任何修改"
   fi
   _mirror_cleanup_on_exit() {
+    [ -n "${_MIRROR_STAGE_TMP:-}" ] && rm -f "$_MIRROR_STAGE_TMP"
     if [ "${mirror_committed:-0}" -eq 0 ] && [ -n "${tmp_prev:-}" ] && [ -d "${tmp_prev:-}" ]; then
       if [ "${apt_mutated:-0}" -eq 1 ]; then
         restore_apt_from_dir "$tmp_prev" || true
@@ -4932,6 +4974,7 @@ cmd_rollback() {
                 if [ "$rb_af" != "inet6" ]; then
                   if printf '%s\n' "$rb_sshd_cfg" | awk '
                     $1=="listenaddress" {
+                      if ($2 ~ /^127\./ || $2 ~ /^\[?::1\]?:/) next
                       cnt++
                       if ($2 ~ /^\[/ || $2 ~ /^::/) v6++
                     }
