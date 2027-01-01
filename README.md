@@ -6,10 +6,10 @@
 
 ## 一键脚本
 
-本仓库提供自托管脚本 [foxvps.sh](foxvps.sh)，所有本机配置只调用系统自带工具，不依赖第三方脚本源。启动后会先自动检测系统、内存、硬盘、SSH 端口、密码登录状态和镜像源，把菜单精简为 7 项，选 `1. 一键初始化` 确认一次即可自动跑完。首次改动前会保存基线快照，支持 `rollback` 回滚。
+本仓库提供自托管脚本 [foxvps.sh](foxvps.sh)，所有本机配置只调用系统自带工具，不依赖第三方脚本源。启动后会先自动检测系统、内存、硬盘、SSH 端口、密码登录状态和镜像源，把菜单精简为 6 项，选 `1. 一键初始化` 确认一次即可自动跑完。首次改动前会保存基线快照，支持 `rollback` 回滚。
 
 ```bash
-# 打开 7 项交互菜单（首次以 root 运行自动安装全局命令 foxvps）
+# 打开 6 项交互菜单（首次以 root 运行自动安装全局命令 foxvps）
 bash <(curl -fsSL https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh)
 
 # 或者先下载查看内容再运行
@@ -24,7 +24,6 @@ bash ~/foxvps.sh
 foxvps auto       # 自动检测并一键初始化（只确认一次）
 foxvps detect     # 只读机器画像与自动建议
 foxvps mirror     # 可选：切换或还原系统 APT 软件源（阿里云/清华/中科大/腾讯/官方）
-foxvps tcp        # 自动检测网卡与内存并推导 TCP 参数（支持 --dry-run 预览）
 foxvps rollback   # 按快照回滚（默认保留 SSH 和 Swap）
 ```
 
