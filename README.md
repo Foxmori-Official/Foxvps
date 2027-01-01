@@ -1,4 +1,4 @@
-# Foxvps：2026 Linux VPS 配置教程
+# Foxvps：2027 Linux VPS 配置教程
 
 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS。
 默认用 `root` 执行以下命令；如果是普通用户，先运行 `sudo -i` 切换。
