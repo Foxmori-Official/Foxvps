@@ -2473,32 +2473,50 @@ _ufw_app_covers_port() {
   [ -n "$info_out" ] || return 0
   LC_ALL=C awk -v tp="$port" '
     function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
-    BEGIN { saw_ports = 0; hit = 0 }
-    {
-      l = tolower(trim($0))
-      if (l ~ /^ports:[[:space:]]*/) {
-        saw_ports = 1
-        sub(/^ports:[[:space:]]*/, "", l)
-        n = split(l, segs, "|")
-        for (i = 1; i <= n; i++) {
-          seg = trim(segs[i])
-          m = split(seg, parts, ",")
-          for (j = 1; j <= m; j++) {
-            tok = trim(parts[j])
-            if (tok == "" || tok ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) continue
-            sub(/\/tcp$/, "", tok)
-            if (tok ~ /^[0-9]+$/ && (tok + 0) == (tp + 0)) hit = 1
-            else if (tok ~ /^[0-9]+:[0-9]+$/) {
-              split(tok, rng, ":")
-              if ((rng[1] + 0) <= (tp + 0) && (tp + 0) <= (rng[2] + 0)) hit = 1
-            } else {
-              hit = 1
-            }
+    function parse_spec(s,    n, segs, i, seg, m, parts, j, tok, rng) {
+      gsub(/\|/, " ", s)
+      n = split(s, segs, /[[:space:]]+/)
+      for (i = 1; i <= n; i++) {
+        seg = trim(segs[i])
+        if (seg == "") continue
+        port_cnt++
+        if (seg ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) continue
+        sub(/\/tcp$/, "", seg)
+        m = split(seg, parts, ",")
+        for (j = 1; j <= m; j++) {
+          tok = trim(parts[j])
+          if (tok == "") continue
+          if (tok ~ /^[0-9]+$/) {
+            if ((tok + 0) == (tp + 0)) hit = 1
+          } else if (tok ~ /^[0-9]+:[0-9]+$/) {
+            split(tok, rng, ":")
+            if ((rng[1] + 0) <= (tp + 0) && (tp + 0) <= (rng[2] + 0)) hit = 1
+          } else {
+            hit = 1
           }
         }
       }
     }
-    END { if (!saw_ports) exit 0; exit !hit }
+    BEGIN { in_ports = 0; port_cnt = 0; hit = 0 }
+    {
+      raw = $0
+      l = tolower(trim(raw))
+      if (l ~ /^ports?:[[:space:]]*/) {
+        in_ports = 1
+        sub(/^ports?:[[:space:]]*/, "", l)
+        if (l != "") parse_spec(l)
+        next
+      }
+      if (in_ports) {
+        if (l == "") next
+        if (raw ~ /^[[:space:]]+/) {
+          parse_spec(l)
+          next
+        }
+        in_ports = 0
+      }
+    }
+    END { if (port_cnt == 0) exit 0; exit !hit }
   ' <<< "$info_out"
 }
 
@@ -3573,13 +3591,19 @@ cmd_ufw() {
   trap '_rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM; exit 130' INT
   trap '_rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM; exit 143' TERM
 
-  local p_need_v4=0 p_need_v6=0 p_scope="" p_rec_v4=0 p_rec_v6=0
+  local p_need_v4=0 p_need_v6=0 p_scope="" p_rec_v4=0 p_rec_v6=0 p_scoped_v4=0 p_scoped_v6=0
   for p in $ssh_ports; do
     if is_valid_port "$p"; then
-      p_need_v4=0; p_need_v6=0; p_scope=""; p_rec_v4=0; p_rec_v6=0
+      p_need_v4=0; p_need_v6=0; p_scope=""; p_rec_v4=0; p_rec_v6=0; p_scoped_v4=0; p_scoped_v6=0
+      ufw_has_scoped_allow "$p" v4 && p_scoped_v4=1
+      if ufw_ipv6_enabled; then
+        ufw_has_scoped_allow "$p" v6 && p_scoped_v6=1
+      fi
       if ! ufw_has_anywhere_allow "$p" v4 || ufw_has_blocking_rule "$p" v4; then
-        if ufw_has_scoped_allow "$p" v4; then
+        if [ "$p_scoped_v4" -eq 1 ]; then
           info "检测到 SSH 端口 ${p}/tcp（IPv4）已存在作用域放行规则，保留现有规则不自动扩宽"
+        elif [ "$p_scoped_v6" -eq 1 ] && ! ufw_has_blocking_rule "$p" v4; then
+          info "检测到 SSH 端口 ${p}/tcp（IPv6）已存在作用域放行规则，未自动开放 IPv4 0.0.0.0/0"
         else
           p_need_v4=1
           ufw_has_anywhere_allow "$p" v4 1 || p_rec_v4=1
@@ -3587,8 +3611,10 @@ cmd_ufw() {
       fi
       if ufw_ipv6_enabled; then
         if ! ufw_has_anywhere_allow "$p" v6 || ufw_has_blocking_rule "$p" v6; then
-          if ufw_has_scoped_allow "$p" v6; then
+          if [ "$p_scoped_v6" -eq 1 ]; then
             info "检测到 SSH 端口 ${p}/tcp（IPv6）已存在作用域放行规则，保留现有规则不自动扩宽"
+          elif [ "$p_scoped_v4" -eq 1 ] && ! ufw_has_blocking_rule "$p" v6; then
+            info "检测到 SSH 端口 ${p}/tcp（IPv4）已存在作用域放行规则，未自动开放 IPv6 ::/0"
           else
             p_need_v6=1
             ufw_has_anywhere_allow "$p" v6 1 || p_rec_v6=1
@@ -6658,10 +6684,16 @@ cmd_rollback() {
         if ufw_is_active && [ "$ufw_will_disable" -eq 0 ]; then
           for rb_p in $rb_ports; do
             is_valid_port "$rb_p" || continue
-            local rb_need_v4=0 rb_need_v6=0 rb_scope="" rb_rec_v4=0 rb_rec_v6=0
+            local rb_need_v4=0 rb_need_v6=0 rb_scope="" rb_rec_v4=0 rb_rec_v6=0 rb_scoped_v4=0 rb_scoped_v6=0
+            ufw_has_scoped_allow "$rb_p" v4 && rb_scoped_v4=1
+            if ufw_ipv6_enabled; then
+              ufw_has_scoped_allow "$rb_p" v6 && rb_scoped_v6=1
+            fi
             if ! ufw_has_anywhere_allow "$rb_p" v4 || ufw_has_blocking_rule "$rb_p" v4; then
-              if ufw_has_scoped_allow "$rb_p" v4; then
+              if [ "$rb_scoped_v4" -eq 1 ]; then
                 info "检测到 SSH 端口 ${rb_p}/tcp（IPv4）已存在作用域放行规则，保留现有规则不自动扩宽"
+              elif [ "$rb_scoped_v6" -eq 1 ] && ! ufw_has_blocking_rule "$rb_p" v4; then
+                info "检测到 SSH 端口 ${rb_p}/tcp（IPv6）已存在作用域放行规则，未自动开放 IPv4 0.0.0.0/0"
               else
                 rb_need_v4=1
                 if [[ "$pre_rb_ports" != *" ${rb_p} "* ]] && ! ufw_has_anywhere_allow "$rb_p" v4 1; then
@@ -6671,8 +6703,10 @@ cmd_rollback() {
             fi
             if ufw_ipv6_enabled; then
               if ! ufw_has_anywhere_allow "$rb_p" v6 || ufw_has_blocking_rule "$rb_p" v6; then
-                if ufw_has_scoped_allow "$rb_p" v6; then
+                if [ "$rb_scoped_v6" -eq 1 ]; then
                   info "检测到 SSH 端口 ${rb_p}/tcp（IPv6）已存在作用域放行规则，保留现有规则不自动扩宽"
+                elif [ "$rb_scoped_v4" -eq 1 ] && ! ufw_has_blocking_rule "$rb_p" v6; then
+                  info "检测到 SSH 端口 ${rb_p}/tcp（IPv4）已存在作用域放行规则，未自动开放 IPv6 ::/0"
                 else
                   rb_need_v6=1
                   if [[ "$pre_rb_ports" != *" ${rb_p} "* ]] && ! ufw_has_anywhere_allow "$rb_p" v6 1; then
