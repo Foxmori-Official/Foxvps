@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.0.1 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.0.2 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -10,7 +10,7 @@ set -uo pipefail
 umask 022
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
-VERSION="2.0.1"
+VERSION="2.0.2"
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
 INSTALL_BIN="/usr/local/bin/foxvps"
 
@@ -69,8 +69,21 @@ apt_update_once() {
     return 0
   fi
   info "刷新软件包清单..."
-  DEBIAN_FRONTEND=noninteractive apt-get update -qq || die "apt-get update 失败"
-  APT_UPDATED=1
+  local apt_err=""
+  if apt_err="$(DEBIAN_FRONTEND=noninteractive apt-get update -qq 2>&1)"; then
+    APT_UPDATED=1
+    return 0
+  fi
+  [ -n "$apt_err" ] && printf '%s\n' "$apt_err" >&2
+  if printf '%s\n' "$apt_err" | grep -qE 'Release file for .* (is expired|is not valid yet)'; then
+    warn "检测到镜像站 Release 文件有效期异常（常见于云商镜像站同步延迟或系统时间未对时）"
+    warn "保持 GPG 签名校验，跳过 Valid-Until 检查重试 apt-get update（后续建议换源或注释过期仓库）..."
+    DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Check-Valid-Until=false update -qq \
+      || die "apt-get update 仍然失败，请检查 /etc/apt/sources.list"
+    APT_UPDATED=1
+    return 0
+  fi
+  die "apt-get update 失败"
 }
 
 apt_install() {
