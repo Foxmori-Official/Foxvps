@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.15 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.16 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.15"
+VERSION="2.5.16"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -90,6 +90,171 @@ need_apt() {
   command -v apt-get >/dev/null 2>&1 || die "仅支持基于 Debian / Ubuntu（apt-get）的系统"
 }
 
+_apt_split_security_sources() {
+  local sec_dir="$1" nonsec_dir="$2" main_list="${3:-/etc/apt/sources.list}" parts_dir="${4:-/etc/apt/sources.list.d}"
+  command -v python3 >/dev/null 2>&1 || return 1
+  mkdir -p "$sec_dir" "$nonsec_dir" || return 1
+  python3 - "$sec_dir" "$nonsec_dir" "$main_list" "$parts_dir" << 'PY' 2>/dev/null
+import glob, os, re, sys
+
+sec_dir, nonsec_dir, main_list, parts_dir = sys.argv[1:5]
+SEC_RE = re.compile(r"(-security(?:/|$)|security\.(?:debian\.org|ubuntu\.com)(?:/|$))", re.I)
+DISABLED_RE = re.compile(r"^(no|false|off|disable|without|0)$", re.I)
+
+def is_sec_token(s):
+    return bool(SEC_RE.search(s))
+
+def mirrorfile_has_sec(uri):
+    if not uri.lower().startswith("mirror+file:"):
+        return is_sec_token(uri)
+    mf = uri[len("mirror+file:"):]
+    if not os.path.isfile(mf) or not os.access(mf, os.R_OK):
+        sys.exit(1)
+    with open(mf, "r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            tok = line.split()[0]
+            if is_sec_token(tok):
+                return True
+    return False
+
+sec_list_lines = []
+nonsec_list_lines = []
+wrote_any = False
+
+list_files = []
+if os.path.isfile(main_list):
+    list_files.append(main_list)
+if os.path.isdir(parts_dir):
+    list_files.extend(sorted(glob.glob(os.path.join(parts_dir, "*.list"))))
+
+for path in list_files:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+    except OSError:
+        sys.exit(1)
+    for raw in lines:
+        stripped = raw.split("#", 1)[0].strip()
+        if not stripped:
+            continue
+        m = re.match(r"^deb(?:-src)?\s+(.+)$", stripped, re.I)
+        if not m:
+            sys.exit(1)
+        rest = m.group(1)
+        if rest.startswith("["):
+            end_b = rest.find("]")
+            if end_b < 0:
+                sys.exit(1)
+            rest = rest[end_b + 1 :].strip()
+        toks = rest.split()
+        if len(toks) < 2:
+            sys.exit(1)
+        uri, suite = toks[0], toks[1]
+        if mirrorfile_has_sec(uri) or is_sec_token(suite):
+            sec_list_lines.append(raw if raw.endswith("\n") else raw + "\n")
+        else:
+            nonsec_list_lines.append(raw if raw.endswith("\n") else raw + "\n")
+
+if sec_list_lines:
+    with open(os.path.join(sec_dir, "sec.list"), "w", encoding="utf-8") as fh:
+        fh.writelines(sec_list_lines)
+    wrote_any = True
+if nonsec_list_lines:
+    with open(os.path.join(nonsec_dir, "nonsec.list"), "w", encoding="utf-8") as fh:
+        fh.writelines(nonsec_list_lines)
+    wrote_any = True
+
+src_files = sorted(glob.glob(os.path.join(parts_dir, "*.sources"))) if os.path.isdir(parts_dir) else []
+for idx, path in enumerate(src_files):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+    except OSError:
+        sys.exit(1)
+    stanzas = []
+    cur = []
+    for raw in lines:
+        if raw.strip() == "":
+            if cur:
+                stanzas.append(cur)
+                cur = []
+        else:
+            cur.append(raw)
+    if cur:
+        stanzas.append(cur)
+    sec_stanzas = []
+    nonsec_stanzas = []
+    for st in stanzas:
+        fields = []
+        for raw in st:
+            if raw.lstrip().startswith("#"):
+                fields.append((None, [raw]))
+            elif raw[:1] in (" ", "\t"):
+                if not fields or fields[-1][0] is None:
+                    sys.exit(1)
+                fields[-1][1].append(raw)
+            else:
+                m = re.match(r"^([A-Za-z][A-Za-z0-9-]*):(.*)$", raw.rstrip("\r\n"))
+                if not m:
+                    sys.exit(1)
+                fields.append((m.group(1).lower(), [raw]))
+        if not any(k is not None for k, _ in fields):
+            continue
+        def get_vals(name):
+            vals = []
+            for k, rlines in fields:
+                if k == name:
+                    first = rlines[0].split(":", 1)[1]
+                    vals.extend(first.split())
+                    for cl in rlines[1:]:
+                        vals.extend(cl.split())
+            return vals
+        en_vals = get_vals("enabled")
+        if any(DISABLED_RE.match(v) for v in en_vals):
+            continue
+        uris = get_vals("uris")
+        suites = get_vals("suites")
+        if not uris:
+            continue
+        if any(mirrorfile_has_sec(u) for u in uris):
+            sec_stanzas.append("".join(raw if raw.endswith("\n") else raw + "\n" for raw in st))
+            continue
+        sec_suites = [s for s in suites if is_sec_token(s)]
+        nonsec_suites = [s for s in suites if not is_sec_token(s)]
+        if sec_suites and nonsec_suites:
+            def rebuild(target_suites):
+                out = []
+                replaced = False
+                for k, rlines in fields:
+                    if k == "suites":
+                        if not replaced:
+                            out.append("Suites: " + " ".join(target_suites) + "\n")
+                            replaced = True
+                    else:
+                        out.extend(raw if raw.endswith("\n") else raw + "\n" for raw in rlines)
+                return "".join(out)
+            sec_stanzas.append(rebuild(sec_suites))
+            nonsec_stanzas.append(rebuild(nonsec_suites))
+        elif sec_suites:
+            sec_stanzas.append("".join(raw if raw.endswith("\n") else raw + "\n" for raw in st))
+        else:
+            nonsec_stanzas.append("".join(raw if raw.endswith("\n") else raw + "\n" for raw in st))
+    if sec_stanzas:
+        with open(os.path.join(sec_dir, f"{idx:03d}.sources"), "w", encoding="utf-8") as fh:
+            fh.write("\n".join(sec_stanzas))
+        wrote_any = True
+    if nonsec_stanzas:
+        with open(os.path.join(nonsec_dir, f"{idx:03d}.sources"), "w", encoding="utf-8") as fh:
+            fh.write("\n".join(nonsec_stanzas))
+        wrote_any = True
+
+sys.exit(0 if wrote_any else 1)
+PY
+}
+
 apt_update_once() {
   if [ "${APT_UPDATED:-0}" -eq 1 ]; then
     return 0
@@ -108,7 +273,7 @@ apt_update_once() {
     if LC_ALL=C awk '/^E:/ && $0 !~ /^E:[[:space:]]+Release file for (https?|mirror\+file):\/\/[^[:space:]]+ is (expired \(invalid since [^)]+\)|not valid yet \(invalid for another [^)]+\))\. Updates for this repository will not be applied\.$/ {bad=1} END{exit !bad}' <<< "$apt_err"; then
       die "apt-get update 失败"
     fi
-    if LC_ALL=C awk '/^E:[[:space:]]+Release file for (https?|mirror\+file):\/\/[^[:space:]]*((-security\/)|security\.(debian\.org|ubuntu\.com)\/)[^[:space:]]* is (expired \(invalid since |not valid yet \(invalid for another )/ {hit=1} END{exit !hit}' <<< "$apt_err"; then
+    if LC_ALL=C awk '{l=tolower($0); if (l ~ /^e:[[:space:]]+release file for (https?|mirror\+file):\/\/[^[:space:]]*((-security\/)|security\.(debian\.org|ubuntu\.com)\/)[^[:space:]]* is (expired \(invalid since |not valid yet \(invalid for another )/) hit=1} END{exit !hit}' <<< "$apt_err"; then
       die "检测到安全更新仓库 (-security) 的 Release 文件已过期或尚未生效，为防安全更新校验被放宽已拒绝继续（请核对系统时间 timedatectl set-ntp true 或运行 foxvps mirror 换源）"
     fi
     local -a retry_opts=()
@@ -117,12 +282,32 @@ apt_update_once() {
       retry_opts+=(-o Acquire::Max-FutureTime=86400)
     fi
     if [ "$err_has_exp" -eq 1 ]; then
-      warn "检测到非 security 仓库 Release 文件已过期（常见于镜像站同步延迟），将保持 GPG 校验并临时将最小有效窗口设为自 Release Date 起 10 天（Acquire::Min-ValidTime=864000；若仓库原 Valid-Until 已超过 10 天或过期过久仍会拒绝，建议尽快换源）"
+      warn "检测到非 security 仓库 Release 文件已过期（常见于镜像站同步延迟），将保持 GPG 校验并仅对非 security 源临时将最小有效窗口设为自 Release Date 起 10 天（Acquire::Min-ValidTime=864000；若仓库原 Valid-Until 已超过 10 天或过期过久仍会拒绝，建议尽快换源）"
       retry_opts+=(-o Acquire::Min-ValidTime=864000)
     fi
-    warn "保持 GPG 签名校验与有界时间戳窗口（Max-FutureTime=86400 / Min-ValidTime=864000）重试 apt-get update..."
-    LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get "${APT_NET_OPTS[@]}" -o APT::Update::Error-Mode=any "${retry_opts[@]}" update -qq 9>&- \
-      || die "apt-get update 仍然失败，请核对系统时间（timedatectl set-ntp true）与 /etc/apt/sources.list"
+    warn "将拆分 -security 与非 security 仓库：仅对非 security 源启用有界时间戳窗口（Max-FutureTime=86400 / Min-ValidTime=864000），-security 始终保持严格新鲜度校验..."
+    (
+      local tmp_apt_retry=""
+      trap 'rm -rf "${tmp_apt_retry:-}"' EXIT
+      trap 'rm -rf "${tmp_apt_retry:-}"; exit 130' INT
+      trap 'rm -rf "${tmp_apt_retry:-}"; exit 143' TERM
+      tmp_apt_retry="$(mktemp -d)" || exit 1
+      _apt_split_security_sources "${tmp_apt_retry}/sec.d" "${tmp_apt_retry}/nonsec.d" || exit 1
+      if [ -n "$(compgen -G "${tmp_apt_retry}/nonsec.d/*" 2>/dev/null || true)" ]; then
+        LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get "${APT_NET_OPTS[@]}" -o APT::Update::Error-Mode=any "${retry_opts[@]}" \
+          -o Dir::Etc::sourcelist=/dev/null \
+          -o Dir::Etc::sourceparts="${tmp_apt_retry}/nonsec.d" \
+          -o APT::Get::List-Cleanup=0 \
+          update -qq 9>&- || exit 1
+      fi
+      if [ -n "$(compgen -G "${tmp_apt_retry}/sec.d/*" 2>/dev/null || true)" ]; then
+        LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get "${APT_NET_OPTS[@]}" -o APT::Update::Error-Mode=any \
+          -o Dir::Etc::sourcelist=/dev/null \
+          -o Dir::Etc::sourceparts="${tmp_apt_retry}/sec.d" \
+          -o APT::Get::List-Cleanup=0 \
+          update -qq 9>&- || exit 1
+      fi
+    ) || die "apt-get update 仍然失败（可能缺少 python3 无法隔离 -security 源，或安全更新源校验未通过），请核对系统时间（timedatectl set-ntp true）或运行 foxvps mirror 换源"
     APT_UPDATED=1
     return 0
   fi
@@ -683,6 +868,57 @@ detect_ssh_ports() {
   [ -n "$ports" ] && echo "$ports" || echo "22"
 }
 
+_sshd_flatten_config() {
+  local file="$1" depth="${2:-0}" ssh_base="${3:-/etc/ssh}"
+  [ "$depth" -le 5 ] && [ -f "$file" ] && [ -r "$file" ] || return 0
+  local line rest pat m
+  local -a pats=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    if [[ "$line" =~ ^[[:space:]]*[Ii][Nn][Cc][Ll][Uu][Dd][Ee]([[:space:]]*=[[:space:]]*|[[:space:]]+)(.+)$ ]]; then
+      rest="${BASH_REMATCH[2]}"
+      read -r -a pats <<< "$rest"
+      for pat in "${pats[@]}"; do
+        [[ "$pat" == \#* ]] && break
+        pat="${pat#\"}"
+        pat="${pat%\"}"
+        pat="${pat#\'}"
+        pat="${pat%\'}"
+        [ -n "$pat" ] || continue
+        [[ "$pat" == /* ]] || pat="${ssh_base}/${pat}"
+        while IFS= read -r m; do
+          [ -f "$m" ] && _sshd_flatten_config "$m" "$(( depth + 1 ))" "$ssh_base"
+        done < <(compgen -G "$pat" 2>/dev/null | LC_ALL=C sort || true)
+      done
+    else
+      printf '%s\n' "$line"
+    fi
+  done < "$file"
+}
+
+_sshd_has_match_password_yes() {
+  local main_cfg="${1:-/etc/ssh/sshd_config}" dropin_dir="${2:-/etc/ssh/sshd_config.d}" ssh_base="${3:-/etc/ssh}"
+  local flat="" mf
+  if [ -f "$main_cfg" ]; then
+    flat="$(_sshd_flatten_config "$main_cfg" 0 "$ssh_base")"
+  elif [ -d "$dropin_dir" ]; then
+    for mf in "$dropin_dir"/*.conf; do
+      [ -f "$mf" ] && flat+="$(_sshd_flatten_config "$mf" 0 "$ssh_base")"$'\n'
+    done
+  fi
+  [ -n "$flat" ] || return 1
+  LC_ALL=C awk '
+    BEGIN { in_match = 0; hit = 0 }
+    {
+      line = tolower($0)
+      if (line ~ /^[[:space:]]*#/) next
+      if (line ~ /^[[:space:]]*match[[:space:]]+/) { in_match = 1; next }
+      if (in_match && line ~ /^[[:space:]]*(passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication)([[:space:]]*=[[:space:]]*|[[:space:]]+)"?yes"?([[:space:]]|#|$)/) hit = 1
+    }
+    END { exit !hit }
+  ' <<< "$flat"
+}
+
 ssh_password_auth_enabled() {
   local cfg cfg_ext pw kbd pw_ext kbd_ext
   cfg="$(sshd_dump_config)"
@@ -699,22 +935,8 @@ ssh_password_auth_enabled() {
           return 0
         fi
       fi
-      # 若存在 Match 段单独开启密码/键盘交互认证，仍保守视为密码登录可能开启（mawk 兼容：tolower + FNR==1）
-      local -a mfiles=()
-      local mf
-      [ -f /etc/ssh/sshd_config ] && mfiles+=(/etc/ssh/sshd_config)
-      for mf in /etc/ssh/sshd_config.d/*.conf; do [ -f "$mf" ] && mfiles+=("$mf"); done
-      if [ "${#mfiles[@]}" -gt 0 ] && LC_ALL=C awk '
-        BEGIN { in_match = 0; hit = 0 }
-        FNR == 1 { in_match = 0 }
-        {
-          line = tolower($0)
-          if (line ~ /^[[:space:]]*#/) next
-          if (line ~ /^[[:space:]]*match[[:space:]]+/) { in_match = 1; next }
-          if (in_match && line ~ /^[[:space:]]*(passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication)([[:space:]]*=[[:space:]]*|[[:space:]]+)"?yes"?([[:space:]]|#|$)/) hit = 1
-        }
-        END { exit !hit }
-      ' "${mfiles[@]}" 2>/dev/null; then
+      # 展开 Include 顺序后检查 Match 段是否单独开启密码/键盘交互认证（不跨文件重置 in_match）
+      if _sshd_has_match_password_yes; then
         return 0
       fi
       return 1
@@ -1633,8 +1855,8 @@ detect_apt_mirror_summary() {
   done < <(list_distro_apt_files)
   hosts="$(printf '%s\n' "$uris" \
     | LC_ALL=C grep -iE '^https?://[^/[:space:]]+(/pub|/mirror|/mirrors|/os)?/(debian|debian-security|ubuntu|ubuntu-ports)(/|$)' \
-    | grep -oE 'https?://[^/[:space:]]+' \
-    | sed -E 's|^https?://||' \
+    | LC_ALL=C grep -ioE 'https?://[^/[:space:]]+' \
+    | LC_ALL=C sed -E 's|^[Hh][Tt][Tt][Pp][Ss]?://||' \
     | sort -u \
     | paste -sd, - \
     | sed 's/,/, /g' || true)"
@@ -1649,8 +1871,8 @@ detect_apt_mirror_summary() {
     done
     hosts="$(printf '%s\n' "$uris" \
       | LC_ALL=C grep -iE '^https?://[^/[:space:]]+(/pub|/mirror|/mirrors|/os)?/(debian|debian-security|ubuntu|ubuntu-ports)(/|$)' \
-      | grep -oE 'https?://[^/[:space:]]+' \
-      | sed -E 's|^https?://||' \
+      | LC_ALL=C grep -ioE 'https?://[^/[:space:]]+' \
+      | LC_ALL=C sed -E 's|^[Hh][Tt][Tt][Pp][Ss]?://||' \
       | sort -u \
       | paste -sd, - \
       | sed 's/,/, /g' || true)"
@@ -2230,7 +2452,7 @@ try:
 except (ValueError, TypeError):
     sys.exit(2)
 hit = (addr.version == net.version and addr in net) or (raw_addr.version == net.version and raw_addr in net)
-if not hit and addr.version == 4 and net.version == 6 and net.prefixlen >= 96 and net.network_address.ipv4_mapped is not None:
+if not hit and addr.version == 4 and net.version == 6 and net.prefixlen > 0 and net.overlaps(ipaddress.IPv6Network("::ffff:0:0/96")):
     hit = (ipaddress.IPv6Address("::ffff:" + str(addr)) in net)
 sys.exit(0 if hit else 1)
 ' "$cip" "$rsrc" >/dev/null 2>&1 || rc=$?
@@ -2241,6 +2463,204 @@ sys.exit(0 if hit else 1)
     esac
   fi
   [[ "$rsrc" == */* ]] || [[ "$rsrc" == *:* ]]
+}
+
+_ufw_app_covers_port() {
+  local app_name="$1" port="$2" info_out=""
+  [ -n "$app_name" ] || return 0
+  command -v ufw >/dev/null 2>&1 || return 0
+  info_out="$(LC_ALL=C ufw app info "$app_name" 2>/dev/null)" || return 0
+  [ -n "$info_out" ] || return 0
+  LC_ALL=C awk -v tp="$port" '
+    function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+    BEGIN { saw_ports = 0; hit = 0 }
+    {
+      l = tolower(trim($0))
+      if (l ~ /^ports:[[:space:]]*/) {
+        saw_ports = 1
+        sub(/^ports:[[:space:]]*/, "", l)
+        n = split(l, segs, "|")
+        for (i = 1; i <= n; i++) {
+          seg = trim(segs[i])
+          m = split(seg, parts, ",")
+          for (j = 1; j <= m; j++) {
+            tok = trim(parts[j])
+            if (tok == "" || tok ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) continue
+            sub(/\/tcp$/, "", tok)
+            if (tok ~ /^[0-9]+$/ && (tok + 0) == (tp + 0)) hit = 1
+            else if (tok ~ /^[0-9]+:[0-9]+$/) {
+              split(tok, rng, ":")
+              if ((rng[1] + 0) <= (tp + 0) && (tp + 0) <= (rng[2] + 0)) hit = 1
+            } else {
+              hit = 1
+            }
+          }
+        }
+      }
+    }
+    END { if (!saw_ports) exit 0; exit !hit }
+  ' <<< "$info_out"
+}
+
+ufw_has_scoped_allow() {
+  local port="$1" family="${2:-v4}"
+  if ufw_is_active; then
+    LC_ALL=C ufw status numbered 2>/dev/null | LC_ALL=C awk -v p="$port" -v fam="$family" '
+      function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+      function is_port_spec(s,    n, arr, k) {
+        sub(/\/tcp$/, "", s)
+        if (s == "") return 0
+        n = split(s, arr, ",")
+        for (k = 1; k <= n; k++) if (arr[k] !~ /^[0-9]+(:[0-9]+)?$/) return 0
+        return 1
+      }
+      function is_ip_cidr(s) {
+        s = tolower(trim(s))
+        if (s == "0.0.0.0/0" || s == "::/0" || s == "anywhere" || s == "any") return 0
+        if (s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) return 1
+        if (s ~ /:/ && !is_port_spec(s)) return 1
+        return 0
+      }
+      function port_matches_spec(to_s, tp,    tl, n, dt, spec, k, parts, rng) {
+        tl = tolower(trim(to_s))
+        if (tl == "" || tl == "anywhere" || tl == "any") return 1
+        if (tp == 22 && (tl == "ssh" || tl == "openssh")) return 1
+        n = split(tl, dt, /[[:space:]]+/)
+        spec = (n >= 2) ? dt[n] : dt[1]
+        if (spec == "anywhere" || spec == "any") return 1
+        if (spec ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 0
+        if (spec ~ /\./ || (spec ~ /:/ && !is_port_spec(spec))) { if (n == 1) return 1 }
+        sub(/\/tcp$/, "", spec)
+        if (spec == "" || spec == "anywhere" || spec == "any") return 1
+        if (tp == 22 && (spec == "ssh" || spec == "openssh")) return 1
+        n = split(spec, parts, ",")
+        for (k = 1; k <= n; k++) {
+          if (parts[k] ~ /^[0-9]+$/ && (parts[k] + 0) == (tp + 0)) return 1
+          if (tp == 22 && parts[k] == "ssh") return 1
+          if (parts[k] ~ /^[0-9]+:[0-9]+$/) {
+            split(parts[k], rng, ":")
+            if ((rng[1] + 0) <= (tp + 0) && (tp + 0) <= (rng[2] + 0)) return 1
+          }
+        }
+        return 0
+      }
+      function is_unrestricted_allow_to(to_s, tp,    tl) {
+        tl = tolower(trim(to_s))
+        if (tl == "anywhere" || tl == "anywhere/tcp") return 1
+        if (tl ~ /[[:space:]]/) return 0
+        if (tl ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 0
+        if (tl ~ /\./ || (tl ~ /:/ && !is_port_spec(tl))) return 0
+        return port_matches_spec(tl, tp)
+      }
+      {
+        if (!match($0, /^\[[[:space:]]*[0-9]+\]/)) next
+        line = substr($0, RLENGTH + 1)
+        sub(/[[:space:]]*#.*$/, "", line)
+        line = trim(line)
+        if (line == "") next
+        rfam = (line ~ /\(v6\)/) ? "v6" : "v4"
+        if (rfam != fam) next
+        if (!match(line, /[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+/)) next
+        to_part = substr(line, 1, RSTART - 1)
+        act_str = trim(substr(line, RSTART, RLENGTH))
+        from_part = substr(line, RSTART + RLENGTH)
+        if (act_str ~ /(OUT|FWD)$/) next
+        act = act_str; sub(/[[:space:]].*$/, "", act)
+        to_has_iface = (to_part ~ /[[:space:]]+on[[:space:]]+/) ? 1 : 0
+        from_has_iface = (from_part ~ /[[:space:]]+on[[:space:]]+/) ? 1 : 0
+        gsub(/\(v6\)/, "", to_part); sub(/[[:space:]]+on[[:space:]]+[^[:space:]]+/, "", to_part); to_part = trim(to_part)
+        gsub(/\(v6\)/, "", from_part); sub(/[[:space:]]+on[[:space:]]+[^[:space:]]+/, "", from_part); gsub(/\((log|log-all)\)/, "", from_part); from_part = trim(from_part)
+        from_full_l = tolower(from_part)
+        if (from_full_l ~ /\/(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) next
+        from_is_any_unrestricted = (from_full_l == "anywhere" || from_full_l == "anywhere/tcp" || from_full_l == "0.0.0.0/0" || from_full_l == "::/0")
+        n_dt = split(to_part, dt_arr, /[[:space:]]+/)
+        to_has_dst_ip = (n_dt >= 1 && is_ip_cidr(dt_arr[1])) ? 1 : 0
+        if (!port_matches_spec(to_part, p)) next
+        if (act == "DENY" || act == "REJECT") exit 1
+        if (act == "ALLOW" || act == "LIMIT") {
+          if (to_has_iface || from_has_iface || to_has_dst_ip || !from_is_any_unrestricted || !is_unrestricted_allow_to(to_part, p)) exit 0
+          exit 1
+        }
+      }
+      END { exit 1 }
+    '
+    return $?
+  fi
+  LC_ALL=C ufw show added 2>/dev/null | LC_ALL=C awk -v p="$port" -v fam="$family" '
+    function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+    function is_v4_addr(s) { return (s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) }
+    function is_v6_addr(s) { return (s ~ /:/ && s !~ /^[0-9]+:[0-9]+(\/(tcp|udp))?$/) }
+    function port_matches_spec(sp, tp,    n, parts, k, rng) {
+      sp = tolower(trim(sp))
+      if (sp == "" || sp == "any" || sp == "anywhere") return 1
+      if (sp ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 0
+      sub(/\/tcp$/, "", sp)
+      if (sp == "" || sp == "any" || sp == "anywhere") return 1
+      if (tp == 22 && (sp == "ssh" || sp == "openssh")) return 1
+      n = split(sp, parts, ",")
+      for (k = 1; k <= n; k++) {
+        if (parts[k] ~ /^[0-9]+$/ && (parts[k] + 0) == (tp + 0)) return 1
+        if (tp == 22 && parts[k] == "ssh") return 1
+        if (parts[k] ~ /^[0-9]+:[0-9]+$/) {
+          split(parts[k], rng, ":")
+          if ((rng[1] + 0) <= (tp + 0) && (tp + 0) <= (rng[2] + 0)) return 1
+        }
+      }
+      return 0
+    }
+    {
+      line = tolower($0)
+      sub(/[[:space:]]+comment[[:space:]]+.*$/, "", line)
+      sub(/[[:space:]]*#.*$/, "", line)
+      line = trim(line)
+      if (line !~ /^ufw[[:space:]]+(allow|limit|deny|reject)[[:space:]]+/) next
+      n = split(line, t, /[[:space:]]+/)
+      act = t[2]
+      src = ""; dst = ""; proto = ""; port_spec = ""; app_name = ""
+      src_port_spec = ""; src_app = ""; sec = ""
+      has_iface = 0; skip_rule = 0; port_tok_cnt = 0; free_tok = ""
+      i = 3
+      while (i <= n) {
+        w = t[i]
+        if (w == "out" || w == "route") { skip_rule = 1; break }
+        if (w == "in" || w == "log" || w == "log-all") { i++; continue }
+        if (w == "on") { has_iface = 1; i += 2; continue }
+        if (w == "proto") { proto = (i + 1 <= n ? t[i + 1] : ""); i += 2; continue }
+        if (w == "from") { sec = "from"; src = (i + 1 <= n ? t[i + 1] : ""); i += 2; continue }
+        if (w == "to") { sec = "to"; dst = (i + 1 <= n ? t[i + 1] : ""); i += 2; continue }
+        if (w == "port") {
+          if (sec == "from") src_port_spec = (i + 1 <= n ? t[i + 1] : "")
+          else { port_spec = (i + 1 <= n ? t[i + 1] : ""); port_tok_cnt++ }
+          i += 2; continue
+        }
+        if (w == "app") {
+          if (sec == "from") src_app = (i + 1 <= n ? t[i + 1] : "")
+          else { app_name = (i + 1 <= n ? t[i + 1] : ""); port_tok_cnt++ }
+          i += 2; continue
+        }
+        free_tok = (free_tok == "" ? w : free_tok " " w); port_tok_cnt++; i++
+      }
+      if (skip_rule) next
+      if (proto != "" && proto != "tcp" && proto != "any") next
+      applies_v4 = 1; applies_v6 = 1
+      if (is_v4_addr(src) || is_v4_addr(dst)) applies_v6 = 0
+      if (is_v6_addr(src) || is_v6_addr(dst)) applies_v4 = 0
+      if (fam == "v4" && !applies_v4) next
+      if (fam == "v6" && !applies_v6) next
+      port_hit = 0
+      if (port_spec != "") port_hit = port_matches_spec(port_spec, p)
+      else if (app_name != "") { gsub(/['\''"]/, "", app_name); port_hit = (p == 22 && (app_name == "openssh" || app_name == "ssh")) ? 1 : 0 }
+      else if (port_tok_cnt == 0) port_hit = 1
+      else { clean_ft = free_tok; gsub(/['\''"]/, "", clean_ft); port_hit = (clean_ft == "openssh" || clean_ft == "ssh") ? ((p == 22) ? 1 : 0) : port_matches_spec(clean_ft, p) }
+      if (!port_hit) next
+      if (act == "deny" || act == "reject") exit 1
+      src_is_any = (src == "" || src == "any" || src == "anywhere" || src == "0.0.0.0/0" || src == "::/0")
+      dst_is_any = (dst == "" || dst == "any" || dst == "anywhere" || dst == "0.0.0.0/0" || dst == "::/0")
+      if (has_iface || !src_is_any || !dst_is_any || src_port_spec != "" || src_app != "") exit 0
+      exit 1
+    }
+    END { exit 1 }
+  '
 }
 
 _ufw_first_blocking_num() {
@@ -2260,6 +2680,13 @@ _ufw_first_blocking_num() {
         if (arr[k] !~ /^[0-9]+(:[0-9]+)?$/) return 0
       }
       return 1
+    }
+    function is_ip_cidr(s) {
+      s = tolower(trim(s))
+      if (s == "0.0.0.0/0" || s == "::/0" || s == "anywhere" || s == "any") return 0
+      if (s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) return 1
+      if (s ~ /:/ && !is_port_spec(s)) return 1
+      return 0
     }
     function port_matches_spec(to_s, tp,    tl, n, dt, spec, k, parts, rng) {
       tl = tolower(trim(to_s))
@@ -2351,19 +2778,47 @@ _ufw_first_blocking_num() {
       } else if (!from_is_any && from_l !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/ && from_l !~ /:/) {
         from_has_src_port_or_app = 1
       }
+      n_to = split(to_part, to_dt, /[[:space:]]+/)
+      to_has_dst_ip = (n_to >= 1 && is_ip_cidr(to_dt[1])) ? 1 : 0
+      ps_orig = to_part
+      if (to_has_dst_ip) {
+        if (n_to >= 2) {
+          ps_orig = to_part
+          sub(/^[^[:space:]]+[[:space:]]+/, "", ps_orig)
+          ps_orig = trim(ps_orig)
+        } else {
+          ps_orig = ""
+        }
+      }
+      ps_l = tolower(ps_orig)
+      is_unknown_app = 0
+      if (ps_l != "" && ps_l != "anywhere" && ps_l != "any" && ps_l != "anywhere/tcp" \
+        && ps_l !~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/ \
+        && !is_port_spec(ps_l) \
+        && ps_l != "ssh" && ps_l != "openssh" && ps_l != "ssh/tcp" && ps_l != "openssh/tcp") {
+        is_unknown_app = 1
+      }
       if (act == "ALLOW") {
         if (!to_has_iface && !from_has_iface && from_is_any_unrestricted && is_unrestricted_allow_to(to_part, p)) {
           print rnum "|ALLOW|any"
+        } else if (port_matches_spec(to_part, p)) {
+          print rnum "|ALLOW_SCOPED|" (from_is_any ? "any" : from_tok)
         }
       } else if (act == "LIMIT") {
         if (!to_has_iface && !from_has_iface && from_is_any_unrestricted && is_unrestricted_allow_to(to_part, p)) {
           print rnum "|LIMIT_ANY|any"
         } else if (port_matches_spec(to_part, p)) {
           print rnum "|LIMIT_RESTRICTED|" (from_is_any ? "any" : from_tok)
+        } else if (is_unknown_app) {
+          print rnum "|APP_UNRESOLVED|" ps_orig
         }
       } else if (act == "DENY" || act == "REJECT") {
-        if (port_matches_spec(to_part, p)) {
-          if (from_has_src_port_or_app) {
+        if (is_unknown_app) {
+          print rnum "|APP_UNRESOLVED|" ps_orig
+        } else if (port_matches_spec(to_part, p)) {
+          if (to_has_iface || from_has_iface || to_has_dst_ip) {
+            print rnum "|DENY_TARGET_SCOPED|" (from_is_any ? "any" : from_tok)
+          } else if (from_has_src_port_or_app) {
             print rnum "|DENY_SCOPED|" (from_is_any ? "any" : from_tok)
           } else if (is_f2b_comment && is_single_host_src(from_l)) {
             print rnum "|F2B|" from_tok
@@ -2375,7 +2830,7 @@ _ufw_first_blocking_num() {
     }
   ')"
   [ -n "$events" ] || return 1
-  local blk_num="" seen_allow=0 unsafe_after_blk=0
+  local blk_num="" seen_allow=0 seen_scoped_allow="" unsafe_after_blk=0
   while IFS='|' read -r rnum ract rsrc; do
     [ -n "$rnum" ] || continue
     if [ "$ract" = "F2B" ]; then
@@ -2392,6 +2847,12 @@ _ufw_first_blocking_num() {
         return 1
       fi
       break
+    elif [ "$ract" = "ALLOW_SCOPED" ]; then
+      if [ -z "$blk_num" ]; then
+        [ -z "$seen_scoped_allow" ] && seen_scoped_allow="$rnum"
+      else
+        unsafe_after_blk=1
+      fi
     elif [ "$ract" = "LIMIT_ANY" ]; then
       if [ -z "$blk_num" ]; then
         seen_allow=1
@@ -2401,6 +2862,20 @@ _ufw_first_blocking_num() {
     elif [ "$ract" = "LIMIT_RESTRICTED" ] || [ "$ract" = "DENY_SCOPED" ]; then
       if [ -n "$blk_num" ]; then
         unsafe_after_blk=1
+      fi
+    elif [ "$ract" = "DENY_TARGET_SCOPED" ]; then
+      if [ "$match_any_src" -eq 0 ]; then
+        if [ -z "$blk_num" ]; then
+          printf 'UNSAFE_SCOPED:%s\n' "$rnum"
+          return 2
+        fi
+        unsafe_after_blk=1
+      fi
+    elif [ "$ract" = "APP_UNRESOLVED" ]; then
+      if [ "$match_any_src" -eq 0 ] && [ -n "$blk_num" ]; then
+        if _ufw_app_covers_port "$rsrc" "$port"; then
+          unsafe_after_blk=1
+        fi
       fi
     elif [ "$ract" = "DENY" ]; then
       if [ "$match_any_src" -eq 1 ]; then
@@ -2415,6 +2890,9 @@ _ufw_first_blocking_num() {
               printf 'SELF_DENY:%s\n' "$rnum"
               return 3
             fi
+          elif [ -n "$seen_scoped_allow" ]; then
+            printf 'UNSAFE_SCOPED_ALLOW:%s\n' "$seen_scoped_allow"
+            return 2
           else
             blk_num="$rnum"
           fi
@@ -2699,7 +3177,7 @@ def src_matches(client_ip, rsrc):
     except (ValueError, TypeError):
         return True
     hit = (addr.version == net.version and addr in net) or (raw_addr.version == net.version and raw_addr in net)
-    if not hit and addr.version == 4 and net.version == 6 and net.prefixlen >= 96 and net.network_address.ipv4_mapped is not None:
+    if not hit and addr.version == 4 and net.version == 6 and net.prefixlen > 0 and net.overlaps(ipaddress.IPv6Network("::ffff:0:0/96")):
         hit = (ipaddress.IPv6Address("::ffff:" + str(addr)) in net)
     return hit
 
@@ -2722,6 +3200,7 @@ def is_single_host_src(rsrc):
         return False
 
 blk_idx = None
+seen_scoped_allow = None
 unsafe_after_blk = False
 for idx, (tmp, comment_txt) in enumerate(target_rules, 1):
     action_raw = tmp[0].lower()
@@ -2750,17 +3229,31 @@ for idx, (tmp, comment_txt) in enumerate(target_rules, 1):
             if blk_idx is None:
                 sys.exit(1)
             break
+        elif port_matches(dport, port):
+            if blk_idx is None:
+                if seen_scoped_allow is None:
+                    seen_scoped_allow = offset + idx
+            else:
+                unsafe_after_blk = True
     elif action == "limit":
         if not has_iface and dst_any and src_is_any and sport == "any" and sapp == "-" and port_matches(dport, port):
             if blk_idx is None:
                 sys.exit(1)
             unsafe_after_blk = True
         elif port_matches(dport, port):
-            if blk_idx is not None:
+            if blk_idx is None:
+                if seen_scoped_allow is None:
+                    seen_scoped_allow = offset + idx
+            else:
                 unsafe_after_blk = True
     elif action in ("deny", "reject"):
         if port_matches(dport, port):
-            if sport != "any" or sapp != "-":
+            if has_iface or not dst_any:
+                if blk_idx is None:
+                    print(f"UNSAFE_SCOPED:{offset + idx}")
+                    sys.exit(2)
+                unsafe_after_blk = True
+            elif sport != "any" or sapp != "-":
                 if blk_idx is not None:
                     unsafe_after_blk = True
             elif is_f2b_ban:
@@ -2777,6 +3270,9 @@ for idx, (tmp, comment_txt) in enumerate(target_rules, 1):
                     unsafe_after_blk = True
             else:
                 if blk_idx is None:
+                    if seen_scoped_allow is not None:
+                        print(f"UNSAFE_SCOPED_ALLOW:{seen_scoped_allow}")
+                        sys.exit(2)
                     blk_idx = offset + idx
 if blk_idx is not None:
     if unsafe_after_blk:
@@ -2794,7 +3290,13 @@ _ufw_insert_or_update_allow() {
   if ufw_is_active; then
     blk="$(_ufw_first_blocking_num "$port" "$fam")" || blk_rc=$?
     if [ "$blk_rc" -eq 2 ]; then
-      warn "检测到 UFW 规则 [#${blk#UNSAFE_PRECEDING:}] 阻挡 ${port}/tcp（${fam}）且其下方存在 Fail2ban 封禁、来源限制拒绝或 LIMIT 限速规则；直接前置放行 ${src_cidr} 会绕过既有规则，已中止操作（请先删除或调整规则 #${blk#UNSAFE_PRECEDING:} 后重试）"
+      if [[ "$blk" == UNSAFE_SCOPED:* ]]; then
+        warn "检测到 UFW 规则 [#${blk#UNSAFE_SCOPED:}] 含网卡（on <iface>）或目标 IP 限制并拒绝 ${port}/tcp（${fam}）；直接前置放行 ${src_cidr} 会绕过该作用域限制，已中止操作（请手动核对 ufw status numbered）"
+      elif [[ "$blk" == UNSAFE_SCOPED_ALLOW:* ]]; then
+        warn "检测到 UFW 规则 [#${blk#UNSAFE_SCOPED_ALLOW:}] 已存在带来源/网卡/目标 IP 限制的 ${port}/tcp（${fam}）放行规则；已拒绝自动扩宽为 ${src_cidr}，请手动确认"
+      else
+        warn "检测到 UFW 规则 [#${blk#UNSAFE_PRECEDING:}] 阻挡 ${port}/tcp（${fam}）且其下方存在 Fail2ban 封禁、来源/网卡/目标限制拒绝、应用规则或 LIMIT 限速规则；直接前置放行 ${src_cidr} 会绕过既有规则，已中止操作（请先删除或调整规则 #${blk#UNSAFE_PRECEDING:} 后重试）"
+      fi
       return 1
     elif [ "$blk_rc" -eq 3 ]; then
       if [[ "$blk" == SELF_DENY:* ]]; then
@@ -2824,7 +3326,13 @@ _ufw_insert_or_update_allow() {
 
   blk_rc=0; blk="$(_ufw_inactive_first_blocking_num "$port" "$fam")" || blk_rc=$?
   if [ "$blk_rc" -eq 2 ]; then
-    warn "检测到 UFW 离线规则 [#${blk#UNSAFE_PRECEDING:}] 阻挡 ${port}/tcp（${fam}）且其下方存在 Fail2ban 封禁、来源限制拒绝或 LIMIT 限速规则；直接前置放行 ${src_cidr} 会绕过既有规则，已中止操作（请先删除或调整该规则后重试）"
+    if [[ "$blk" == UNSAFE_SCOPED:* ]]; then
+      warn "检测到 UFW 离线规则 [#${blk#UNSAFE_SCOPED:}] 含网卡（on <iface>）或目标 IP 限制并拒绝 ${port}/tcp（${fam}）；直接前置放行 ${src_cidr} 会绕过该作用域限制，已中止操作（请手动核对规则）"
+    elif [[ "$blk" == UNSAFE_SCOPED_ALLOW:* ]]; then
+      warn "检测到 UFW 离线规则 [#${blk#UNSAFE_SCOPED_ALLOW:}] 已存在带来源/网卡/目标 IP 限制的 ${port}/tcp（${fam}）放行规则；已拒绝自动扩宽为 ${src_cidr}，请手动确认"
+    else
+      warn "检测到 UFW 离线规则 [#${blk#UNSAFE_PRECEDING:}] 阻挡 ${port}/tcp（${fam}）且其下方存在 Fail2ban 封禁、来源/网卡/目标限制拒绝或 LIMIT 限速规则；直接前置放行 ${src_cidr} 会绕过既有规则，已中止操作（请先删除或调整该规则后重试）"
+    fi
     return 1
   elif [ "$blk_rc" -eq 3 ]; then
     if [[ "$blk" == SELF_DENY:* ]]; then
@@ -2862,29 +3370,32 @@ _ufw_insert_or_update_allow() {
       sub(/^[[:space:]]+/, "", line)
       sub(/[[:space:]]+$/, "", line)
       if (line ~ /^ufw[[:space:]]+(route[[:space:]]+)?limit[[:space:]]/) { hit = 1; exit 0 }
-      if (line ~ /^ufw[[:space:]]+(route[[:space:]]+)?(deny|reject)[[:space:]]/) {
+      if (line ~ /^ufw[[:space:]]+(route[[:space:]]+)?(allow|deny|reject)[[:space:]]/) {
         n = split(line, t, /[[:space:]]+/)
         i = 3
         if (t[2] == "route") i = 4
-        sec = ""; src = ""; src_restricted = 0
+        sec = ""; src = ""; dst = ""; has_iface = 0; src_restricted = 0
         while (i <= n) {
           w = t[i]
+          if (w == "on") { has_iface = 1; i += 2; continue }
           if (w == "from") { sec = "from"; src = (i + 1 <= n ? t[i + 1] : ""); i += 2; continue }
-          if (w == "to") { sec = "to"; i += 2; continue }
+          if (w == "to") { sec = "to"; dst = (i + 1 <= n ? t[i + 1] : ""); i += 2; continue }
           if (w == "port" || w == "app") {
             if (sec == "from") src_restricted = 1
             i += 2; continue
           }
           i++
         }
-        if (src_restricted || (src != "" && src != "any" && src != "anywhere" && src != "0.0.0.0/0" && src != "::/0")) {
+        src_non_any = (src != "" && src != "any" && src != "anywhere" && src != "0.0.0.0/0" && src != "::/0") ? 1 : 0
+        dst_non_any = (dst != "" && dst != "any" && dst != "anywhere" && dst != "0.0.0.0/0" && dst != "::/0") ? 1 : 0
+        if (has_iface || src_restricted || src_non_any || dst_non_any) {
           hit = 1; exit 0
         }
       }
     }
     END { exit !hit }
   '; then
-    warn "未能解析 UFW 离线规则编号，且检测到既有 Fail2ban 封禁、来源限制拒绝或 LIMIT 限速规则；为防 prepend 置顶放行绕过既有规则，已中止操作（请检查 ufw show added 或手动放行后重试）"
+    warn "未能解析 UFW 离线规则编号，且检测到既有 Fail2ban 封禁、来源/网卡/目标限制规则、作用域放行或 LIMIT 限速规则；为防 prepend 置顶放行绕过或扩宽既有规则，已中止操作（请检查 ufw show added 或手动放行后重试）"
     return 1
   fi
 
@@ -2999,72 +3510,157 @@ cmd_ufw() {
   require_confirm "将先放行 SSH 端口 (${ssh_ports}) 再启用 UFW，是否继续？" y "$yes"
   take_snapshot
 
-  local p_need_v4=0 p_need_v6=0 ufw_added_v4="" ufw_added_v6="" cp_u seen_u=" " cp_v4 cp_v6
+  local ufw_stage_tmp="" orig_def_in="" orig_def_out="" default_mutated=0
+  local ufw_added_v4="" ufw_added_v6="" ufw_added_custom=""
+  local -a ufw_stage_targets=(/etc/ufw/user.rules /etc/ufw/user6.rules /etc/default/ufw /etc/ufw/ufw.conf)
+  if [ "$was_active" -eq 0 ]; then
+    ufw_stage_tmp="$(mktemp -d)" || { cleanup_snapshot_if_idle; die "创建 UFW 回滚临时目录失败"; }
+    local st_f st_k
+    for st_f in "${ufw_stage_targets[@]}"; do
+      st_k="${st_f//\//_}"
+      if [ -f "$st_f" ] || [ -L "$st_f" ]; then
+        cp -a "$st_f" "${ufw_stage_tmp}/${st_k}" || { rm -rf "$ufw_stage_tmp"; cleanup_snapshot_if_idle; die "暂存 ${st_f} 失败，已中止"; }
+      else
+        : > "${ufw_stage_tmp}/${st_k}.absent"
+      fi
+    done
+  else
+    local def_line=""
+    def_line="$(LC_ALL=C ufw status verbose 2>/dev/null | LC_ALL=C awk '/^Default:/{print; exit}' || true)"
+    if [[ "$def_line" =~ ([a-z]+)[[:space:]]+\(incoming\) ]]; then orig_def_in="${BASH_REMATCH[1]}"; fi
+    if [[ "$def_line" =~ ([a-z]+)[[:space:]]+\(outgoing\) ]]; then orig_def_out="${BASH_REMATCH[1]}"; fi
+  fi
+
+  _rollback_cmd_ufw_attempt() {
+    if [ "$was_active" -eq 0 ] && [ -n "${ufw_stage_tmp:-}" ] && [ -d "${ufw_stage_tmp:-}" ]; then
+      local _st_f _st_k
+      for _st_f in "${ufw_stage_targets[@]}"; do
+        _st_k="${_st_f//\//_}"
+        if [ -f "${ufw_stage_tmp}/${_st_k}" ] || [ -L "${ufw_stage_tmp}/${_st_k}" ]; then
+          restore_file_atomic "${ufw_stage_tmp}/${_st_k}" "$_st_f" 2>/dev/null || warn "还原 ${_st_f} 失败"
+        elif [ -f "${ufw_stage_tmp}/${_st_k}.absent" ]; then
+          rm -f "$_st_f" 2>/dev/null || true
+        fi
+      done
+    else
+      local _cp_u _seen_u=" " _cp_v4 _cp_v6 _cust
+      for _cp_u in $ufw_added_v4 $ufw_added_v6; do
+        is_valid_port "$_cp_u" || continue
+        [[ "$_seen_u" == *" ${_cp_u} "* ]] && continue
+        _seen_u+="${_cp_u} "
+        _cp_v4=0; _cp_v6=0
+        [[ " ${ufw_added_v4} " == *" ${_cp_u} "* ]] && _cp_v4=1
+        [[ " ${ufw_added_v6} " == *" ${_cp_u} "* ]] && _cp_v6=1
+        if [ "$_cp_v4" -eq 1 ] && { [ "$_cp_v6" -eq 1 ] || ! ufw_ipv6_enabled; }; then
+          ufw delete allow "${_cp_u}/tcp" >/dev/null 2>&1 || true
+        fi
+        [ "$_cp_v4" -eq 1 ] && { ufw delete allow proto tcp from 0.0.0.0/0 to any port "$_cp_u" >/dev/null 2>&1 || true; }
+        [ "$_cp_v6" -eq 1 ] && { ufw delete allow proto tcp from ::/0 to any port "$_cp_u" >/dev/null 2>&1 || true; }
+      done
+      for _cust in $ufw_added_custom; do
+        ufw delete allow "$_cust" >/dev/null 2>&1 || true
+      done
+      if [ "${default_mutated:-0}" -eq 1 ]; then
+        [ -n "${orig_def_in:-}" ] && { ufw default "$orig_def_in" incoming >/dev/null 2>&1 || true; }
+        [ -n "${orig_def_out:-}" ] && { ufw default "$orig_def_out" outgoing >/dev/null 2>&1 || true; }
+      fi
+    fi
+    [ -n "${ufw_stage_tmp:-}" ] && rm -rf "$ufw_stage_tmp"
+    [ "$was_active" -eq 0 ] && cleanup_snapshot_if_idle
+  }
+  trap '_rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM; exit 130' INT
+  trap '_rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM; exit 143' TERM
+
+  local p_need_v4=0 p_need_v6=0 p_scope="" p_rec_v4=0 p_rec_v6=0
   for p in $ssh_ports; do
     if is_valid_port "$p"; then
-      p_need_v4=0; p_need_v6=0
-      ufw_has_anywhere_allow "$p" v4 1 || p_need_v4=1
+      p_need_v4=0; p_need_v6=0; p_scope=""; p_rec_v4=0; p_rec_v6=0
+      if ! ufw_has_anywhere_allow "$p" v4 || ufw_has_blocking_rule "$p" v4; then
+        if ufw_has_scoped_allow "$p" v4; then
+          info "检测到 SSH 端口 ${p}/tcp（IPv4）已存在作用域放行规则，保留现有规则不自动扩宽"
+        else
+          p_need_v4=1
+          ufw_has_anywhere_allow "$p" v4 1 || p_rec_v4=1
+        fi
+      fi
       if ufw_ipv6_enabled; then
-        ufw_has_anywhere_allow "$p" v6 1 || p_need_v6=1
-      fi
-      if ! ufw_allow_ssh_port "$p"; then
-        for cp_u in $ufw_added_v4 $ufw_added_v6; do
-          is_valid_port "$cp_u" || continue
-          [[ "$seen_u" == *" ${cp_u} "* ]] && continue
-          seen_u+="${cp_u} "
-          cp_v4=0; cp_v6=0
-          [[ " ${ufw_added_v4} " == *" ${cp_u} "* ]] && cp_v4=1
-          [[ " ${ufw_added_v6} " == *" ${cp_u} "* ]] && cp_v6=1
-          if [ "$cp_v4" -eq 1 ] && { [ "$cp_v6" -eq 1 ] || ! ufw_ipv6_enabled; }; then
-            ufw delete allow "${cp_u}/tcp" >/dev/null 2>&1 || true
+        if ! ufw_has_anywhere_allow "$p" v6 || ufw_has_blocking_rule "$p" v6; then
+          if ufw_has_scoped_allow "$p" v6; then
+            info "检测到 SSH 端口 ${p}/tcp（IPv6）已存在作用域放行规则，保留现有规则不自动扩宽"
+          else
+            p_need_v6=1
+            ufw_has_anywhere_allow "$p" v6 1 || p_rec_v6=1
           fi
-          [ "$cp_v4" -eq 1 ] && { ufw delete allow proto tcp from 0.0.0.0/0 to any port "$cp_u" >/dev/null 2>&1 || true; }
-          [ "$cp_v6" -eq 1 ] && { ufw delete allow proto tcp from ::/0 to any port "$cp_u" >/dev/null 2>&1 || true; }
-        done
-        [ "$was_active" -eq 0 ] && cleanup_snapshot_if_idle
-        die "UFW 放行 SSH 端口 ${p} 失败，已中止启用"
+        fi
       fi
-      [ "$p_need_v4" -eq 1 ] && [[ " ${ufw_added_v4} " != *" ${p} "* ]] && ufw_added_v4+=" ${p}"
-      [ "$p_need_v6" -eq 1 ] && [[ " ${ufw_added_v6} " != *" ${p} "* ]] && ufw_added_v6+=" ${p}"
+      if [ "$p_need_v4" -eq 1 ] && [ "$p_need_v6" -eq 1 ]; then
+        p_scope="both"
+      elif [ "$p_need_v4" -eq 1 ]; then
+        p_scope="v4"
+      elif [ "$p_need_v6" -eq 1 ]; then
+        p_scope="v6"
+      fi
+      if [ -n "$p_scope" ]; then
+        if ! ufw_allow_ssh_port "$p" "$p_scope"; then
+          trap - INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt
+          die "UFW 放行 SSH 端口 ${p} 失败，已中止启用并回滚本次 UFW 改动"
+        fi
+        [ "$p_rec_v4" -eq 1 ] && [[ " ${ufw_added_v4} " != *" ${p} "* ]] && ufw_added_v4+=" ${p}"
+        [ "$p_rec_v6" -eq 1 ] && [[ " ${ufw_added_v6} " != *" ${p} "* ]] && ufw_added_v6+=" ${p}"
+      fi
       allowed_ssh=$(( allowed_ssh + 1 ))
     fi
   done
   if [ "$allowed_ssh" -lt 1 ]; then
-    [ "$was_active" -eq 0 ] && cleanup_snapshot_if_idle
+    trap - INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt
     die "未能放行任何有效 SSH 端口，已中止启用 UFW"
   fi
+  default_mutated=1
   if ! ufw default deny incoming >/dev/null; then
-    [ "$was_active" -eq 0 ] && cleanup_snapshot_if_idle
-    die "设置 UFW 默认入站策略失败"
+    trap - INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt
+    die "设置 UFW 默认入站策略失败，已回滚本次 UFW 改动"
   fi
   if ! ufw default allow outgoing >/dev/null; then
-    [ "$was_active" -eq 0 ] && cleanup_snapshot_if_idle
-    die "设置 UFW 默认出站策略失败"
+    trap - INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt
+    die "设置 UFW 默认出站策略失败，已回滚本次 UFW 改动"
   fi
 
   if [ -n "$extra_ports" ]; then
     local -a port_list=()
+    local cust_spec=""
     IFS=',' read -r -a port_list <<< "$extra_ports"
     for p in "${port_list[@]}"; do
       p="${p#"${p%%[![:space:]]*}"}"
       p="${p%"${p##*[![:space:]]}"}"
       [ -n "$p" ] || continue
+      cust_spec=""
       if [[ "$p" =~ ^[0-9]+$ ]] && is_valid_port "$p"; then
-        p="$(( 10#$p ))"
-        ufw allow "${p}/tcp" comment 'Foxvps Custom' >/dev/null || warn "放行端口失败: ${p}/tcp"
+        cust_spec="$(( 10#$p ))/tcp"
       elif [[ "$p" =~ ^([0-9]+)/(tcp|udp)$ ]] && is_valid_port "${BASH_REMATCH[1]}"; then
-        p="$(( 10#${BASH_REMATCH[1]} ))/${BASH_REMATCH[2]}"
-        ufw allow "$p" comment 'Foxvps Custom' >/dev/null || warn "放行端口失败: ${p}"
+        cust_spec="$(( 10#${BASH_REMATCH[1]} ))/${BASH_REMATCH[2]}"
       else
         warn "跳过无效端口格式: ${p}"
+        continue
+      fi
+      local cust_existed=0
+      if [ "$was_active" -eq 1 ] && LC_ALL=C ufw status 2>/dev/null | LC_ALL=C awk -v sp="$cust_spec" '$1==sp && $2=="ALLOW" && $0 ~ /Anywhere/ {hit=1} END{exit !hit}'; then
+        cust_existed=1
+      fi
+      if ufw allow "$cust_spec" comment 'Foxvps Custom' >/dev/null; then
+        [ "$cust_existed" -eq 0 ] && ufw_added_custom+=" ${cust_spec}"
+      else
+        warn "放行端口失败: ${cust_spec}"
       fi
     done
   fi
 
   if ! ufw --force enable >/dev/null; then
-    [ "$was_active" -eq 0 ] && cleanup_snapshot_if_idle
-    die "UFW 启用失败"
+    trap - INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt
+    die "UFW 启用失败，已回滚本次 UFW 改动"
   fi
+  trap - INT TERM
+  unset -f _rollback_cmd_ufw_attempt
+  [ -n "$ufw_stage_tmp" ] && rm -rf "$ufw_stage_tmp"
   if [ "$was_active" -eq 0 ]; then
     mkdir -p "$STATE_DIR"; : > "$UFW_OWNED"
   fi
@@ -3772,7 +4368,7 @@ try:
 except (ValueError, TypeError):
     sys.exit(2)
 hit = (addr.version == net.version and addr in net) or (raw_addr.version == net.version and raw_addr in net)
-if not hit and addr.version == 4 and net.version == 6 and net.prefixlen >= 96 and net.network_address.ipv4_mapped is not None:
+if not hit and addr.version == 4 and net.version == 6 and net.prefixlen > 0 and net.overlaps(ipaddress.IPv6Network("::ffff:0:0/96")):
     hit = (ipaddress.IPv6Address("::ffff:" + str(addr)) in net)
 sys.exit(0 if hit else 1)
 ' "$ip" "$hpat" >/dev/null 2>&1 || rc=$?
@@ -4378,12 +4974,17 @@ EOF
       trap - INT TERM
       unset -f _rollback_ssh_auth_attempt
       rm -rf "$auth_tmp"
-      ok "密码登录已关闭，仅允许密钥登录"
+      if _sshd_has_match_password_yes; then
+        ok "已为全局/目标用户 (${target_user}) 关闭密码登录"
+        warn "检测到 SSH 配置中的 Match 段仍存在 PasswordAuthentication/KbdInteractiveAuthentication/ChallengeResponseAuthentication yes，其他用户或来源网段可能仍允许密码登录；请检查: grep -rniE 'PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication' /etc/ssh/"
+      else
+        ok "密码登录已关闭，仅允许密钥登录"
+      fi
     else
       trap - INT TERM
       _rollback_ssh_auth_attempt; unset -f _rollback_ssh_auth_attempt; rm -rf "$auth_tmp"
       (systemctl reload ssh 9>&- 2>/dev/null || systemctl reload sshd 9>&- 2>/dev/null || restart_ssh_daemon "$auth_sock_was_active") || true
-      warn "生效值仍允许密码或键盘交互认证，已自动还原 ${SSH_AUTH_CONF}；请检查: grep -rniE 'PasswordAuthentication|KbdInteractiveAuthentication' /etc/ssh/"
+      warn "生效值仍允许密码或键盘交互认证，已自动还原 ${SSH_AUTH_CONF}；请检查: grep -rniE 'PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication' /etc/ssh/"
       return 1
     fi
   elif [ -z "$pubkey" ]; then
@@ -5221,7 +5822,8 @@ cmd_tools() {
     nexttrace)
       need_root; take_lock
       info "来源: https://github.com/nxtrace/NTrace-core"
-      require_confirm "将下载并执行上游 NextTrace 安装脚本（root 权限），是否继续？" n "$yes"
+      info "下载源: https://raw.githubusercontent.com/nxtrace/NTrace-core/main/nt_install.sh（失败回退 https://nxtrace.org/nt）"
+      require_confirm "将从 https://raw.githubusercontent.com/nxtrace/NTrace-core/main/nt_install.sh（失败回退 https://nxtrace.org/nt）下载并以 root 执行 NextTrace 安装脚本，是否继续？" n "$yes"
       tmp_dir="$(mktemp -d)" || die "创建临时目录失败"
       tmp_script="${tmp_dir}/run.sh"
       (umask 077; : > "$tmp_script") || { rm -rf "$tmp_dir"; die "创建临时文件失败"; }
@@ -6054,19 +6656,44 @@ cmd_rollback() {
         if ufw_is_active && [ "$ufw_will_disable" -eq 0 ]; then
           for rb_p in $rb_ports; do
             is_valid_port "$rb_p" || continue
-            local rb_add_v4=0 rb_add_v6=0
-            if [[ "$pre_rb_ports" != *" ${rb_p} "* ]]; then
-              ufw_has_anywhere_allow "$rb_p" v4 || rb_add_v4=1
-              if ufw_ipv6_enabled; then
-                ufw_has_anywhere_allow "$rb_p" v6 || rb_add_v6=1
+            local rb_need_v4=0 rb_need_v6=0 rb_scope="" rb_rec_v4=0 rb_rec_v6=0
+            if ! ufw_has_anywhere_allow "$rb_p" v4 || ufw_has_blocking_rule "$rb_p" v4; then
+              if ufw_has_scoped_allow "$rb_p" v4; then
+                info "检测到 SSH 端口 ${rb_p}/tcp（IPv4）已存在作用域放行规则，保留现有规则不自动扩宽"
+              else
+                rb_need_v4=1
+                if [[ "$pre_rb_ports" != *" ${rb_p} "* ]] && ! ufw_has_anywhere_allow "$rb_p" v4 1; then
+                  rb_rec_v4=1
+                fi
               fi
             fi
-            [ "$rb_add_v4" -eq 1 ] && [[ " ${rb_ufw_added_v4} " != *" ${rb_p} "* ]] && rb_ufw_added_v4+=" ${rb_p}"
-            [ "$rb_add_v6" -eq 1 ] && [[ " ${rb_ufw_added_v6} " != *" ${rb_p} "* ]] && rb_ufw_added_v6+=" ${rb_p}"
-            if ! ufw_allow_ssh_port "$rb_p"; then
-              warn "回滚前 UFW 放行 SSH 端口 ${rb_p}/tcp 失败，已中止 SSH 回滚并还原现场"
-              rb_ufw_ok=0
-              break
+            if ufw_ipv6_enabled; then
+              if ! ufw_has_anywhere_allow "$rb_p" v6 || ufw_has_blocking_rule "$rb_p" v6; then
+                if ufw_has_scoped_allow "$rb_p" v6; then
+                  info "检测到 SSH 端口 ${rb_p}/tcp（IPv6）已存在作用域放行规则，保留现有规则不自动扩宽"
+                else
+                  rb_need_v6=1
+                  if [[ "$pre_rb_ports" != *" ${rb_p} "* ]] && ! ufw_has_anywhere_allow "$rb_p" v6 1; then
+                    rb_rec_v6=1
+                  fi
+                fi
+              fi
+            fi
+            if [ "$rb_need_v4" -eq 1 ] && [ "$rb_need_v6" -eq 1 ]; then
+              rb_scope="both"
+            elif [ "$rb_need_v4" -eq 1 ]; then
+              rb_scope="v4"
+            elif [ "$rb_need_v6" -eq 1 ]; then
+              rb_scope="v6"
+            fi
+            if [ -n "$rb_scope" ]; then
+              [ "$rb_rec_v4" -eq 1 ] && [[ " ${rb_ufw_added_v4} " != *" ${rb_p} "* ]] && rb_ufw_added_v4+=" ${rb_p}"
+              [ "$rb_rec_v6" -eq 1 ] && [[ " ${rb_ufw_added_v6} " != *" ${rb_p} "* ]] && rb_ufw_added_v6+=" ${rb_p}"
+              if ! ufw_allow_ssh_port "$rb_p" "$rb_scope"; then
+                warn "回滚前 UFW 放行 SSH 端口 ${rb_p}/tcp 失败，已中止 SSH 回滚并还原现场"
+                rb_ufw_ok=0
+                break
+              fi
             fi
           done
         fi
@@ -6206,11 +6833,27 @@ cmd_rollback() {
       fi
     fi
     [ "$init_tz_done" -eq 1 ] && rm -f "$INIT_OWNED"
+    local tcp_sets_cc=0 tcp_sets_qdisc=0
+    if [ -f "$SYSCTL_TCP" ]; then
+      LC_ALL=C awk '/^[[:space:]]*net\.ipv4\.tcp_congestion_control[[:space:]]*=/ {hit=1} END{exit !hit}' "$SYSCTL_TCP" 2>/dev/null && tcp_sets_cc=1
+      LC_ALL=C awk '/^[[:space:]]*net\.core\.default_qdisc[[:space:]]*=/ {hit=1} END{exit !hit}' "$SYSCTL_TCP" 2>/dev/null && tcp_sets_qdisc=1
+    fi
     local rkey safe_rkey rval
     for rkey in "${SNAPSHOT_SYSCTL_KEYS[@]}"; do
       case "$rkey" in
-        net.ipv4.tcp_congestion_control|net.core.default_qdisc)
+        net.ipv4.tcp_congestion_control)
           [ "$touched_bbr" -eq 1 ] || continue
+          if [ "$tcp_sets_cc" -eq 1 ]; then
+            info "手动配置 ${SYSCTL_TCP} 仍设置了 ${rkey}，跳过恢复快照值以保持一致"
+            continue
+          fi
+          ;;
+        net.core.default_qdisc)
+          [ "$touched_bbr" -eq 1 ] || continue
+          if [ "$tcp_sets_qdisc" -eq 1 ]; then
+            info "手动配置 ${SYSCTL_TCP} 仍设置了 ${rkey}，跳过恢复快照值与网卡 qdisc 重置以保持一致"
+            continue
+          fi
           ;;
         vm.swappiness)
           [ "$touched_mem" -eq 1 ] && [ "$keep_swap_sysctl" -eq 0 ] || continue
@@ -6225,7 +6868,7 @@ cmd_rollback() {
       rval="${!safe_rkey:-}"
       [ -n "$rval" ] && sysctl -qw "${rkey}=${rval}" 2>/dev/null || true
     done
-    if [ "$touched_bbr" -eq 1 ] && [ -n "${DEFAULT_IFACE:-}" ] && [ -n "${ROOT_QDISC:-}" ] && command -v tc >/dev/null 2>&1; then
+    if [ "$touched_bbr" -eq 1 ] && [ "$tcp_sets_qdisc" -eq 0 ] && [ -n "${DEFAULT_IFACE:-}" ] && [ -n "${ROOT_QDISC:-}" ] && command -v tc >/dev/null 2>&1; then
       if [ "${QDISC_HAS_CUSTOM_SHAPER:-0}" -eq 1 ] || iface_has_custom_shaper "$DEFAULT_IFACE"; then
         warn "检测到网卡 ${DEFAULT_IFACE} 存在自定义流控/限速队列（根或子队列），已跳过即时重置 qdisc 以免破坏现有规则"
       else
