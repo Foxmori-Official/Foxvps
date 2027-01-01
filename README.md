@@ -286,7 +286,13 @@ sysctl --system
 zramctl
 ```
 
-使用纯 ZRAM 时 `vm.swappiness` 调高到 `100`、`vm.page-cluster` 设为 `0`，让系统积极压缩冷内存页腾出空间。如果精简云内核未编译 `zram` 模块导致启动失败，删掉上面两个文件改用方案 B。
+使用纯 ZRAM 时 `vm.swappiness` 调高到 `100`、`vm.page-cluster` 设为 `0`，让系统积极压缩冷内存页腾出空间。如果精简云内核未编译 `zram` 模块导致启动失败，运行下面命令清理配置并恢复默认值，再改用方案 B：
+
+```bash
+rm -f /etc/systemd/zram-generator.conf /etc/sysctl.d/99-zram.conf
+systemctl daemon-reload
+sysctl -w vm.swappiness=60 vm.page-cluster=3
+```
 
 ### 方案 B：传统磁盘 SWAP（以 2GB 为例）
 
