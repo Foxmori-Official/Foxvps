@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.3 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.4 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -15,7 +15,7 @@ if [ -n "${LC_ALL:-}" ]; then
 fi
 export LC_MESSAGES=C
 
-VERSION="2.5.3"
+VERSION="2.5.4"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -494,7 +494,7 @@ extract_deb822_uris() {
       mirror+file:*)
         mf="${tok#mirror+file:}"
         if [ -r "$mf" ]; then
-          sed -E 's/#.*$//' "$mf" 2>/dev/null | grep -oE 'https?://[^/[:space:]]+' || true
+          sed -E 's/#.*$//' "$mf" 2>/dev/null | grep -oE 'https?://[^[:space:]]+' || true
         fi
         ;;
       *)
@@ -578,6 +578,23 @@ is_known_distro_mirror_host() {
   return 1
 }
 
+is_distro_mirror_file() {
+  local mf="$1" has_signed="$2" trusted_keyring="$3"
+  local url host count=0
+  [ -f "$mf" ] && [ -r "$mf" ] || return 1
+  [ "$has_signed" -eq 1 ] && [ "$trusted_keyring" -ne 1 ] && return 1
+  while IFS= read -r url || [ -n "$url" ]; do
+    [ -n "$url" ] || continue
+    count=$(( count + 1 ))
+    [[ "$url" =~ ^https?://([^/[:space:]]+)/(debian|debian-security|ubuntu|ubuntu-ports)/?$ ]] || return 1
+    host="${BASH_REMATCH[1]}"
+    if [ "$has_signed" -eq 0 ] && ! is_known_distro_mirror_host "$host"; then
+      return 1
+    fi
+  done < <(sed -E 's/#.*$//' "$mf" 2>/dev/null | grep -oE 'https?://[^[:space:]]+' || true)
+  [ "$count" -ge 1 ]
+}
+
 is_distro_apt_line() {
   local line="$1" os_id="$2" codename="$3"
   local rest="" opts="" has_signed=0 trusted_keyring=0 uri="" suite="" comps="" host="" comp
@@ -600,12 +617,19 @@ is_distro_apt_line() {
   [ "${#toks[@]}" -ge 3 ] || return 1
   uri="${toks[0]}"
   suite="${toks[1]}"
-  [[ "$uri" =~ ^https?://([^/[:space:]]+)/(debian|debian-security|ubuntu|ubuntu-ports)/?$ ]] || return 1
-  host="${BASH_REMATCH[1]}"
-  if [ "$has_signed" -eq 0 ] && ! is_known_distro_mirror_host "$host"; then
-    return 1
-  fi
-  [ "$has_signed" -eq 1 ] && [ "$trusted_keyring" -ne 1 ] && return 1
+  case "$uri" in
+    mirror+file:*)
+      is_distro_mirror_file "${uri#mirror+file:}" "$has_signed" "$trusted_keyring" || return 1
+      ;;
+    *)
+      [[ "$uri" =~ ^https?://([^/[:space:]]+)/(debian|debian-security|ubuntu|ubuntu-ports)/?$ ]] || return 1
+      host="${BASH_REMATCH[1]}"
+      if [ "$has_signed" -eq 0 ] && ! is_known_distro_mirror_host "$host"; then
+        return 1
+      fi
+      [ "$has_signed" -eq 1 ] && [ "$trusted_keyring" -ne 1 ] && return 1
+      ;;
+  esac
   if [ -n "$codename" ]; then
     [[ "$suite" =~ ^${codename}(-(updates|backports|backports-sloppy|security|proposed|proposed-updates))?$ ]] || return 1
   fi
@@ -639,20 +663,40 @@ is_distro_sources_file() {
           return 0
         }
         function reset_stanza() {
-          st_uri_cnt = 0; st_suite_match = 0; st_has_signed = 0; st_trusted_signed = 0; st_disabled = 0; cur_field = ""
+          st_uri_cnt = 0; st_host_cnt = 0; st_suite_match = 0; st_suite_bad = 0; st_third_party = 0; st_has_signed = 0; st_trusted_signed = 0; st_disabled = 0; cur_field = ""
         }
         function flush_stanza(    i) {
+          if (st_third_party) bad = 1
           if (!st_disabled && st_uri_cnt > 0) {
+            if (st_suite_bad) bad = 1
             if (codename != "" && !st_suite_match) bad = 1
             if (st_has_signed && !st_trusted_signed) bad = 1
             if (!st_has_signed) {
-              for (i = 1; i <= st_uri_cnt; i++) {
+              for (i = 1; i <= st_host_cnt; i++) {
                 if (!is_known_host(st_hosts[i])) bad = 1
               }
             }
             total_uris += st_uri_cnt
           }
           reset_stanza()
+        }
+        function check_mirror_file(mf,    mline, mn, marr, m_cnt, h) {
+          m_cnt = 0
+          while ((getline mline < mf) > 0) {
+            sub(/#.*$/, "", mline)
+            sub(/\r$/, "", mline)
+            mn = split(mline, marr, /[[:space:]]+/)
+            if (mn < 1 || marr[1] == "") continue
+            if (marr[1] !~ /^https?:\/\/[^\/[:space:]]+\/(debian|debian-security|ubuntu|ubuntu-ports)\/?$/) {
+              st_third_party = 1
+              continue
+            }
+            m_cnt++
+            h = marr[1]; sub(/^https?:\/\//, "", h); sub(/\/.*/, "", h)
+            st_host_cnt++; st_hosts[st_host_cnt] = h
+          }
+          close(mf)
+          if (m_cnt == 0) st_third_party = 1
         }
         function check_field(field, val,    n, arr, i, h) {
           if (field == "enabled") {
@@ -662,22 +706,26 @@ is_distro_sources_file() {
             for (i = 1; i <= n; i++) {
               if (arr[i] == "") continue
               st_uri_cnt++
-              if (arr[i] !~ /^https?:\/\/[^\/[:space:]]+\/(debian|debian-security|ubuntu|ubuntu-ports)\/?$/) { bad = 1; continue }
+              if (arr[i] ~ /^mirror\+file:/) {
+                check_mirror_file(substr(arr[i], 13))
+                continue
+              }
+              if (arr[i] !~ /^https?:\/\/[^\/[:space:]]+\/(debian|debian-security|ubuntu|ubuntu-ports)\/?$/) { st_third_party = 1; continue }
               h = arr[i]; sub(/^https?:\/\//, "", h); sub(/\/.*/, "", h)
-              st_hosts[st_uri_cnt] = h
+              st_host_cnt++; st_hosts[st_host_cnt] = h
             }
           } else if (field == "signed-by") {
             st_has_signed = 1
             if (val == "") return
             if (val ~ /^\/(usr\/share\/keyrings|etc\/apt\/trusted\.gpg\.d)\/(debian-archive-keyring\.(gpg|pgp)|ubuntu-archive-keyring\.gpg)[[:space:]]*$/) st_trusted_signed = 1
-            else bad = 1
+            else st_third_party = 1
           } else if (field == "suites") {
             n = split(val, arr, /[[:space:]]+/)
             for (i = 1; i <= n; i++) {
               if (arr[i] == "") continue
               if (codename != "") {
                 if (arr[i] ~ ("^" codename "(-(updates|backports|backports-sloppy|security|proposed|proposed-updates))?$")) st_suite_match = 1
-                else bad = 1
+                else st_suite_bad = 1
               } else {
                 st_suite_match = 1
               }
@@ -686,8 +734,8 @@ is_distro_sources_file() {
             n = split(val, arr, /[[:space:]]+/)
             for (i = 1; i <= n; i++) {
               if (arr[i] == "") continue
-              if (os_id == "debian" && arr[i] !~ /^(main|contrib|non-free|non-free-firmware)$/) bad = 1
-              else if (os_id == "ubuntu" && arr[i] !~ /^(main|restricted|universe|multiverse)$/) bad = 1
+              if (os_id == "debian" && arr[i] !~ /^(main|contrib|non-free|non-free-firmware)$/) st_third_party = 1
+              else if (os_id == "ubuntu" && arr[i] !~ /^(main|restricted|universe|multiverse)$/) st_third_party = 1
             }
           }
         }
@@ -1296,7 +1344,11 @@ cmd_journal() {
 
   journalctl --vacuum-size="$max_use" >/dev/null 2>&1 || true
   if [ -f "$JOURNAL_CONF" ] && [ ! -f "$JOURNAL_BACKUP" ] && [ ! -f "$JOURNAL_OWNED" ]; then
-    mkdir -p "$BACKUP_DIR"; cp -a "$JOURNAL_CONF" "$JOURNAL_BACKUP"
+    if ! mkdir -p "$BACKUP_DIR" || ! cp -a "$JOURNAL_CONF" "$JOURNAL_BACKUP"; then
+      rm -f "$JOURNAL_BACKUP"
+      cleanup_snapshot_if_idle
+      die "备份原 ${JOURNAL_CONF} 失败，已中止修改"
+    fi
   fi
   mkdir -p "$(dirname "$JOURNAL_CONF")" "$STATE_DIR"
   cat > "$JOURNAL_CONF" << EOF
@@ -1316,8 +1368,35 @@ ufw_ipv6_enabled() {
     && [ -d /proc/sys/net/ipv6 ]
 }
 
+ufw_src_matches_ip() {
+  local cip="$1" rsrc="$2" rsrc_l="${2,,}" rc=0
+  case "$rsrc_l" in
+    ""|any|anywhere|0.0.0.0/0|::/0) return 0 ;;
+  esac
+  [ -n "$cip" ] || return 1
+  [ "$cip" = "$rsrc" ] && return 0
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import ipaddress, sys
+try:
+    addr = ipaddress.ip_address(sys.argv[1])
+    net = ipaddress.ip_network(sys.argv[2], strict=False)
+except Exception:
+    sys.exit(2)
+sys.exit(0 if (addr.version == net.version and addr in net) else 1)
+' "$cip" "$rsrc" >/dev/null 2>&1 || rc=$?
+    case "$rc" in
+      0) return 0 ;;
+      1) return 1 ;;
+      *) return 0 ;;
+    esac
+  fi
+  [[ "$rsrc" == */* ]] || [[ "$rsrc" == *:* ]]
+}
+
 ufw_has_blocking_rule() {
-  local port="$1" family="${2:-any}" cip=""
+  local port="$1" family="${2:-any}" cip="" events="" rfam ract rsrc
+  local v4_allowed=0 v4_blocked=0 v6_allowed=0 v6_blocked=0
   if [ -n "${SSH_CONNECTION:-}" ]; then
     local conn_ip="${SSH_CONNECTION%% *}"
     if [[ "$conn_ip" =~ ^[0-9.]+$ ]] || [[ "$conn_ip" =~ ^[0-9A-Fa-f:]+$ ]]; then
@@ -1325,7 +1404,7 @@ ufw_has_blocking_rule() {
     fi
   fi
   if ufw_is_active; then
-    LC_ALL=C ufw status 2>/dev/null | awk -v p="$port" -v fam="$family" -v cip="$cip" '
+    events="$(LC_ALL=C ufw status 2>/dev/null | awk -v p="$port" -v fam="$family" '
       function trim(s) {
         sub(/^[[:space:]]+/, "", s)
         sub(/[[:space:]]+$/, "", s)
@@ -1397,118 +1476,133 @@ ufw_has_blocking_rule() {
         from_is_any = (from_l == "anywhere" || from_l == "0.0.0.0/0" || from_l == "::/0")
         if (act == "ALLOW") {
           if (!to_has_iface && !from_has_iface && from_is_any && is_exact_allow_to(to_part, p)) {
-            if (!blocked[rfam]) allowed[rfam] = 1
+            print rfam "|ALLOW|any"
           }
         } else if (act == "DENY" || act == "REJECT") {
-          if (!(from_is_any || (cip != "" && from_tok == cip))) next
           if (port_matches_spec(to_part, p)) {
-            if (!allowed[rfam]) blocked[rfam] = 1
+            print rfam "|DENY|" (from_is_any ? "any" : from_tok)
           }
         }
       }
-      END {
-        if (fam == "v4") exit !blocked["v4"]
-        if (fam == "v6") exit !blocked["v6"]
-        exit !(blocked["v4"] || blocked["v6"])
+    ')"
+  else
+    events="$(LC_ALL=C ufw show added 2>/dev/null | awk -v p="$port" -v fam="$family" '
+      function trim(s) {
+        sub(/^[[:space:]]+/, "", s)
+        sub(/[[:space:]]+$/, "", s)
+        return s
       }
-    '
-    return $?
+      function is_v4_addr(s) { return (s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) }
+      function is_v6_addr(s) { return (s ~ /:/ && s !~ /^[0-9]+:[0-9]+(\/(tcp|udp))?$/) }
+      function port_matches_spec(sp, tp,    n, parts, k, rng) {
+        sp = tolower(trim(sp))
+        if (sp == "" || sp == "any" || sp == "anywhere") return 1
+        if (sp ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 0
+        sub(/\/tcp$/, "", sp)
+        if (sp == "" || sp == "any" || sp == "anywhere") return 1
+        if (tp == 22 && (sp == "ssh" || sp == "openssh")) return 1
+        n = split(sp, parts, ",")
+        for (k = 1; k <= n; k++) {
+          if (parts[k] ~ /^[0-9]+$/ && (parts[k] + 0) == (tp + 0)) return 1
+          if (tp == 22 && parts[k] == "ssh") return 1
+          if (parts[k] ~ /^[0-9]+:[0-9]+$/) {
+            split(parts[k], rng, ":")
+            if ((rng[1] + 0) <= (tp + 0) && (tp + 0) <= (rng[2] + 0)) return 1
+          }
+        }
+        return 0
+      }
+      function emit_fam(rf, act, allow_ok, port_hit, src_out) {
+        if (fam != "any" && rf != fam) return
+        if (!port_hit) return
+        if (act == "allow") {
+          if (allow_ok) print rf "|ALLOW|any"
+        } else {
+          print rf "|DENY|" src_out
+        }
+      }
+      {
+        if (tolower($0) ~ /comment[[:space:]]+['\''"].*by[[:space:]]+fail2ban/) next
+        line = tolower($0)
+        sub(/[[:space:]]+comment[[:space:]]+('\''[^'\'']*'\''|"[^"]*")/, "", line)
+        sub(/[[:space:]]*#.*$/, "", line)
+        line = trim(line)
+        if (line !~ /^ufw[[:space:]]+(allow|deny|reject)[[:space:]]+/) next
+        n = split(line, t, /[[:space:]]+/)
+        act = t[2]
+        src = ""; dst = ""; proto = ""; port_spec = ""; app_name = ""
+        has_iface = 0; skip_rule = 0; port_tok_cnt = 0; free_tok = ""
+        i = 3
+        while (i <= n) {
+          w = t[i]
+          if (w == "out" || w == "route") { skip_rule = 1; break }
+          if (w == "in" || w == "log" || w == "log-all") { i++; continue }
+          if (w == "on") { has_iface = 1; i += 2; continue }
+          if (w == "proto") { proto = (i + 1 <= n ? t[i + 1] : ""); i += 2; continue }
+          if (w == "from") { src = (i + 1 <= n ? t[i + 1] : ""); i += 2; continue }
+          if (w == "to") { dst = (i + 1 <= n ? t[i + 1] : ""); i += 2; continue }
+          if (w == "port") { port_spec = (i + 1 <= n ? t[i + 1] : ""); port_tok_cnt++; i += 2; continue }
+          if (w == "app") { app_name = (i + 1 <= n ? t[i + 1] : ""); port_tok_cnt++; i += 2; continue }
+          free_tok = (free_tok == "" ? w : free_tok " " w)
+          port_tok_cnt++
+          i++
+        }
+        if (skip_rule) next
+        if (proto != "" && proto != "tcp" && proto != "any") next
+        applies_v4 = 1; applies_v6 = 1
+        if (is_v4_addr(src) || is_v4_addr(dst)) applies_v6 = 0
+        if (is_v6_addr(src) || is_v6_addr(dst)) applies_v4 = 0
+        src_is_any = (src == "" || src == "any" || src == "0.0.0.0/0" || src == "::/0")
+        dst_is_any = (dst == "" || dst == "any" || dst == "0.0.0.0/0" || dst == "::/0")
+        port_hit = 0
+        if (port_spec != "") {
+          port_hit = port_matches_spec(port_spec, p)
+        } else if (app_name != "") {
+          gsub(/['\''"]/, "", app_name)
+          port_hit = (p == 22 && (app_name == "openssh" || app_name == "ssh")) ? 1 : 0
+        } else if (port_tok_cnt == 0) {
+          port_hit = 1
+        } else {
+          clean_ft = free_tok; gsub(/['\''"]/, "", clean_ft)
+          if (clean_ft == "openssh" || clean_ft == "ssh") {
+            port_hit = (p == 22) ? 1 : 0
+          } else {
+            port_hit = port_matches_spec(clean_ft, p)
+          }
+        }
+        allow_ok = (!has_iface && src_is_any && dst_is_any) ? 1 : 0
+        src_out = src_is_any ? "any" : src
+        if (applies_v4) emit_fam("v4", act, allow_ok, port_hit, src_out)
+        if (applies_v6) emit_fam("v6", act, allow_ok, port_hit, src_out)
+      }
+    ')"
   fi
 
-  LC_ALL=C ufw show added 2>/dev/null | awk -v p="$port" -v fam="$family" -v cip="$cip" '
-    function trim(s) {
-      sub(/^[[:space:]]+/, "", s)
-      sub(/[[:space:]]+$/, "", s)
-      return s
-    }
-    function is_v4_addr(s) { return (s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) }
-    function is_v6_addr(s) { return (s ~ /:/ && s !~ /^[0-9]+:[0-9]+(\/(tcp|udp))?$/) }
-    function port_matches_spec(sp, tp,    n, parts, k, rng) {
-      sp = tolower(trim(sp))
-      if (sp == "" || sp == "any" || sp == "anywhere") return 1
-      if (sp ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 0
-      sub(/\/tcp$/, "", sp)
-      if (sp == "" || sp == "any" || sp == "anywhere") return 1
-      if (tp == 22 && (sp == "ssh" || sp == "openssh")) return 1
-      n = split(sp, parts, ",")
-      for (k = 1; k <= n; k++) {
-        if (parts[k] ~ /^[0-9]+$/ && (parts[k] + 0) == (tp + 0)) return 1
-        if (tp == 22 && parts[k] == "ssh") return 1
-        if (parts[k] ~ /^[0-9]+:[0-9]+$/) {
-          split(parts[k], rng, ":")
-          if ((rng[1] + 0) <= (tp + 0) && (tp + 0) <= (rng[2] + 0)) return 1
-        }
-      }
-      return 0
-    }
-    function check_fam(rf, act, allow_ok, port_hit) {
-      if (fam != "any" && rf != fam) return
-      if (act == "allow") {
-        if (allow_ok && port_hit && !blocked[rf]) allowed[rf] = 1
-      } else {
-        if (port_hit && !allowed[rf]) blocked[rf] = 1
-      }
-    }
-    {
-      if (tolower($0) ~ /comment[[:space:]]+['\''"].*by[[:space:]]+fail2ban/) next
-      line = tolower($0)
-      sub(/[[:space:]]+comment[[:space:]]+('\''[^'\'']*'\''|"[^"]*")/, "", line)
-      sub(/[[:space:]]*#.*$/, "", line)
-      line = trim(line)
-      if (line !~ /^ufw[[:space:]]+(allow|deny|reject)[[:space:]]+/) next
-      n = split(line, t, /[[:space:]]+/)
-      act = t[2]
-      src = ""; dst = ""; proto = ""; port_spec = ""; app_name = ""
-      has_iface = 0; skip_rule = 0; port_tok_cnt = 0; free_tok = ""
-      i = 3
-      while (i <= n) {
-        w = t[i]
-        if (w == "out" || w == "route") { skip_rule = 1; break }
-        if (w == "in" || w == "log" || w == "log-all") { i++; continue }
-        if (w == "on") { has_iface = 1; i += 2; continue }
-        if (w == "proto") { proto = (i + 1 <= n ? t[i + 1] : ""); i += 2; continue }
-        if (w == "from") { src = (i + 1 <= n ? t[i + 1] : ""); i += 2; continue }
-        if (w == "to") { dst = (i + 1 <= n ? t[i + 1] : ""); i += 2; continue }
-        if (w == "port") { port_spec = (i + 1 <= n ? t[i + 1] : ""); port_tok_cnt++; i += 2; continue }
-        if (w == "app") { app_name = (i + 1 <= n ? t[i + 1] : ""); port_tok_cnt++; i += 2; continue }
-        free_tok = (free_tok == "" ? w : free_tok " " w)
-        port_tok_cnt++
-        i++
-      }
-      if (skip_rule) next
-      if (proto != "" && proto != "tcp" && proto != "any") next
-      applies_v4 = 1; applies_v6 = 1
-      if (is_v4_addr(src) || is_v4_addr(dst)) applies_v6 = 0
-      if (is_v6_addr(src) || is_v6_addr(dst)) applies_v4 = 0
-      src_is_any = (src == "" || src == "any" || src == "0.0.0.0/0" || src == "::/0")
-      dst_is_any = (dst == "" || dst == "any" || dst == "0.0.0.0/0" || dst == "::/0")
-      if (act != "allow" && !(src_is_any || (cip != "" && src == cip))) next
-      port_hit = 0
-      if (port_spec != "") {
-        port_hit = port_matches_spec(port_spec, p)
-      } else if (app_name != "") {
-        gsub(/['\''"]/, "", app_name)
-        port_hit = (p == 22 && (app_name == "openssh" || app_name == "ssh")) ? 1 : 0
-      } else if (port_tok_cnt == 0) {
-        port_hit = 1
-      } else {
-        clean_ft = free_tok; gsub(/['\''"]/, "", clean_ft)
-        if (clean_ft == "openssh" || clean_ft == "ssh") {
-          port_hit = (p == 22) ? 1 : 0
-        } else {
-          port_hit = port_matches_spec(clean_ft, p)
-        }
-      }
-      allow_ok = (!has_iface && src_is_any && dst_is_any) ? 1 : 0
-      if (applies_v4) check_fam("v4", act, allow_ok, port_hit)
-      if (applies_v6) check_fam("v6", act, allow_ok, port_hit)
-    }
-    END {
-      if (fam == "v4") exit !blocked["v4"]
-      if (fam == "v6") exit !blocked["v6"]
-      exit !(blocked["v4"] || blocked["v6"])
-    }
-  '
+  [ -n "$events" ] || return 1
+  while IFS='|' read -r rfam ract rsrc; do
+    [ -n "$rfam" ] || continue
+    if [ "$ract" = "ALLOW" ]; then
+      if [ "$rfam" = "v4" ] && [ "$v4_blocked" -eq 0 ]; then
+        v4_allowed=1
+      elif [ "$rfam" = "v6" ] && [ "$v6_blocked" -eq 0 ]; then
+        v6_allowed=1
+      fi
+    elif [ "$ract" = "DENY" ]; then
+      if ufw_src_matches_ip "$cip" "$rsrc"; then
+        if [ "$rfam" = "v4" ] && [ "$v4_allowed" -eq 0 ]; then
+          v4_blocked=1
+        elif [ "$rfam" = "v6" ] && [ "$v6_allowed" -eq 0 ]; then
+          v6_blocked=1
+        fi
+      fi
+    fi
+  done <<< "$events"
+
+  case "$family" in
+    v4) [ "$v4_blocked" -eq 1 ] ;;
+    v6) [ "$v6_blocked" -eq 1 ] ;;
+    *)  [ "$v4_blocked" -eq 1 ] || [ "$v6_blocked" -eq 1 ] ;;
+  esac
 }
 
 _ufw_first_v6_num() {
@@ -2128,7 +2222,7 @@ ssh_host_matches_single() {
   if [ -z "$ip" ]; then
     [ "$mode" = "deny" ] && return 0 || return 1
   fi
-  if [[ "$hpat" == */* ]]; then
+  if [[ "$hpat" == */* ]] || { [[ "$hpat" == *:* ]] && [[ "$hpat" != *[\*\?]* ]]; }; then
     if command -v python3 >/dev/null 2>&1; then
       python3 -c '
 import ipaddress, sys
@@ -2283,6 +2377,9 @@ has_valid_authorized_key() {
           pty)
             has_pty=1
             ;;
+          cert-authority)
+            skip_line=1
+            ;;
           expiry-time=*)
             val="${opt#*=}"
             if ! _ak_expiry_is_valid_future "$val"; then
@@ -2407,7 +2504,7 @@ cmd_ssh_key() {
         fi
         printf "%s\n" "$k" >> "$f"
         chmod 600 "$f"
-      ' _ "$ssh_dir" "$ak_file" "$pubkey" || write_rc=$?
+      ' _ "$ssh_dir" "$ak_file" "$pubkey" 9>&- || write_rc=$?
       case "$write_rc" in
         0)  ok "已安全降权写入公钥到 ${ak_file}" ;;
         10) info "该公钥已存在于 ${ak_file}" ;;
@@ -2486,11 +2583,12 @@ cmd_ssh_key() {
       fi
     fi
 
-    local cfg_u pr_u pk_u strict_m ak_cfg deny_users allow_users deny_groups allow_groups
+    local cfg_u pr_u pk_u auth_methods strict_m ak_cfg deny_users allow_users deny_groups allow_groups
     local target_uid target_groups matched=0 pat grp
     cfg_u="$(LC_ALL=C sshd -T -C "user=${target_user},host=remote.invalid,addr=${probe_addr}" 2>/dev/null || sshd_dump_config)"
     pr_u="$(printf '%s\n' "$cfg_u" | awk '$1=="permitrootlogin"{print $2; exit}')"
     pk_u="$(printf '%s\n' "$cfg_u" | awk '$1=="pubkeyauthentication"{print $2; exit}')"
+    auth_methods="$(printf '%s\n' "$cfg_u" | awk '$1=="authenticationmethods"{for(i=2;i<=NF;i++) printf "%s%s",(i>2?" ":""),tolower($i); exit}')"
     strict_m="$(printf '%s\n' "$cfg_u" | awk '$1=="strictmodes"{print $2; exit}')"
     ak_cfg="$(printf '%s\n' "$cfg_u" | awk '$1=="authorizedkeysfile"{for(i=2;i<=NF;i++) printf "%s%s",(i>2?" ":""),$i; exit}')"
     deny_users="$(printf '%s\n' "$cfg_u" | awk '$1=="denyusers"{for(i=2;i<=NF;i++) print $i}')"
@@ -2513,6 +2611,21 @@ cmd_ssh_key() {
     if [ "$pk_u" = "no" ]; then
       unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree
       die "当前 PubkeyAuthentication=no，请先开启公钥认证后再关闭密码登录"
+    fi
+    if [ -n "$auth_methods" ]; then
+      local -a am_toks=()
+      local am_ok=0 am_item
+      read -r -a am_toks <<< "$auth_methods"
+      for am_item in "${am_toks[@]}"; do
+        if [ "$am_item" = "any" ] || [ "$am_item" = "publickey" ]; then
+          am_ok=1
+          break
+        fi
+      done
+      if [ "$am_ok" -ne 1 ]; then
+        unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree
+        die "检测到 AuthenticationMethods=${auth_methods}（要求多因素或非单公钥认证），关闭密码/键盘交互认证会导致 SSH 锁死，已拒绝操作"
+      fi
     fi
     if [ -n "$deny_users" ]; then
       while IFS= read -r pat; do
@@ -2731,7 +2844,11 @@ cmd_fail2ban() {
   fi
 
   if [ -f "$F2B_CONF" ] && [ ! -f "$F2B_BACKUP" ] && [ ! -f "$F2B_OWNED" ]; then
-    mkdir -p "$BACKUP_DIR"; cp -a "$F2B_CONF" "$F2B_BACKUP"
+    if ! mkdir -p "$BACKUP_DIR" || ! cp -a "$F2B_CONF" "$F2B_BACKUP"; then
+      rm -f "$F2B_BACKUP"
+      cleanup_snapshot_if_idle
+      die "备份原 ${F2B_CONF} 失败，已中止修改"
+    fi
   fi
   mkdir -p "$(dirname "$F2B_CONF")" "$STATE_DIR"
   cat > "$F2B_CONF" << EOF
@@ -2889,7 +3006,9 @@ cmd_zram() {
   fi
 
   need_apt; take_snapshot
-  dpkg -s systemd-zram-generator >/dev/null 2>&1 || apt_install systemd-zram-generator
+  if [ "$(dpkg-query -W -f='${Status}' systemd-zram-generator 2>/dev/null || true)" != "install ok installed" ]; then
+    apt_install systemd-zram-generator
+  fi
 
   local was_zram_owned=0 created_zram_bak=0 zram_prev_tmp="" zram_mutated=0
   local had_prev_zram_conf=0 had_prev_mem_conf=0
@@ -3067,8 +3186,30 @@ cmd_swap() {
 
   take_snapshot
   info "创建 ${size_mb}MB Swap 文件（${SWAPFILE}）..."
-  trap 'swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$SWAPFILE" || rm -f "$SWAPFILE"; cleanup_snapshot_if_idle; trap - INT TERM; exit 130' INT
-  trap 'swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$SWAPFILE" || rm -f "$SWAPFILE"; cleanup_snapshot_if_idle; trap - INT TERM; exit 143' TERM
+  local fstab_added=0
+  _cleanup_swap_interrupt() {
+    if swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$SWAPFILE"; then
+      swapoff "$SWAPFILE" >/dev/null 2>&1 || true
+    fi
+    if swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$SWAPFILE"; then
+      mkdir -p "$STATE_DIR" 2>/dev/null || true
+      : > "$SWAP_OWNED" 2>/dev/null || true
+    else
+      rm -f "$SWAPFILE" "$SWAP_OWNED"
+      [ -f "$SYSCTL_MEM" ] && grep -q 'foxvps-swap' "$SYSCTL_MEM" 2>/dev/null && rm -f "$SYSCTL_MEM"
+      if [ "${fstab_added:-0}" -eq 1 ] && [ -f /etc/fstab ] && grep -qE '^/swapfile[[:space:]]' /etc/fstab 2>/dev/null; then
+        local _fs_tmp
+        _fs_tmp="$(mktemp)" || _fs_tmp=""
+        if [ -n "$_fs_tmp" ] && awk '!/^\/swapfile[[:space:]]/' /etc/fstab > "$_fs_tmp" 2>/dev/null; then
+          replace_file_atomic /etc/fstab "$_fs_tmp" || true
+        fi
+        [ -n "$_fs_tmp" ] && rm -f "$_fs_tmp"
+      fi
+      cleanup_snapshot_if_idle
+    fi
+  }
+  trap '_cleanup_swap_interrupt; unset -f _cleanup_swap_interrupt; trap - INT TERM; exit 130' INT
+  trap '_cleanup_swap_interrupt; unset -f _cleanup_swap_interrupt; trap - INT TERM; exit 143' TERM
   if [ "$(detect_root_fstype)" = "btrfs" ]; then
     if command -v btrfs >/dev/null 2>&1; then
       btrfs filesystem mkswapfile --size "${size_mb}m" "$SWAPFILE" >/dev/null 2>&1 || {
@@ -3076,37 +3217,41 @@ cmd_swap() {
         install -m 600 /dev/null "$SWAPFILE"
         command -v chattr >/dev/null 2>&1 && chattr +C "$SWAPFILE" 2>/dev/null || warn "btrfs 未能执行 chattr +C"
         btrfs property set "$SWAPFILE" compression none 2>/dev/null || true
-        dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none || { rm -f "$SWAPFILE"; cleanup_snapshot_if_idle; trap - INT TERM; die "dd 创建失败"; }
+        dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none || { rm -f "$SWAPFILE"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "dd 创建失败"; }
       }
     else
       install -m 600 /dev/null "$SWAPFILE"
       command -v chattr >/dev/null 2>&1 && chattr +C "$SWAPFILE" 2>/dev/null || warn "btrfs 未能执行 chattr +C"
-      dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none || { rm -f "$SWAPFILE"; cleanup_snapshot_if_idle; trap - INT TERM; die "dd 创建失败"; }
+      dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none || { rm -f "$SWAPFILE"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "dd 创建失败"; }
     fi
   else
     install -m 600 /dev/null "$SWAPFILE"
     fallocate -l "${size_mb}M" "$SWAPFILE" 2>/dev/null \
       || dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none \
-      || { rm -f "$SWAPFILE"; cleanup_snapshot_if_idle; trap - INT TERM; die "创建 swapfile 失败"; }
+      || { rm -f "$SWAPFILE"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "创建 swapfile 失败"; }
   fi
 
   chmod 600 "$SWAPFILE"
   if ! mkswap "$SWAPFILE" >/dev/null 2>&1; then
-    rm -f "$SWAPFILE"; cleanup_snapshot_if_idle; trap - INT TERM; die "mkswap 失败，已清理"
+    rm -f "$SWAPFILE"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "mkswap 失败，已清理"
   fi
   if ! swapon "$SWAPFILE" 2>&1; then
-    rm -f "$SWAPFILE"; cleanup_snapshot_if_idle; trap - INT TERM; die "swapon 失败，已清理"
+    rm -f "$SWAPFILE"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "swapon 失败，已清理"
   fi
-  trap - INT TERM
   if ! grep -qE '^/swapfile[[:space:]]' /etc/fstab 2>/dev/null; then
-    append_line_safe /etc/fstab '/swapfile none swap sw 0 0' 2>/dev/null \
-      || warn "写入 /etc/fstab 失败，重启后需手动挂载 ${SWAPFILE}"
+    if append_line_safe /etc/fstab '/swapfile none swap sw 0 0' 2>/dev/null; then
+      fstab_added=1
+    else
+      warn "写入 /etc/fstab 失败，重启后需手动挂载 ${SWAPFILE}"
+    fi
   fi
   cat > "$SYSCTL_MEM" << EOF
 # foxvps-swap
 vm.swappiness = ${swappiness}
 EOF
   mkdir -p "$STATE_DIR"; : > "$SWAP_OWNED"
+  trap - INT TERM
+  unset -f _cleanup_swap_interrupt
 
   sysctl --system >/dev/null 2>&1 || true
   reapply_managed_sysctls
@@ -3207,7 +3352,7 @@ cmd_docker() {
       *) die "未知参数: $1" ;;
     esac
   done
-  [[ "$registry" =~ ^[A-Za-z0-9._:/-]+$ ]] || die "--registry 格式无效: ${registry}"
+  [[ "$registry" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]] || die "--registry 格式无效: ${registry}"
 
   if command -v docker >/dev/null 2>&1 && [ "$reinstall" -eq 0 ]; then
     info "检测到已安装 Docker: $(docker --version 2>/dev/null || echo unknown)"
@@ -3385,19 +3530,31 @@ apt_https_ready() {
 }
 
 save_apt_state_to_dir() {
-  local dir="$1" f base idx=0
-  mkdir -p "$dir"
-  : > "${dir}/.manifest"
+  local dir="$1" f base idx=0 mtmp rc=0
+  mkdir -p "$dir" || return 1
+  mtmp="${dir}/.manifest.tmp"
+  : > "$mtmp" || return 1
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     idx=$(( idx + 1 ))
     base="f_${idx}_$(basename "$f")"
-    printf '%s\t%s\n' "$base" "$f" >> "${dir}/.manifest"
     rm -f "${dir}/${base}" "${dir}/${base}.absent"
     if [ -f "$f" ]; then
-      cp -a "$f" "${dir}/${base}"
+      if ! cp -a "$f" "${dir}/${base}"; then
+        rm -f "${dir}/${base}"
+        rc=1
+        break
+      fi
     else
-      : > "${dir}/${base}.absent"
+      if ! : > "${dir}/${base}.absent"; then
+        rm -f "${dir}/${base}.absent"
+        rc=1
+        break
+      fi
+    fi
+    if ! printf '%s\t%s\n' "$base" "$f" >> "$mtmp"; then
+      rc=1
+      break
     fi
   done < <(
     {
@@ -3405,43 +3562,62 @@ save_apt_state_to_dir() {
       list_distro_apt_files
     } | awk '!seen[$0]++'
   )
+  if [ "$rc" -ne 0 ] || [ "$idx" -eq 0 ]; then
+    rm -f "$mtmp"
+    return 1
+  fi
+  mv -f "$mtmp" "${dir}/.manifest" || { rm -f "$mtmp"; return 1; }
 }
 
 restore_apt_from_dir() {
-  local dir="$1" base orig rc=0
+  local dir="$1" base orig rc=0 entries=0
   [ -s "${dir}/.manifest" ] || return 1
   while IFS=$'\t' read -r base orig; do
     [ -n "$base" ] && [ -n "$orig" ] || continue
+    entries=$(( entries + 1 ))
     if [ -f "${dir}/${base}" ]; then
       mkdir -p "$(dirname "$orig")" || { rc=1; continue; }
       cp -a "${dir}/${base}" "$orig" || rc=1
     elif [ -f "${dir}/${base}.absent" ]; then
       rm -f "$orig" || rc=1
+    else
+      rc=1
     fi
   done < "${dir}/.manifest"
+  [ "$entries" -gt 0 ] || return 1
   return "$rc"
 }
 
 backup_apt_orig_once() {
   if [ ! -f "$APT_OWNED" ]; then
     take_snapshot
-    save_apt_state_to_dir "$APT_BACKUP_DIR"
-    mkdir -p "$STATE_DIR"
-    : > "$APT_OWNED"
+    if ! save_apt_state_to_dir "$APT_BACKUP_DIR"; then
+      rm -rf "$APT_BACKUP_DIR"
+      cleanup_snapshot_if_idle
+      return 1
+    fi
+    mkdir -p "$STATE_DIR" || return 1
+    : > "$APT_OWNED" || return 1
     return 0
   fi
   # 二次换源时，若新增了尚未记录在 .manifest 中的发行版源文件，追加备份避免丢失
   local f idx=0 base
-  mkdir -p "$APT_BACKUP_DIR"
-  [ -f "${APT_BACKUP_DIR}/.manifest" ] || : > "${APT_BACKUP_DIR}/.manifest"
+  mkdir -p "$APT_BACKUP_DIR" || return 1
+  [ -f "${APT_BACKUP_DIR}/.manifest" ] || : > "${APT_BACKUP_DIR}/.manifest" || return 1
   idx="$(wc -l < "${APT_BACKUP_DIR}/.manifest" | tr -d ' ')"
   while IFS= read -r f; do
     [ -n "$f" ] && [ -f "$f" ] || continue
     if ! awk -F'\t' -v target="$f" '$2==target{found=1} END{exit !found}' "${APT_BACKUP_DIR}/.manifest" 2>/dev/null; then
       idx=$(( idx + 1 ))
       base="f_${idx}_$(basename "$f")"
-      cp -a "$f" "${APT_BACKUP_DIR}/${base}"
-      printf '%s\t%s\n' "$base" "$f" >> "${APT_BACKUP_DIR}/.manifest"
+      if ! cp -a "$f" "${APT_BACKUP_DIR}/${base}"; then
+        rm -f "${APT_BACKUP_DIR}/${base}"
+        return 1
+      fi
+      if ! printf '%s\t%s\n' "$base" "$f" >> "${APT_BACKUP_DIR}/.manifest"; then
+        rm -f "${APT_BACKUP_DIR}/${base}"
+        return 1
+      fi
     fi
   done < <(list_distro_apt_files)
 }
@@ -3667,7 +3843,7 @@ cmd_mirror() {
   esac
   [ -n "$codename" ] || die "无法从 /etc/os-release 识别 VERSION_CODENAME"
 
-  local scheme="https" label tmp_prev was_owned=0 mirror_committed=0 mirror_host_pat="" apt_err="" apt_ok=0
+  local scheme="https" label tmp_prev was_owned=0 apt_mutated=0 mirror_committed=0 mirror_host_pat="" apt_err="" apt_ok=0
   if [ "$use_http" -eq 1 ] || ! apt_https_ready; then
     scheme="http"
   fi
@@ -3684,9 +3860,15 @@ cmd_mirror() {
 
   [ -f "$APT_OWNED" ] && was_owned=1
   tmp_prev="$(mktemp -d)" || die "创建临时备份目录失败"
+  if ! save_apt_state_to_dir "$tmp_prev"; then
+    rm -rf "$tmp_prev"
+    die "备份当前软件源状态失败，未做任何修改"
+  fi
   _mirror_cleanup_on_exit() {
     if [ "${mirror_committed:-0}" -eq 0 ] && [ -n "${tmp_prev:-}" ] && [ -d "${tmp_prev:-}" ]; then
-      restore_apt_from_dir "$tmp_prev" || true
+      if [ "${apt_mutated:-0}" -eq 1 ]; then
+        restore_apt_from_dir "$tmp_prev" || true
+      fi
       [ "${was_owned:-0}" -eq 0 ] && rm -rf "$APT_BACKUP_DIR" "$APT_OWNED"
       cleanup_snapshot_if_idle
     fi
@@ -3695,8 +3877,10 @@ cmd_mirror() {
   trap '_mirror_cleanup_on_exit; unset -f _mirror_cleanup_on_exit' EXIT
   trap 'warn "换源已中断并还原原软件源"; exit 130' INT
   trap 'warn "换源已中断并还原原软件源"; exit 143' TERM
-  save_apt_state_to_dir "$tmp_prev"
-  backup_apt_orig_once
+  if ! backup_apt_orig_once; then
+    die "保存原始软件源备份失败，未修改系统软件源"
+  fi
+  apt_mutated=1
   write_apt_sources "$os_id" "$codename" "$arch" "$target" "$scheme"
 
   info "正在使用新源校验 apt-get update..."
@@ -3709,7 +3893,7 @@ cmd_mirror() {
       LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get "${APT_NET_OPTS[@]}" \
         -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false update -qq 9>&- && apt_ok=1 || apt_ok=0
     elif grep -qE 'Release file for .* is expired' <<< "$apt_err"; then
-      if [ -n "$mirror_host_pat" ] && awk -v pat="$mirror_host_pat" '/Release file for .* is expired/ && $0 ~ pat {hit=1} END{exit !hit}' <<< "$apt_err"; then
+      if [ -n "$mirror_host_pat" ] && MIRROR_HOST_PAT="$mirror_host_pat" awk '/Release file for .* is expired/ && $0 ~ ENVIRON["MIRROR_HOST_PAT"] {hit=1} END{exit !hit}' <<< "$apt_err"; then
         warn "新切换的 ${label} 镜像站自身 Release 文件已过期，将自动还原"
       else
         warn "检测到保留的第三方仓库 Release 文件已过期，保持 GPG 校验跳过 Valid-Until 重试校验新源..."
@@ -3778,8 +3962,11 @@ cmd_rollback() {
 
   if [ -f "$ZRAM_OWNED" ] || [ -f "$ZRAM_BACKUP" ]; then
     (cmd_zram --off) || warn "关闭 ZRAM 时出现警告，继续回滚其余项"
-  elif [ -f "$SYSCTL_MEM" ] && [ "$keep_swap_sysctl" -eq 0 ] && [ "$touched_mem" -eq 0 ]; then
-    info "检测到无托管标记的 ${SYSCTL_MEM}（可能为手动配置），未自动删除"
+  else
+    [ -f "$ZRAM_CONF" ] && info "检测到无托管标记的 ${ZRAM_CONF}（可能为手动配置），未自动删除"
+    if [ -f "$SYSCTL_MEM" ] && [ "$keep_swap_sysctl" -eq 0 ] && [ "$touched_mem" -eq 0 ]; then
+      info "检测到无托管标记的 ${SYSCTL_MEM}（可能为手动配置），未自动删除"
+    fi
   fi
 
   if [ "$purge_swap" -eq 1 ] && [ -f "$SWAP_OWNED" ]; then
@@ -3797,6 +3984,8 @@ cmd_rollback() {
   elif [ -f "$JOURNAL_OWNED" ]; then
     rm -f "$JOURNAL_CONF" "$JOURNAL_OWNED"
     systemctl restart systemd-journald 9>&- 2>/dev/null || true
+  elif [ -f "$JOURNAL_CONF" ]; then
+    info "检测到无托管标记的 ${JOURNAL_CONF}（可能为手动配置），未自动删除"
   fi
 
   local f2b_restored_from_backup=0
@@ -3809,15 +3998,15 @@ cmd_rollback() {
     fi
   elif [ -f "$F2B_OWNED" ]; then
     rm -f "$F2B_CONF" "$F2B_OWNED"
-    if systemctl is-active --quiet fail2ban 2>/dev/null; then
-      if [ -f /var/log/auth.log ]; then
-        systemctl restart fail2ban 9>&- 2>/dev/null || true
-      else
-        systemctl stop fail2ban 9>&- 2>/dev/null || true
-        systemctl disable fail2ban 9>&- >/dev/null 2>&1 || true
-        info "已停止并禁用 fail2ban（移除 ${F2B_CONF} 后系统无 /var/log/auth.log，保留默认配置重启会报错）"
-      fi
+    if [ -f /var/log/auth.log ]; then
+      systemctl is-active --quiet fail2ban 2>/dev/null && systemctl restart fail2ban 9>&- 2>/dev/null || true
+    elif systemctl is-active --quiet fail2ban 2>/dev/null || systemctl is-enabled --quiet fail2ban 2>/dev/null; then
+      systemctl stop fail2ban 9>&- 2>/dev/null || true
+      systemctl disable fail2ban 9>&- >/dev/null 2>&1 || true
+      info "已停止并禁用 fail2ban（移除 ${F2B_CONF} 后系统无 /var/log/auth.log，保留默认配置重启会报错）"
     fi
+  elif [ -f "$F2B_CONF" ]; then
+    info "检测到无托管标记的 ${F2B_CONF}（可能为手动配置），未自动删除"
   fi
 
   if [ -f "$APT_OWNED" ] && [ -d "$APT_BACKUP_DIR" ]; then

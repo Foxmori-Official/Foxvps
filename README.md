@@ -27,6 +27,8 @@ foxvps mirror     # 可选：切换或还原系统 APT 软件源（阿里云/清
 foxvps rollback   # 按快照回滚（默认保留 SSH 和 Swap）
 ```
 
+手动按后文教程自行创建的配置文件（如 journald、SSH drop-in、Fail2ban、`zram-generator.conf`、`99-zz-foxvps-*.conf`）不含脚本托管标记，运行 `foxvps rollback` 时会自动保留，不会误删。
+
 不想用脚本、想看清每一步具体改了什么，继续往下读手动教程。
 
 ## 配置顺序与取舍
@@ -354,7 +356,7 @@ sysctl -p /etc/sysctl.d/99-zz-foxvps-memory.conf
 swapon --show && zramctl
 ```
 
-*(手动创建的 `/etc/sysctl.d/99-zz-foxvps-memory.conf` 不含 Foxvps 托管标记，`foxvps rollback` 不会自动删除它，需按下方命令手动清理。)*
+*(手动创建的 `/etc/systemd/zram-generator.conf` 和 `/etc/sysctl.d/99-zz-foxvps-memory.conf` 不含 Foxvps 托管标记，`foxvps rollback` 不会自动删除它们，需按下方命令手动清理。)*
 
 使用纯 ZRAM 时 `vm.swappiness` 调高到 `100`、`vm.page-cluster` 设为 `0`，让系统积极压缩冷内存页腾出空间。如果精简云内核未编译 `zram` 模块导致启动失败，运行下面命令清理配置并恢复默认值，再改用方案 B：
 
