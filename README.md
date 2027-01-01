@@ -222,7 +222,16 @@ fi
 ss -tlnp | grep "${NEW_PORT}"
 ```
 
-Ubuntu 24.04 和 26.04 LTS 默认由 `ssh.socket` 接管端口，只重启 `ssh` 或 `sshd` 端口不会变化。如果 `/etc/systemd/system/ssh.socket.d/` 下已有自定义 `ListenStream` drop-in，或精简镜像缺少 `sshd-socket-generator`，还需创建 `/etc/systemd/system/ssh.socket.d/zz-foxvps-port.conf` 覆盖监听端口（或直接运行 `foxvps ssh-port 55555` 自动处理）。看到新端口已在监听后，另开终端用 `ssh -p 55555 root@你的VPS_IP` 测试登录。确认能登进去，再回到 VPS 执行 `ufw delete allow ssh`。如果 `ss -tlnp` 里看到 `22` 仍开着，用 `grep -rniE '^[[:space:]]*Port[[:space:]]+[0-9]+' /etc/ssh/` 检查并注释旧的 `Port 22`，再执行一次重启命令。
+Ubuntu 24.04 和 26.04 LTS 默认由 `ssh.socket` 接管端口，只重启 `ssh` 或 `sshd` 端口不会变化。如果 `/etc/systemd/system/ssh.socket.d/`、`/run/systemd/system/ssh.socket.d/` 或 `/usr/lib/systemd/system/ssh.socket.d/` 下存在自定义 `*.conf` drop-in，或精简镜像缺少 `sshd-socket-generator`，还需创建 `/etc/systemd/system/ssh.socket.d/zz-foxvps-port.conf`（必须先用空的 `ListenStream=` 清空继承项再写入新端口；默认双栈写 `BindIPv6Only=both` 与 `ListenStream=55555`，纯 IPv6 监听改用 `BindIPv6Only=ipv6-only` 与 `ListenStream=[::]:55555`），或直接运行 `foxvps ssh-port 55555` 自动处理：
+
+```ini
+[Socket]
+BindIPv6Only=both
+ListenStream=
+ListenStream=55555
+```
+
+看到新端口已在监听后，另开终端用 `ssh -p 55555 root@你的VPS_IP` 测试登录。确认能登进去，再回到 VPS 执行 `ufw delete allow ssh`。如果 `ss -tlnp` 里看到 `22` 仍开着，用 `grep -rniE '^[[:space:]]*Port[[:space:]]+[0-9]+' /etc/ssh/` 检查并注释旧的 `Port 22`，再执行一次重启命令。
 
 ### 3. 安装 Fail2ban 防爆破（推荐，保留密码登录时建议装）
 
