@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.20 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.21 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.20"
+VERSION="2.5.21"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -28,6 +28,8 @@ BACKUP_DIR="${STATE_DIR}/backups"
 SNAPSHOT="${STATE_DIR}/baseline.snapshot"
 LOCK_FILE="/run/foxvps.lock"
 LOCK_HELD=0
+_UFW_ALLOW_STAGE_DIR=""
+_UFW_ALLOW_MUTATED=0
 
 # 托管配置文件路径（99-zz- 晚于 Debian 12 的 99-sysctl.conf；00- 早于 50-cloud-init.conf；zz- 晚于 addresses.conf/override.conf）
 SYSCTL_BBR="/etc/sysctl.d/99-zz-foxvps-bbr.conf"
@@ -716,9 +718,10 @@ detect_default_iface() {
 }
 
 detect_root_qdisc() {
-  local iface="$1"
-  [ -n "$iface" ] || { echo "unknown"; return; }
-  LC_ALL=C tc qdisc show dev "$iface" 2>/dev/null | awk '$1=="qdisc"{for(i=1;i<=NF;i++) if($i=="root"){print $2; exit}}'
+  local iface="$1" q=""
+  [ -n "$iface" ] && command -v tc >/dev/null 2>&1 || { echo "unknown"; return; }
+  q="$(LC_ALL=C tc qdisc show dev "$iface" 2>/dev/null | awk '$1=="qdisc"{for(i=1;i<=NF;i++) if($i=="root"){print $2; exit}}')"
+  echo "${q:-unknown}"
 }
 
 iface_uses_fq() {
@@ -768,7 +771,9 @@ detect_root_total_gb() {
 }
 
 detect_root_fstype() {
-  LC_ALL=C df -T / 2>/dev/null | awk 'NR==2 {print $2}' || echo "unknown"
+  local fs=""
+  fs="$(LC_ALL=C df -PT / 2>/dev/null | awk 'NR==2 {print $2}')"
+  echo "${fs:-unknown}"
 }
 
 detect_timezone() {
@@ -2031,8 +2036,8 @@ print_compact_header() {
   virt="$(detect_virt)"
   ram_total="$(LC_ALL=C free -h 2>/dev/null | awk '/^Mem:/ {print $2}')"
   ram_avail="$(LC_ALL=C free -h 2>/dev/null | awk '/^Mem:/ {print $7}')"
-  disk_total="$(LC_ALL=C df -h / 2>/dev/null | awk 'NR==2 {print $2}')"
-  disk_avail="$(LC_ALL=C df -h / 2>/dev/null | awk 'NR==2 {print $4}')"
+  disk_total="$(LC_ALL=C df -Ph / 2>/dev/null | awk 'NR==2 {print $2}')"
+  disk_avail="$(LC_ALL=C df -Ph / 2>/dev/null | awk 'NR==2 {print $4}')"
   iface="$(detect_default_iface)"
   qdisc="$(detect_root_qdisc "$iface")"
   cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo ?)"
@@ -2077,9 +2082,9 @@ cmd_detect() {
   [ -n "$zram_line" ] || zram_line="未启用"
 
   root_fs="$(detect_root_fstype)"
-  root_info="$(LC_ALL=C df -h / 2>/dev/null | awk 'NR==2 {print $2 " 总计 / " $4 " 可用 (" $5 ")"}')"
-  tmp_fs="$(LC_ALL=C df -T /tmp 2>/dev/null | awk 'NR==2 {print $2}')"
-  tmp_info="$(LC_ALL=C df -h /tmp 2>/dev/null | awk 'NR==2 {print $2 " 总计 / " $4 " 可用"}')"
+  root_info="$(LC_ALL=C df -Ph / 2>/dev/null | awk 'NR==2 {print $2 " 总计 / " $4 " 可用 (" $5 ")"}')"
+  tmp_fs="$(LC_ALL=C df -PT /tmp 2>/dev/null | awk 'NR==2 {print $2}')"
+  tmp_info="$(LC_ALL=C df -Ph /tmp 2>/dev/null | awk 'NR==2 {print $2 " 总计 / " $4 " 可用"}')"
 
   iface="$(detect_default_iface)"
   qdisc="$(detect_root_qdisc "$iface")"
@@ -2207,9 +2212,15 @@ cmd_auto() {
 
   [ "$disk_gb" -le 10 ] && do_journal=1
   ssh_password_auth_enabled && do_f2b=1
-  local cur_def_qdisc="" can_check_qdisc=0
+  local cur_def_qdisc="" can_check_qdisc=0 qdisc_skip_reason=""
   cur_def_qdisc="$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "")"
-  [ -n "$iface" ] && command -v tc >/dev/null 2>&1 && can_check_qdisc=1
+  if ! command -v ip >/dev/null 2>&1 || ! command -v tc >/dev/null 2>&1; then
+    qdisc_skip_reason="缺少 ip/tc"
+  elif [ -z "$iface" ]; then
+    qdisc_skip_reason="未检测到默认路由网卡"
+  else
+    can_check_qdisc=1
+  fi
   if [ "$is_ctr" -eq 0 ] && { [ "$cur_cc" != "bbr" ] || [ "$cur_def_qdisc" != "fq" ] || { [ "$can_check_qdisc" -eq 1 ] && ! iface_uses_fq "$iface" && ! iface_has_custom_shaper "$iface"; }; }; then
     do_bbr=1
   fi
@@ -2249,14 +2260,14 @@ cmd_auto() {
     printf '  6. 网络加速: 容器虚拟化 (%s) 不支持修改内核 BBR，跳过\n' "$(detect_virt)"
   elif [ "$do_bbr" -eq 1 ]; then
     if [ "$can_check_qdisc" -eq 0 ]; then
-      printf '  6. 网络加速: 启用原生 BBR + default_qdisc=fq（缺少 ip/tc，仅写入 sysctl，现行网卡队列待重启生效）\n'
+      printf '  6. 网络加速: 启用原生 BBR + default_qdisc=fq（%s，仅写入 sysctl，现行网卡队列待重启生效）\n' "$qdisc_skip_reason"
     elif iface_has_custom_shaper "$iface"; then
       printf '  6. 网络加速: 启用原生 BBR + default_qdisc=fq（检测到 %s 已有自定义流控队列 %s，仅写入 sysctl 不替换现行队列）\n' "${iface:-主网卡}" "${cur_qdisc:-unknown}"
     else
       printf '  6. 网络加速: 启用原生 BBR + fq（并立即切换 %s 队列）\n' "${iface:-主网卡}"
     fi
   elif [ "$can_check_qdisc" -eq 0 ]; then
-    printf '  6. 网络加速: 已启用 BBR + default_qdisc=fq（缺少 ip/tc 未检查现行网卡队列），跳过\n'
+    printf '  6. 网络加速: 已启用 BBR + default_qdisc=fq（%s未检查现行网卡队列），跳过\n' "$qdisc_skip_reason"
   elif iface_has_custom_shaper "$iface"; then
     printf '  6. 网络加速: 已启用 BBR，检测到自定义流控队列 (%s)，跳过\n' "$cur_qdisc"
   else
@@ -2606,7 +2617,7 @@ ufw_has_scoped_allow() {
         sub(/\/tcp$/, "", s)
         if (s == "0.0.0.0/0" || s == "::/0" || s == "anywhere" || s == "any") return 0
         if (s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) return 1
-        if (s ~ /:/ && !is_port_spec(s) && s !~ /\/(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 1
+        if (s ~ /:.*:/ && s ~ /^[0-9a-f:.]+(\/[0-9]+)?$/ && !is_port_spec(s)) return 1
         return 0
       }
       function port_matches_spec(to_s, tp,    tl, n, dt, spec, k, parts, rng) {
@@ -2617,7 +2628,7 @@ ufw_has_scoped_allow() {
         spec = (n >= 2) ? dt[n] : dt[1]
         if (spec == "anywhere" || spec == "any") return 1
         if (spec ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 0
-        if (spec ~ /\./ || (spec ~ /:/ && !is_port_spec(spec))) { if (n == 1) return 1 }
+        if (n == 1 && is_ip_cidr(spec)) return 1
         sub(/\/tcp$/, "", spec)
         if (spec == "" || spec == "anywhere" || spec == "any") return 1
         if (tp == 22 && (spec == "ssh" || spec == "openssh")) return 1
@@ -2637,7 +2648,7 @@ ufw_has_scoped_allow() {
         if (tl == "anywhere" || tl == "anywhere/tcp") return 1
         if (tl ~ /[[:space:]]/) return 0
         if (tl ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 0
-        if (tl ~ /\./ || (tl ~ /:/ && !is_port_spec(tl))) return 0
+        if (is_ip_cidr(tl)) return 0
         return port_matches_spec(tl, tp)
       }
       {
@@ -2677,7 +2688,7 @@ ufw_has_scoped_allow() {
         from_has_src_port_or_app = 0
         if (from_part ~ /[[:space:]]/) from_has_src_port_or_app = 1
         else if (is_port_spec(from_l)) from_has_src_port_or_app = 1
-        else if (!from_is_any && from_l !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/ && from_l !~ /:/) from_has_src_port_or_app = 1
+        else if (!from_is_any && !is_ip_cidr(from_l)) from_has_src_port_or_app = 1
         n_dt = split(to_part, dt_arr, /[[:space:]]+/)
         dst_tok = (n_dt >= 1 ? dt_arr[1] : "")
         sub(/\/[Tt][Cc][Pp]$/, "", dst_tok)
@@ -2887,10 +2898,14 @@ ufw_has_scoped_allow() {
           _m_ok=1
           ufw_src_matches_ip "$cip" "${ev_src:-any}" deny || _m_ok=0
           if [ "$_m_ok" -eq 1 ] && [ -n "$ev_iface" ]; then
-            { [ -n "$route_dev" ] && [ "$ev_iface" = "$route_dev" ]; } || _m_ok=0
+            if [ -n "$route_dev" ]; then
+              [ "$ev_iface" = "$route_dev" ] || _m_ok=0
+            elif [ "$ev_iface" = "lo" ] && ! is_loopback_ip "$cip"; then
+              _m_ok=0
+            fi
           fi
-          if [ "$_m_ok" -eq 1 ] && [ -n "$ev_dst" ]; then
-            { [ -n "$local_ip" ] && ufw_src_matches_ip "$local_ip" "$ev_dst" deny; } || _m_ok=0
+          if [ "$_m_ok" -eq 1 ] && [ -n "$ev_dst" ] && [ -n "$local_ip" ]; then
+            ufw_src_matches_ip "$local_ip" "$ev_dst" deny || _m_ok=0
           fi
           [ "$_m_ok" -eq 1 ] && cip_denied=1
         fi
@@ -2960,7 +2975,7 @@ _ufw_first_blocking_num() {
       sub(/\/tcp$/, "", s)
       if (s == "0.0.0.0/0" || s == "::/0" || s == "anywhere" || s == "any") return 0
       if (s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) return 1
-      if (s ~ /:/ && !is_port_spec(s) && s !~ /\/(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 1
+      if (s ~ /:.*:/ && s ~ /^[0-9a-f:.]+(\/[0-9]+)?$/ && !is_port_spec(s)) return 1
       return 0
     }
     function port_matches_spec(to_s, tp,    tl, n, dt, spec, k, parts, rng) {
@@ -2975,9 +2990,7 @@ _ufw_first_blocking_num() {
       }
       if (spec == "anywhere" || spec == "any") return 1
       if (spec ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 0
-      if (spec ~ /\./ || (spec ~ /:/ && !is_port_spec(spec))) {
-        if (n == 1) return 1
-      }
+      if (n == 1 && is_ip_cidr(spec)) return 1
       sub(/\/tcp$/, "", spec)
       if (spec == "" || spec == "anywhere" || spec == "any") return 1
       if (tp == 22 && (spec == "ssh" || spec == "openssh")) return 1
@@ -2997,7 +3010,7 @@ _ufw_first_blocking_num() {
       if (tl == "anywhere" || tl == "anywhere/tcp") return 1
       if (tl ~ /[[:space:]]/) return 0
       if (tl ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 0
-      if (tl ~ /\./ || (tl ~ /:/ && !is_port_spec(tl))) return 0
+      if (is_ip_cidr(tl)) return 0
       return port_matches_spec(tl, tp)
     }
     function is_single_host_src(s) {
@@ -3061,7 +3074,7 @@ _ufw_first_blocking_num() {
         from_has_src_port_or_app = 1
       } else if (is_port_spec(from_l)) {
         from_has_src_port_or_app = 1
-      } else if (!from_is_any && from_l !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/ && from_l !~ /:/) {
+      } else if (!from_is_any && !is_ip_cidr(from_l)) {
         from_has_src_port_or_app = 1
       }
       n_to = split(to_part, to_dt, /[[:space:]]+/)
@@ -3712,6 +3725,7 @@ _ufw_insert_or_update_allow() {
     fi
     [[ "$blk" =~ ^[1-9][0-9]*$ ]] || return 1
     _ufw_did_mutate=1
+    _UFW_ALLOW_MUTATED=1
     ufw insert "$blk" allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
     if ufw_has_blocking_rule "$port" "$fam"; then
       ufw allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || true
@@ -3749,6 +3763,7 @@ _ufw_insert_or_update_allow() {
   fi
   if [ "$blk_rc" -eq 0 ] && [[ "$blk" =~ ^[1-9][0-9]*$ ]]; then
     _ufw_did_mutate=1
+    _UFW_ALLOW_MUTATED=1
     ufw insert "$blk" allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
     if ufw_has_blocking_rule "$port" "$fam"; then
       ufw allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || true
@@ -3808,6 +3823,7 @@ _ufw_insert_or_update_allow() {
   if [ "$fam" = "v6" ]; then
     warn "未能解析 UFW 离线 IPv6 规则编号，已使用 prepend 置顶放行 ${port}/tcp（如存在既有 Fail2ban/黑名单规则请手动检查顺序）"
     _ufw_did_mutate=1
+    _UFW_ALLOW_MUTATED=1
     ufw prepend allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
     if ufw_has_blocking_rule "$port" "$fam"; then
       ufw allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || true
@@ -3820,6 +3836,7 @@ _ufw_insert_or_update_allow() {
   else
     warn "未能解析 UFW 离线规则编号，已使用 prepend 置顶放行 ${port}/tcp（如存在既有 Fail2ban/黑名单规则请手动检查顺序）"
     _ufw_did_mutate=1
+    _UFW_ALLOW_MUTATED=1
     ufw prepend allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 \
       || ufw insert 1 allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 \
       || return 1
@@ -3840,6 +3857,7 @@ _ufw_insert_or_update_allow() {
 ufw_allow_ssh_port() {
   local port="$1" scope="${2:-both}" need_v4_pre=0 need_v6_pre=0
   local u_stage="" was_active=0 _ufw_did_mutate=0
+  _UFW_ALLOW_MUTATED=0
   if [ "$scope" != "v6" ]; then
     ufw_has_blocking_rule "$port" v4 && need_v4_pre=1
   fi
@@ -3854,18 +3872,25 @@ ufw_allow_ssh_port() {
   fi
   ufw_is_active && was_active=1
   u_stage="$(mktemp -d)" || return 1
+  _UFW_ALLOW_STAGE_DIR="$u_stage"
   if ! _ufw_stage_files "$u_stage"; then
     rm -rf "$u_stage"
+    _UFW_ALLOW_STAGE_DIR=""
     return 1
   fi
   if [ "$scope" = "both" ] && [ "$need_v4_pre" -eq 0 ] && [ "$need_v6_pre" -eq 0 ]; then
     _ufw_did_mutate=1
+    _UFW_ALLOW_MUTATED=1
     if ! ufw allow "${port}/tcp" comment 'Foxvps SSH' >/dev/null; then
-      _ufw_restore_staged_files "$u_stage" "$was_active" || true
+      if _ufw_restore_staged_files "$u_stage" "$was_active"; then
+        _UFW_ALLOW_MUTATED=0
+      fi
       rm -rf "$u_stage"
+      _UFW_ALLOW_STAGE_DIR=""
       return 1
     fi
     rm -rf "$u_stage"
+    _UFW_ALLOW_STAGE_DIR=""
     return 0
   fi
 
@@ -3875,11 +3900,15 @@ ufw_allow_ssh_port() {
       _ufw_insert_or_update_allow "$port" v4 || v4_ok=0
     else
       _ufw_did_mutate=1
+      _UFW_ALLOW_MUTATED=1
       ufw allow proto tcp from 0.0.0.0/0 to any port "$port" comment 'Foxvps SSH' >/dev/null || v4_ok=0
     fi
     if [ "$v4_ok" -eq 0 ]; then
-      [ "$_ufw_did_mutate" -eq 1 ] && { _ufw_restore_staged_files "$u_stage" "$was_active" || true; }
+      if [ "$_ufw_did_mutate" -eq 1 ] && _ufw_restore_staged_files "$u_stage" "$was_active"; then
+        _UFW_ALLOW_MUTATED=0
+      fi
       rm -rf "$u_stage"
+      _UFW_ALLOW_STAGE_DIR=""
       return 1
     fi
   fi
@@ -3890,15 +3919,20 @@ ufw_allow_ssh_port() {
       _ufw_insert_or_update_allow "$port" v6 || v6_ok=0
     else
       _ufw_did_mutate=1
+      _UFW_ALLOW_MUTATED=1
       ufw allow proto tcp from ::/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || v6_ok=0
     fi
     if [ "$v6_ok" -eq 0 ]; then
-      [ "$_ufw_did_mutate" -eq 1 ] && { _ufw_restore_staged_files "$u_stage" "$was_active" || true; }
+      if [ "$_ufw_did_mutate" -eq 1 ] && _ufw_restore_staged_files "$u_stage" "$was_active"; then
+        _UFW_ALLOW_MUTATED=0
+      fi
       rm -rf "$u_stage"
+      _UFW_ALLOW_STAGE_DIR=""
       return 1
     fi
   fi
   rm -rf "$u_stage"
+  _UFW_ALLOW_STAGE_DIR=""
   return 0
 }
 
@@ -4007,6 +4041,8 @@ cmd_ufw() {
   take_snapshot
 
   local ufw_stage_tmp="" ufw_mutated=0
+  _UFW_ALLOW_MUTATED=0
+  _UFW_ALLOW_STAGE_DIR=""
   ufw_stage_tmp="$(mktemp -d)" || { cleanup_snapshot_if_idle; die "创建 UFW 回滚临时目录失败"; }
   if ! _ufw_stage_files "$ufw_stage_tmp"; then
     rm -rf "$ufw_stage_tmp"
@@ -4015,7 +4051,11 @@ cmd_ufw() {
   fi
 
   _rollback_cmd_ufw_attempt() {
-    if [ "${ufw_mutated:-0}" -eq 1 ] && [ -n "${ufw_stage_tmp:-}" ] && [ -d "${ufw_stage_tmp:-}" ]; then
+    if [ -n "${_UFW_ALLOW_STAGE_DIR:-}" ]; then
+      rm -rf "$_UFW_ALLOW_STAGE_DIR"
+      _UFW_ALLOW_STAGE_DIR=""
+    fi
+    if { [ "${ufw_mutated:-0}" -eq 1 ] || [ "${_UFW_ALLOW_MUTATED:-0}" -eq 1 ]; } && [ -n "${ufw_stage_tmp:-}" ] && [ -d "${ufw_stage_tmp:-}" ]; then
       if [ "$was_active" -eq 0 ]; then
         ufw_is_active && { ufw disable >/dev/null 2>&1 || true; }
         _ufw_restore_staged_files "$ufw_stage_tmp" 0 || true
@@ -4023,6 +4063,7 @@ cmd_ufw() {
         _ufw_restore_staged_files "$ufw_stage_tmp" 1 || true
       fi
     fi
+    _UFW_ALLOW_MUTATED=0
     [ -n "${ufw_stage_tmp:-}" ] && rm -rf "$ufw_stage_tmp"
     [ "$was_active" -eq 0 ] && cleanup_snapshot_if_idle
   }
@@ -4038,11 +4079,11 @@ cmd_ufw() {
         die "检测到 SSH 端口 ${p}/tcp 的跨族或作用域防火墙冲突，已中止启用并回滚本次 UFW 改动"
       fi
       if [ "$p_scope" != "SKIP" ]; then
-        ufw_mutated=1
         if ! ufw_allow_ssh_port "$p" "$p_scope"; then
           trap - INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt
           die "UFW 放行 SSH 端口 ${p} 失败，已中止启用并回滚本次 UFW 改动"
         fi
+        ufw_mutated=1
       fi
       allowed_ssh=$(( allowed_ssh + 1 ))
     fi
@@ -4117,17 +4158,64 @@ restart_ssh_daemon() {
   fi
 }
 
+_ssh_socket_listens_port() {
+  local port="$1" req_v4="${2:-0}" sock_cur="" cur_bv6="" sys_v6only="0" v6_is_only=0
+  local sline stok stok_l sp="" has_any=0 has_v4=0
+  local -a sock_toks=()
+  sock_cur="$(LC_ALL=C systemctl show -p Listen --value ssh.socket 2>/dev/null || true)"
+  [ -n "$sock_cur" ] || return 1
+  cur_bv6="$(LC_ALL=C systemctl show -p BindIPv6Only --value ssh.socket 2>/dev/null || true)"
+  [ -r /proc/sys/net/ipv6/bindv6only ] && sys_v6only="$(tr -d '[:space:]' < /proc/sys/net/ipv6/bindv6only 2>/dev/null || echo 0)"
+  if [ "$cur_bv6" = "ipv6-only" ] || { [ "$cur_bv6" != "both" ] && [ "$sys_v6only" = "1" ]; }; then
+    v6_is_only=1
+  fi
+  while IFS= read -r sline || [ -n "$sline" ]; do
+    [ -n "$sline" ] || continue
+    read -r -a sock_toks <<< "$sline"
+    for stok in "${sock_toks[@]}"; do
+      [[ "$stok" == "("* ]] && continue
+      stok_l="$(ascii_lower "$stok")"
+      if [[ "$stok_l" =~ ^127\. ]] || [[ "$stok_l" =~ ^\[?::1\]?: ]] || [[ "$stok_l" =~ ^\[?::ffff:127\. ]]; then
+        continue
+      fi
+      sp=""
+      if [[ "$stok" =~ ^[0-9]+$ ]]; then
+        sp="$(( 10#$stok ))"
+        [ "$sp" -eq "$port" ] && { has_any=1; has_v4=1; }
+      elif [[ "$stok" =~ ^\*:([0-9]+)$ ]] || [[ "$stok" =~ ^0\.0\.0\.0:([0-9]+)$ ]] || [[ "$stok" =~ ^[^:\[]+:([0-9]+)$ ]]; then
+        sp="$(( 10#${BASH_REMATCH[1]} ))"
+        [ "$sp" -eq "$port" ] && { has_any=1; has_v4=1; }
+      elif [[ "$stok" =~ ^\[::\]:([0-9]+)$ ]]; then
+        sp="$(( 10#${BASH_REMATCH[1]} ))"
+        if [ "$sp" -eq "$port" ]; then
+          has_any=1
+          [ "$v6_is_only" -eq 0 ] && has_v4=1
+        fi
+      elif [[ "$stok" =~ ^\[.+\]:([0-9]+)$ ]]; then
+        sp="$(( 10#${BASH_REMATCH[1]} ))"
+        [ "$sp" -eq "$port" ] && has_any=1
+      fi
+    done
+  done <<< "$sock_cur"
+  if [ "$req_v4" -eq 1 ]; then
+    [ "$has_v4" -eq 1 ]
+  else
+    [ "$has_any" -eq 1 ]
+  fi
+}
+
 ssh_listening_on_port() {
-  local port="$1" need_v4="${2:-0}" bind_v6only_unit="" sys_v6only="0" sock_active=0
+  local port="$1" need_v4="${2:-0}" bind_v6only_unit="" sys_v6only="0" sock_active=0 sock_dual_ok=0
   local trusted_pids=""
-  if systemctl is-active --quiet ssh.socket 2>/dev/null; then
+  if systemctl is-active --quiet ssh.socket 2>/dev/null && _ssh_socket_listens_port "$port" 0; then
     sock_active=1
+    _ssh_socket_listens_port "$port" 1 && sock_dual_ok=1
     bind_v6only_unit="$(LC_ALL=C systemctl show -p BindIPv6Only --value ssh.socket 2>/dev/null || true)"
   fi
   [ -r /proc/sys/net/ipv6/bindv6only ] && sys_v6only="$(tr -d '[:space:]' < /proc/sys/net/ipv6/bindv6only 2>/dev/null || echo 0)"
   trusted_pids="$(_ssh_trusted_pids)"
   if command -v ss >/dev/null 2>&1; then
-    LC_ALL=C ss -tlnp 2>/dev/null | awk -v p=":${port}" -v need_v4="$need_v4" -v bv6="$bind_v6only_unit" -v sv6="$sys_v6only" -v tpids="$trusted_pids" -v sock_act="$sock_active" '
+    LC_ALL=C ss -tlnp 2>/dev/null | awk -v p=":${port}" -v need_v4="$need_v4" -v bv6="$bind_v6only_unit" -v sv6="$sys_v6only" -v tpids="$trusted_pids" -v sock_act="$sock_active" -v sock_dual_ok="$sock_dual_ok" '
       {
         addr = $4
         if (addr !~ p"$") next
@@ -4147,7 +4235,7 @@ ssh_listening_on_port() {
         if (!is_trusted_sshd && !is_trusted_p1) next
         if (addr ~ /^(\[::\]|\*):/) {
           found_v6 = 1
-          if (is_trusted_p1 && (bv6 == "both" || (bv6 != "ipv6-only" && sv6 == "0"))) sock_dual = 1
+          if (is_trusted_p1 && sock_dual_ok == 1 && (bv6 == "both" || (bv6 != "ipv6-only" && sv6 == "0"))) sock_dual = 1
         } else if (addr ~ /^\[/) {
           found_v6 = 1
         } else {
@@ -4163,7 +4251,7 @@ ssh_listening_on_port() {
   elif command -v netstat >/dev/null 2>&1; then
     local ns_out=""
     ns_out="$(LC_ALL=C netstat -tlnpW 2>/dev/null)" || ns_out="$(LC_ALL=C netstat -tlnp 2>/dev/null || true)"
-    printf '%s\n' "$ns_out" | awk -v p=":${port}" -v need_v4="$need_v4" -v bv6="$bind_v6only_unit" -v sv6="$sys_v6only" -v tpids="$trusted_pids" -v sock_act="$sock_active" '
+    printf '%s\n' "$ns_out" | awk -v p=":${port}" -v need_v4="$need_v4" -v bv6="$bind_v6only_unit" -v sv6="$sys_v6only" -v tpids="$trusted_pids" -v sock_act="$sock_active" -v sock_dual_ok="$sock_dual_ok" '
       $6 == "LISTEN" && $7 ~ /^[0-9]+\// {
         addr = $4
         if (addr !~ p"$") next
@@ -4176,7 +4264,7 @@ ssh_listening_on_port() {
         if (!is_trusted_sshd && !is_trusted_p1) next
         if (addr ~ /^(:::|\*:)/) {
           found_v6 = 1
-          if (is_trusted_p1 && (bv6 == "both" || (bv6 != "ipv6-only" && sv6 == "0"))) sock_dual = 1
+          if (is_trusted_p1 && sock_dual_ok == 1 && (bv6 == "both" || (bv6 != "ipv6-only" && sv6 == "0"))) sock_dual = 1
         } else if (addr ~ /^(0\.0\.0\.0:|[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:)/) {
           found_v4 = 1
         } else {
@@ -4244,7 +4332,7 @@ ssh_listening_on_port() {
     ' /proc/net/tcp6; then
       found_v6=1
       if [ -n "${pid1_inodes// /}" ] && awk -v hp=":${hex_p}" -v p1inodes="$pid1_inodes" 'NR>1 && $4=="0A" && $2 ~ ("^00000000000000000000000000000000" hp "$") && index(p1inodes, " " $10 " ") > 0 {hit=1} END{exit !hit}' /proc/net/tcp6; then
-        if [ "$sock_active" -eq 1 ] && { [ "$bind_v6only_unit" = "both" ] || { [ "$bind_v6only_unit" != "ipv6-only" ] && [ "$sys_v6only" = "0" ]; }; }; then
+        if [ "$sock_active" -eq 1 ] && [ "$sock_dual_ok" -eq 1 ] && { [ "$bind_v6only_unit" = "both" ] || { [ "$bind_v6only_unit" != "ipv6-only" ] && [ "$sys_v6only" = "0" ]; }; }; then
           sock_dual=1
         fi
       fi
@@ -4446,17 +4534,24 @@ cmd_ssh_port() {
   old_ports="$(detect_ssh_ports)"
   port_tmp="$(mktemp -d)" || { cleanup_snapshot_if_idle; die "创建临时备份目录失败"; }
 
+  _UFW_ALLOW_MUTATED=0
+  _UFW_ALLOW_STAGE_DIR=""
   _rollback_ssh_port_attempt() {
+    if [ -n "${_UFW_ALLOW_STAGE_DIR:-}" ]; then
+      rm -rf "$_UFW_ALLOW_STAGE_DIR"
+      _UFW_ALLOW_STAGE_DIR=""
+    fi
     if [ "${ssh_mutated:-0}" -eq 1 ]; then
       restore_ssh_port_files "$port_tmp" "$had_conf" "$had_sock" "$had_leg_sock"
     fi
-    if [ "${ufw_mutated:-0}" -eq 1 ] && [ "${ufw_staged:-0}" -eq 1 ]; then
+    if { [ "${ufw_mutated:-0}" -eq 1 ] || [ "${_UFW_ALLOW_MUTATED:-0}" -eq 1 ]; } && [ "${ufw_staged:-0}" -eq 1 ]; then
       if _ufw_restore_staged_files "${port_tmp}/ufw" 1; then
         info "已同步还原修改前的 UFW 规则并重载"
       else
         warn "还原修改前的 UFW 规则失败，请手动检查 ufw status numbered"
       fi
     fi
+    _UFW_ALLOW_MUTATED=0
     if [ "${created_port_bak:-0}" -eq 1 ]; then
       rm -f "$SSH_PORT_BACKUP" "${SSH_PORT_BACKUP}.absent"
     fi
@@ -4478,9 +4573,14 @@ cmd_ssh_port() {
     had_leg_sock=1; cp -a "$SSH_SOCKET_DROPIN_LEGACY" "${port_tmp}/sock_leg.conf" || { trap - INT TERM; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"; cleanup_snapshot_if_idle; die "备份 ${SSH_SOCKET_DROPIN_LEGACY} 失败"; }
   fi
 
-  local check_v4_fallback=0 trusted_pids_nv4=""
+  local check_v4_fallback=0 trusted_pids_nv4="" sock_v4_ports=" " _op_nv4
   trusted_pids_nv4="$(_ssh_trusted_pids)"
-  if command -v ss >/dev/null 2>&1 && LC_ALL=C ss -tlnp 2>/dev/null | awk -v ps=" ${old_ports} " -v tpids="$trusted_pids_nv4" -v sock_act="$sock_was_active" '
+  if [ "$sock_was_active" -eq 1 ]; then
+    for _op_nv4 in $old_ports; do
+      is_valid_port "$_op_nv4" && _ssh_socket_listens_port "$_op_nv4" 1 && sock_v4_ports+="${_op_nv4} "
+    done
+  fi
+  if command -v ss >/dev/null 2>&1 && LC_ALL=C ss -tlnp 2>/dev/null | awk -v ps=" ${old_ports} " -v tpids="$trusted_pids_nv4" -v sock_act="$sock_was_active" -v sv4p="$sock_v4_ports" '
     {
       addr = $4
       if (addr ~ /^127\./ || addr ~ /^\[/) next
@@ -4494,7 +4594,7 @@ cmd_ssh_port() {
         q2 = index(substr(tok, 2), "\"")
         comm = substr(tok, 2, q2 - 1)
         pid = substr(tok, q2 + 7)
-        if ((sock_act == 1 && pid == "1" && (comm == "systemd" || comm == "init")) || (comm == "sshd" && index(tpids, " " pid " ") > 0)) ok = 1
+        if ((sock_act == 1 && pid == "1" && (comm == "systemd" || comm == "init") && index(sv4p, " " p " ") > 0) || (comm == "sshd" && index(tpids, " " pid " ") > 0)) ok = 1
       }
       if (ok) found = 1
     }
@@ -4583,11 +4683,11 @@ cmd_ssh_port() {
         die "暂存 UFW 规则文件失败，已中止修改"
       fi
       ufw_staged=1
-      ufw_mutated=1
       if ! ufw_allow_ssh_port "$port" "$ufw_scope"; then
         trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"
         die "UFW 放行新端口 ${port} 失败"
       fi
+      ufw_mutated=1
       ok "已在 UFW 放行 ${port}/tcp（${ufw_scope}）"
     fi
   fi
@@ -7053,7 +7153,13 @@ cmd_rollback() {
       if [ "$rb_stage_ok" -eq 0 ]; then
         [ -n "$rb_ssh_tmp" ] && rm -rf "$rb_ssh_tmp"
       else
+        _UFW_ALLOW_MUTATED=0
+        _UFW_ALLOW_STAGE_DIR=""
         _restore_rb_ssh_cur() {
+          if [ -n "${_UFW_ALLOW_STAGE_DIR:-}" ]; then
+            rm -rf "$_UFW_ALLOW_STAGE_DIR"
+            _UFW_ALLOW_STAGE_DIR=""
+          fi
           if [ "$had_cur_port" -eq 1 ]; then
             restore_file_atomic "${rb_ssh_tmp}/port.conf" "$SSH_PORT_CONF" || warn "恢复暂存 ${SSH_PORT_CONF} 失败"
           elif [ "$rb_port_acted" -ne 0 ]; then
@@ -7072,9 +7178,10 @@ cmd_rollback() {
           if [ "$had_cur_leg" -eq 1 ]; then
             restore_file_atomic "${rb_ssh_tmp}/sock_leg.conf" "$SSH_SOCKET_DROPIN_LEGACY" || warn "恢复暂存 ${SSH_SOCKET_DROPIN_LEGACY} 失败"
           fi
-          if [ "${rb_ufw_mutated:-0}" -eq 1 ] && [ "${rb_ufw_staged:-0}" -eq 1 ]; then
+          if { [ "${rb_ufw_mutated:-0}" -eq 1 ] || [ "${_UFW_ALLOW_MUTATED:-0}" -eq 1 ]; } && [ "${rb_ufw_staged:-0}" -eq 1 ]; then
             _ufw_restore_staged_files "${rb_ssh_tmp}/ufw" 1 || warn "还原回滚前 UFW 规则失败，请手动检查 ufw status numbered"
           fi
+          _UFW_ALLOW_MUTATED=0
           systemctl daemon-reload 9>&- 2>/dev/null || true
         }
         local rb_sock_was_active=0
@@ -7118,12 +7225,12 @@ cmd_rollback() {
                 fi
                 rb_ufw_staged=1
               fi
-              rb_ufw_mutated=1
               if ! ufw_allow_ssh_port "$rb_p" "$rb_scope"; then
                 warn "回滚前 UFW 放行 SSH 端口 ${rb_p}/tcp 失败，已中止 SSH 回滚并还原现场"
                 rb_ufw_ok=0
                 break
               fi
+              rb_ufw_mutated=1
             fi
           done
         fi
@@ -7245,10 +7352,13 @@ cmd_rollback() {
           is_valid_port "$fb_p" || continue
           fb_scope="$(_ufw_plan_ssh_port_scope "$fb_p")" || fb_scope="SKIP"
           case "$fb_scope" in
-            both|v4|v6) ufw_allow_ssh_port "$fb_p" "$fb_scope" || true ;;
+            both|v4|v6) (trap 'rm -rf "${_UFW_ALLOW_STAGE_DIR:-}"' EXIT; trap 'rm -rf "${_UFW_ALLOW_STAGE_DIR:-}"; exit 130' INT; trap 'rm -rf "${_UFW_ALLOW_STAGE_DIR:-}"; exit 143' TERM; ufw_allow_ssh_port "$fb_p" "$fb_scope") || true ;;
           esac
         done
       fi
+    elif [ -f "$UFW_OWNED" ]; then
+      rm -f "$UFW_OWNED"
+      info "基线快照记录 UFW 原本已启用，保留 UFW 运行并已清理托管标记"
     fi
     local init_tz_done=1
     if [ "$touched_init" -eq 1 ] && [ -n "${TIMEZONE:-}" ]; then
