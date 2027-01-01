@@ -14,7 +14,7 @@
 | 一键开 ZRAM | 加载 `zram` 模块或装 `systemd-zram-generator`，挂高优先级 `zram0` | 低-中 | 用发行版官方 `systemd-zram-generator` |
 | 一键日志瘦身 | `journalctl --vacuum-size` 并限制 `journald` 上限 | 低 | 系统默认已有 10% / 4GB 上限，一般不用管；小盘需要时写 `journald.conf.d` |
 | 一键改 SSH 端口 | 改端口配置、放行防火墙、重启服务（Ubuntu 24.04+ 需重启 `ssh.socket`） | 高 | 手动分步做并保留旧窗口测试 |
-| 一键装 Fail2ban | 装包并写监牢配置（需 `backend = systemd` 并同步端口） | 中 | 保留密码登录时按 [README 第二步](../README.md#3-安装-fail2ban-防爆破推荐保留密码登录时建议装) 配置 |
+| 一键装 Fail2ban | 装包并写监牢配置（需 `backend = systemd` 并同步端口） | 中 | 保留密码登录时按 [README 第三步](../README.md#3-安装-fail2ban-防爆破推荐保留密码登录时建议装) 配置 |
 | 一键装 Docker | 配置官方 APT 源与 GPG，安装引擎与 Compose 插件 | 中 | 用 `get.docker.com`，内部服务端口绑定 `127.0.0.1` |
 | 一键装 WARP | 创建 WireGuard 虚拟网卡，改路由/DNS 或开本地 SOCKS5 | 中 | 全局模式会增延迟并有断 SSH 风险 |
 | YABS / 融合怪 / NextTrace | 测磁盘、网速、路由，查询外部 IP 库与流媒体接口 | 只读为主 | 用活跃官方源，注意高负载和报告上传选项 |

@@ -6,13 +6,13 @@
 
 ## 配置顺序与取舍
 
-网上不少初始化教程习惯先装软件、改时区、装 Fail2ban，最后才想起来验机和配 SSH 密钥。实际动手时，下面这个顺序更少返工，也清楚哪些步骤可以跳过：
+按下面这个顺序操作，先摸清机器底细、装齐基础工具再配置防火墙和防爆破，能少走弯路：
 
 | 阶段 | 要做的事 | 建议 | 说明 |
 | --- | --- | --- | --- |
 | [一、先摸底、先验机](#一先摸底先验机) | 查系统架构、测 IO、回程和 IP | 必做 | 容器机做不了 SWAP 和换核；机器不行趁退款期直接退 |
-| [二、安全底线](#二安全底线防火墙防爆破与-ssh-加固) | UFW、改 SSH 端口、Fail2ban；按需配密钥 | 必做 | 保留密码登录时建议配 UFW、强密码加 Fail2ban；密钥登录门槛稍高，按需选做 |
-| [三、系统基础与对时](#三更新系统基础工具与时区) | 更新软件、装必要包、上海时区 | 必做 | 按需装工具，不必把 `nano`+`vim`、`tmux`+`screen` 全装一遍 |
+| [二、系统基础与对时](#二更新系统基础工具与时区) | 更新软件、装必要包、上海时区 | 必做 | 按需装工具，不必把 `nano`+`vim`、`tmux`+`screen` 全装一遍 |
+| [三、安全底线](#三安全底线防火墙防爆破与-ssh-加固) | UFW、改 SSH 端口、Fail2ban；按需配密钥 | 必做 | 保留密码登录时建议配 UFW、强密码加 Fail2ban；密钥登录门槛稍高，按需选做 |
 | [四、内存配置](#四按内存规格配置-zram-与-swap) | 按内存选 ZRAM / SWAP | 看情况 | 512M–1G 优先 ZRAM，1G–4G 常规盘机选 SWAP 或 ZSWAP，4G 以上可不动 |
 | [五、网络与 TCP 调优](#五网络与-tcp-调优) | 原生 BBR + `fq`；进阶按实测调优 | 推荐 | 先开 2 行原生 BBR；单线程跑不满再看 [TCP 调优详解](docs/tcp-tuning.md) |
 | [六、按需工具](#六按需业务工具docker-与-warp) | Docker 与 Cloudflare WARP | 按需 | 用不到就别装；装 Docker 注意内部端口绑 `127.0.0.1`，避免绕过 UFW |
@@ -56,13 +56,89 @@ nexttrace 211.136.192.6
 
 ---
 
-## 二、安全底线：防火墙、防爆破与 SSH 加固
+## 二、更新系统、基础工具与时区
+
+### 1. 更新系统与基础包
+
+新开的 VPS 镜像通常是几个月前构建的，先更新软件包补齐已知漏洞，再装后续常用的命令：
+
+```bash
+apt update && apt upgrade -y
+apt install -y sudo curl wget ca-certificates ufw
+```
+
+这两行里每一项的作用如下：
+
+| 命令 / 包名 | 作用 | 不装/不跑会怎样 |
+| --- | --- | --- |
+| `apt update` | 刷新本地软件目录清单 | 只更新清单不改程序；不跑可能拉不到最新包信息 |
+| `apt upgrade -y` | 把已装软件升级到新版并打安全补丁 | `-y` 自动确认，不需手动逐次按回车 |
+| `sudo` | 让普通用户临时以管理员权限执行命令 | 部分 Debian 最小化镜像默认没带 |
+| `curl` / `wget` | 命令行下载与请求网址 | 拉脚本、测试接口都要用 |
+| `ca-certificates` | 系统的 HTTPS 根证书库 | 缺少它时请求 `https://` 会报证书验证失败 |
+| `ufw` | 防火墙规则管理工具 | 下一步开启防火墙用到 |
+
+不少帖子还会推荐一次性装十几个工具。其实没必要把 `nano` 和 `vim`、`tmux` 和 `screen` 成对装上，用不上的 `python3-pip` 也可以先留着需要再装。平时敲命令排障的话，补下面这几个就够顺手：
+
+```bash
+apt install -y nano htop tmux git lsof jq unzip
+```
+
+其中 `tmux` 用来在服务器后台挂会话，跑长测试前开一个，电脑断网也不会打断任务；`htop` 用来直观查看 CPU、内存和进程占用。
+
+### 2. 设置上海时区与检查对时
+
+海外机默认多用 UTC 时间，和北京时间差 8 小时。改时区只改变显示方式，更关键的是确认 NTP 自动对时处于开启状态——时间偏差过大，HTTPS 证书校验、2FA 动态验证码和部分加密协议会直接报错。
+
+```bash
+timedatectl set-timezone Asia/Shanghai
+timedatectl
+```
+
+输出中能看到 `Time zone: Asia/Shanghai` 和 `System clock synchronized: yes`。
+
+若以后运行 `sudo` 时出现 `sudo: unable to resolve host xxx: Name or service not known`，说明系统主机名没写进本地解析，不影响命令执行，补一行即可消除：
+
+```bash
+grep -q "$(hostname)" /etc/hosts || echo "127.0.0.1 $(hostname)" >> /etc/hosts
+```
+
+### 3. 限制系统日志大小（可选，10GB 以内小硬盘再做）
+
+`systemd-journald` 默认已有限制（分区容量的 10%、最多 4GB），20GB 以上硬盘正常使用不用管。只有 5GB–10GB 极小硬盘想多腾出几百 MB 空间时，再用独立的 drop-in 文件压到总计 `200M`、单文件 `50M`：
+
+```bash
+journalctl --vacuum-size=200M
+
+mkdir -p /etc/systemd/journald.conf.d
+cat > /etc/systemd/journald.conf.d/99-foxvps.conf << 'EOF'
+[Journal]
+SystemMaxUse=200M
+SystemMaxFileSize=50M
+EOF
+
+systemctl restart systemd-journald
+journalctl --disk-usage
+```
+
+执行清理时提示 `freed 0B`，说明当前日志还不到 `200M`，属于正常情况。
+
+### 4. 自动安全更新（按需）
+
+个人长期在线、平时很少登录巡检的服务器，可以装 `unattended-upgrades` 自动拉取官方安全补丁。需要自己控制重启和维护窗口的生产机可以不装：
+
+```bash
+apt install -y unattended-upgrades
+dpkg-reconfigure -plow unattended-upgrades
+```
+
+---
+
+## 三、安全底线：防火墙、防爆破与 SSH 加固
 
 公网 IP 接上网几分钟就会收到 22 端口的扫描尝试。先配置防火墙、改端口或装上 Fail2ban，再根据自己多设备登录的习惯决定要不要换成密钥登录。
 
 ### 1. 开启 UFW 防火墙（必做）
-
-如果系统还没装 `ufw`，先运行 `apt update && apt install -y ufw`。
 
 开启防火墙前必须先放行当前 SSH 端口，否则执行 `ufw enable` 后连接会直接断开。
 
@@ -170,84 +246,6 @@ sshd -T | grep -E '^(passwordauthentication|pubkeyauthentication) '
 ```
 
 如果输出里仍是 `passwordauthentication yes`，通常是云镜像自带的 `/etc/ssh/sshd_config.d/50-cloud-init.conf` 排在前面先被读取了。SSH 同名参数遵循“先读到的生效”，跑 `grep -rn PasswordAuthentication /etc/ssh/` 找到对应行改成 `no` 或注释掉，再重载服务并复查一次。
-
----
-
-## 三、更新系统、基础工具与时区
-
-### 1. 更新系统与基础包
-
-新开的 VPS 镜像通常是几个月前构建的，先更新软件包补齐已知漏洞，再装后续常用的命令：
-
-```bash
-apt update && apt upgrade -y
-apt install -y sudo curl wget ca-certificates ufw
-```
-
-这两行里每一项的作用如下：
-
-| 命令 / 包名 | 作用 | 不装/不跑会怎样 |
-| --- | --- | --- |
-| `apt update` | 刷新本地软件目录清单 | 只更新清单不改程序；不跑可能拉不到最新包信息 |
-| `apt upgrade -y` | 把已装软件升级到新版并打安全补丁 | `-y` 自动确认，不需手动逐次按回车 |
-| `sudo` | 让普通用户临时以管理员权限执行命令 | 部分 Debian 最小化镜像默认没带 |
-| `curl` / `wget` | 命令行下载与请求网址 | 拉脚本、测试接口都要用 |
-| `ca-certificates` | 系统的 HTTPS 根证书库 | 缺少它时请求 `https://` 会报证书验证失败 |
-| `ufw` | 防火墙规则管理工具 | 上一步开启防火墙用到 |
-
-不少帖子还会推荐一次性装十几个工具。其实没必要把 `nano` 和 `vim`、`tmux` 和 `screen` 成对装上，用不上的 `python3-pip` 也可以先留着需要再装。平时敲命令排障的话，补下面这几个就够顺手：
-
-```bash
-apt install -y nano htop tmux git lsof jq unzip
-```
-
-其中 `tmux` 用来在服务器后台挂会话，跑长测试前开一个，电脑断网也不会打断任务；`htop` 用来直观查看 CPU、内存和进程占用。
-
-### 2. 设置上海时区与检查对时
-
-海外机默认多用 UTC 时间，和北京时间差 8 小时。改时区只改变显示方式，更关键的是确认 NTP 自动对时处于开启状态——时间偏差过大，HTTPS 证书校验、2FA 动态验证码和部分加密协议会直接报错。
-
-```bash
-timedatectl set-timezone Asia/Shanghai
-timedatectl
-```
-
-输出中能看到 `Time zone: Asia/Shanghai` 和 `System clock synchronized: yes`。
-
-若以后运行 `sudo` 时出现 `sudo: unable to resolve host xxx: Name or service not known`，说明系统主机名没写进本地解析，不影响命令执行，补一行即可消除：
-
-```bash
-grep -q "$(hostname)" /etc/hosts || echo "127.0.0.1 $(hostname)" >> /etc/hosts
-```
-
-### 3. 限制系统日志大小（可选，10GB 以内小硬盘再做）
-
-`systemd-journald` 默认已有限制（分区容量的 10%、最多 4GB），20GB 以上硬盘正常使用不用管。只有 5GB–10GB 极小硬盘想多腾出几百 MB 空间时，再用独立的 drop-in 文件压到总计 `200M`、单文件 `50M`：
-
-```bash
-journalctl --vacuum-size=200M
-
-mkdir -p /etc/systemd/journald.conf.d
-cat > /etc/systemd/journald.conf.d/99-foxvps.conf << 'EOF'
-[Journal]
-SystemMaxUse=200M
-SystemMaxFileSize=50M
-EOF
-
-systemctl restart systemd-journald
-journalctl --disk-usage
-```
-
-执行清理时提示 `freed 0B`，说明当前日志还不到 `200M`，属于正常情况。
-
-### 4. 自动安全更新（按需）
-
-个人长期在线、平时很少登录巡检的服务器，可以装 `unattended-upgrades` 自动拉取官方安全补丁。需要自己控制重启和维护窗口的生产机可以不装：
-
-```bash
-apt install -y unattended-upgrades
-dpkg-reconfigure -plow unattended-upgrades
-```
 
 ---
 
