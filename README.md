@@ -6,7 +6,7 @@
 
 ## 一键脚本
 
-本仓库提供自托管脚本 [foxvps.sh](foxvps.sh)，所有本机配置只调用系统自带工具，不依赖第三方脚本源。启动后会先自动检测系统、内存、硬盘、SSH 端口、密码登录状态和镜像源，把菜单精简为 6 项，选 `1. 一键初始化` 确认一次即可自动跑完。首次改动前会保存基线快照，支持 `rollback` 回滚。
+本仓库提供自托管脚本 [foxvps.sh](foxvps.sh)，所有本机配置只调用系统自带工具，不依赖第三方脚本源。启动时会在菜单顶部显示系统、内存、硬盘、网络队列、UFW、SSH 端口、Fail2ban 和 Swap 概要（完整密码登录状态与镜像源信息可用 `foxvps detect` 或菜单 `6` 查看），把菜单精简为 6 项，选 `1. 一键初始化` 确认一次即可自动跑完。首次改动前会保存基线快照，支持 `rollback` 回滚。
 
 ```bash
 # 打开 6 项交互菜单（首次以 root 运行自动安装全局命令 foxvps）
@@ -305,8 +305,8 @@ EOF
 
 sshd -t && (systemctl reload ssh || systemctl reload sshd || systemctl restart ssh.socket)
 
-# 核对最终生效值，必须看到 passwordauthentication no 和 kbdinteractiveauthentication no
-sshd -T -C user=root,host=localhost,addr=127.0.0.1 | grep -E '^(passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication) '
+# 使用非回环远端上下文核对最终生效值（避免 Match Address 127.0.0.1 遮蔽），必须看到 passwordauthentication no 和 kbdinteractiveauthentication no
+sshd -T -C user=root,host=remote.invalid,addr=203.0.113.1 | grep -E '^(passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication) '
 ```
 
 如果输出里仍是 `passwordauthentication yes`，通常是 `/etc/ssh/sshd_config` 主文件在 `Include /etc/ssh/sshd_config.d/*.conf` 之前已存在 `PasswordAuthentication yes`，或存在字典序早于 `00-foxvps-auth.conf` 的其他 drop-in 文件 / `Match` 段覆盖。SSH 同名参数遵循“先读到的生效”，跑 `grep -rniE 'PasswordAuthentication|KbdInteractiveAuthentication' /etc/ssh/` 找到对应行改成 `no` 或注释掉，再重载服务并复查一次。
@@ -354,6 +354,8 @@ sysctl -p /etc/sysctl.d/99-zz-foxvps-memory.conf
 swapon --show && zramctl
 ```
 
+*(手动创建的 `/etc/sysctl.d/99-zz-foxvps-memory.conf` 不含 Foxvps 托管标记，`foxvps rollback` 不会自动删除它，需按下方命令手动清理。)*
+
 使用纯 ZRAM 时 `vm.swappiness` 调高到 `100`、`vm.page-cluster` 设为 `0`，让系统积极压缩冷内存页腾出空间。如果精简云内核未编译 `zram` 模块导致启动失败，运行下面命令清理配置并恢复默认值，再改用方案 B：
 
 ```bash
@@ -378,6 +380,8 @@ sysctl -p /etc/sysctl.d/99-zz-foxvps-memory.conf
 
 swapon --show && free -h
 ```
+
+*(手动创建的 `/etc/sysctl.d/99-zz-foxvps-memory.conf` 不含 Foxvps 托管标记，`foxvps rollback` 不会自动删除它。)*
 
 磁盘比内存慢得多，`vm.swappiness` 调低到 `10` 是为了尽量少读写硬盘。根分区为 Btrfs 文件系统时，推荐直接用 `btrfs filesystem mkswapfile --size 2g /swapfile`；如果手动用 `dd`，必须先对空文件执行 `chattr +C /swapfile` 关闭写时复制，再写入数据。
 
@@ -406,6 +410,8 @@ sysctl -p /etc/sysctl.d/99-zz-foxvps-bbr.conf
 sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc
 tc qdisc show
 ```
+
+*(手动创建的 `/etc/sysctl.d/99-zz-foxvps-bbr.conf` 不含 Foxvps 托管标记，`foxvps rollback` 不会自动删除它；如需撤销请删掉该文件并按原值用 `sysctl -w` 写回或重启。)*
 
 改完 `default_qdisc` 后，已经启动的网卡有时仍停留在 `fq_codel`。确认主网卡名（如 `eth0` 或 `ens3`）和当前 root 队列：
 
