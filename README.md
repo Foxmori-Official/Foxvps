@@ -130,7 +130,7 @@ timedatectl
 
 ```bash
 HN="$(hostname)"
-awk -v h="$HN" '!/^[[:space:]]*#/ {for(i=2;i<=NF;i++) if($i==h){found=1}} END{exit !found}' /etc/hosts || {
+awk -v h="$HN" '{sub(/#.*$/, ""); for(i=2;i<=NF;i++) if($i==h){found=1}} END{exit !found}' /etc/hosts || {
   [ -s /etc/hosts ] && [ "$(tail -c 1 /etc/hosts | wc -l | tr -d ' ')" -eq 0 ] && printf '\n' >> /etc/hosts
   printf '127.0.0.1 %s\n' "$HN" >> /etc/hosts
 }
@@ -221,7 +221,7 @@ fi
 ss -tlnp | grep "${NEW_PORT}"
 ```
 
-Ubuntu 24.04 和 26.04 LTS 默认由 `ssh.socket` 接管端口，只重启 `ssh` 或 `sshd` 端口不会变化。看到新端口已在监听后，另开终端用 `ssh -p 55555 root@你的VPS_IP` 测试登录。确认能登进去，再回到 VPS 执行 `ufw delete allow ssh`。如果 `ss -tlnp` 里看到 `22` 仍开着，用 `grep -rn '^Port' /etc/ssh/` 检查并注释旧的 `Port 22`，再执行一次重启命令。
+Ubuntu 24.04 和 26.04 LTS 默认由 `ssh.socket` 接管端口，只重启 `ssh` 或 `sshd` 端口不会变化。看到新端口已在监听后，另开终端用 `ssh -p 55555 root@你的VPS_IP` 测试登录。确认能登进去，再回到 VPS 执行 `ufw delete allow ssh`。如果 `ss -tlnp` 里看到 `22` 仍开着，用 `grep -rniE '^[[:space:]]*Port[[:space:]]+[0-9]+' /etc/ssh/` 检查并注释旧的 `Port 22`，再执行一次重启命令。
 
 ### 3. 安装 Fail2ban 防爆破（推荐，保留密码登录时建议装）
 
@@ -305,7 +305,7 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 EOF
 
-sshd -t && (systemctl reload ssh || systemctl reload sshd || systemctl restart ssh.socket)
+sshd -t && (systemctl reload ssh || systemctl reload sshd || { systemctl stop ssh.service 2>/dev/null || true; systemctl restart ssh.socket; })
 
 # 使用非回环远端上下文核对最终生效值（避免 Match Address 127.0.0.1 遮蔽），必须看到 passwordauthentication no 和 kbdinteractiveauthentication no
 sshd -T -C user=root,host=remote.invalid,addr=203.0.113.1 | grep -E '^(passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication) '
