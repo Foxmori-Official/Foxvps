@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.1.0 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.2.0 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -10,7 +10,7 @@ set -uo pipefail
 umask 022
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
-VERSION="2.1.0"
+VERSION="2.2.0"
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
 INSTALL_BIN="/usr/local/bin/foxvps"
 
@@ -40,6 +40,36 @@ F2B_BACKUP="${BACKUP_DIR}/99-foxvps.f2b.orig"
 F2B_OWNED="${STATE_DIR}/fail2ban.owned"
 APT_BACKUP_DIR="${BACKUP_DIR}/apt-orig"
 APT_OWNED="${STATE_DIR}/apt.owned"
+
+SNAPSHOT_SYSCTL_KEYS=(
+  net.ipv4.tcp_congestion_control
+  net.core.default_qdisc
+  vm.swappiness
+  vm.page-cluster
+  net.core.rmem_max
+  net.core.wmem_max
+  net.core.rmem_default
+  net.core.wmem_default
+  net.ipv4.tcp_rmem
+  net.ipv4.tcp_wmem
+  net.ipv4.tcp_mem
+  net.ipv4.tcp_window_scaling
+  net.ipv4.tcp_moderate_rcvbuf
+  net.ipv4.tcp_adv_win_scale
+  net.core.netdev_max_backlog
+  net.core.somaxconn
+  net.ipv4.tcp_max_syn_backlog
+  net.ipv4.tcp_slow_start_after_idle
+  net.ipv4.tcp_no_metrics_save
+  net.ipv4.tcp_mtu_probing
+  net.ipv4.tcp_sack
+  net.ipv4.tcp_dsack
+  net.ipv4.tcp_timestamps
+  net.ipv4.tcp_syncookies
+  net.ipv4.tcp_tw_reuse
+  net.ipv4.tcp_fin_timeout
+  net.ipv4.tcp_keepalive_time
+)
 
 # ── 输出辅助 ────────────────────────────────────────────────────────────────
 if [ -t 1 ]; then
@@ -149,6 +179,36 @@ detect_root_qdisc() {
   local iface="$1"
   [ -n "$iface" ] || { echo "unknown"; return; }
   tc qdisc show dev "$iface" 2>/dev/null | awk '$1=="qdisc"{for(i=1;i<=NF;i++) if($i=="root"){print $2; exit}}'
+}
+
+detect_nic_link_mbps() {
+  local iface="$1" s=""
+  [ -n "$iface" ] || return 0
+  s="$(cat "/sys/class/net/${iface}/speed" 2>/dev/null || true)"
+  if [[ "$s" =~ ^[0-9]+$ ]] && [ "$s" -gt 0 ] && [ "$s" -le 100000 ]; then
+    echo "$s"
+  fi
+}
+
+detect_nic_driver() {
+  local iface="$1" drv=""
+  [ -n "$iface" ] || { echo "unknown"; return 0; }
+  if [ -L "/sys/class/net/${iface}/device/driver" ]; then
+    drv="$(basename "$(readlink -f "/sys/class/net/${iface}/device/driver" 2>/dev/null)" 2>/dev/null || true)"
+  fi
+  if [ -z "$drv" ] && command -v ethtool >/dev/null 2>&1; then
+    drv="$(ethtool -i "$iface" 2>/dev/null | awk -F': ' '/^driver:/ {print $2; exit}' || true)"
+  fi
+  [ -n "$drv" ] && echo "$drv" || echo "unknown"
+}
+
+detect_nic_rx_queues() {
+  local iface="$1" q=0
+  [ -n "$iface" ] || { echo 1; return 0; }
+  if [ -d "/sys/class/net/${iface}/queues" ]; then
+    q="$(find "/sys/class/net/${iface}/queues" -maxdepth 1 -type d -name 'rx-*' 2>/dev/null | wc -l | tr -d ' ')"
+  fi
+  is_uint "$q" && [ "$q" -ge 1 ] && echo "$q" || echo 1
 }
 
 detect_ram_mb() {
@@ -292,18 +352,7 @@ take_snapshot() {
     printf 'SWAPFILE_PREEXISTED=%q\n' "$swap_existed"
     printf 'UFW_WAS_ACTIVE=%q\n' "$ufw_active"
     local key val safe_key
-    for key in \
-      net.ipv4.tcp_congestion_control \
-      net.core.default_qdisc \
-      vm.swappiness \
-      vm.page-cluster \
-      net.core.rmem_max \
-      net.core.wmem_max \
-      net.ipv4.tcp_rmem \
-      net.ipv4.tcp_wmem \
-      net.ipv4.tcp_mem \
-      net.ipv4.tcp_slow_start_after_idle \
-      net.ipv4.tcp_mtu_probing; do
+    for key in "${SNAPSHOT_SYSCTL_KEYS[@]}"; do
       val="$(sysctl -n "$key" 2>/dev/null | tr '\t' ' ' | tr -s ' ' || true)"
       safe_key="${key//./_}"
       safe_key="${safe_key//-/_}"
@@ -1119,81 +1168,203 @@ EOF
 }
 
 cmd_tcp() {
-  need_root; take_lock
-  local bw="" rtt="" off=0
+  local bw="" rtt="" role="auto" dry_run=0 yes=0 off=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --bw) bw="${2:-}"; shift 2 ;;
       --rtt) rtt="${2:-}"; shift 2 ;;
+      --role) role="${2:-auto}"; shift 2 ;;
+      --dry-run) dry_run=1; shift ;;
+      --yes|-y) yes=1; shift ;;
       --off) off=1; shift ;;
-      *) die "未知参数: $1" ;;
+      *) die "未知参数: $1（可选: [--bw Mbps] [--rtt ms] [--role auto|proxy|mixed|bulk] [--dry-run] [--yes] | --off）" ;;
     esac
   done
 
   if [ "$off" -eq 1 ]; then
+    need_root; take_lock
     rm -f "$SYSCTL_TCP"
     sysctl --system >/dev/null 2>&1 || true
     ok "已移除 ${SYSCTL_TCP} 并重新加载 sysctl"
     return 0
   fi
 
-  if [ -z "$bw" ] && [ -t 0 ]; then
-    read -r -p "输入 VPS 标称带宽 Mbps（默认 500）: " bw || die "已取消"
-    bw="${bw:-500}"
-  fi
-  if [ -z "$rtt" ] && [ -t 0 ]; then
-    read -r -p "输入到目标地区 RTT ms（跨海一般 180）: " rtt || die "已取消"
-    rtt="${rtt:-180}"
-  fi
-  bw="${bw:-500}"; rtt="${rtt:-180}"
-  is_uint "$bw" && [ "$bw" -ge 1 ] && [ "$bw" -le 100000 ] || die "--bw 应为 1-100000 的整数（Mbps）"
-  is_uint "$rtt" && [ "$rtt" -ge 1 ] && [ "$rtt" -le 2000 ] || die "--rtt 应为 1-2000 的整数（ms）"
+  case "$role" in
+    auto|proxy|mixed|bulk) ;;
+    *) die "--role 仅支持 auto / proxy / mixed / bulk" ;;
+  esac
 
-  take_snapshot
-  modprobe tcp_bbr 2>/dev/null || true
-
-  local ram_mb cap_mb bdp_bytes target_mb buf_mb buf_bytes tcp_mem_line=""
+  local iface driver rx_queues link_mbps ram_mb cores virt kernel cc_avail
+  local bw_src="" rtt_src="" eff_role=""
+  iface="$(detect_default_iface)"
+  driver="$(detect_nic_driver "$iface")"
+  rx_queues="$(detect_nic_rx_queues "$iface")"
+  link_mbps="$(detect_nic_link_mbps "$iface")"
   ram_mb="$(detect_ram_mb)"
-  if [ "$ram_mb" -le 1024 ]; then
-    cap_mb=8
-    local p_low=$(( ram_mb * 16 )) p_mid=$(( ram_mb * 32 )) p_high=$(( ram_mb * 64 ))
-    tcp_mem_line="net.ipv4.tcp_mem = ${p_low} ${p_mid} ${p_high}"
-  elif [ "$ram_mb" -le 2048 ]; then cap_mb=32
-  elif [ "$ram_mb" -le 4096 ]; then cap_mb=64
-  else cap_mb=128
+  cores="$(nproc 2>/dev/null || echo 1)"
+  virt="$(detect_virt)"
+  kernel="$(uname -r 2>/dev/null || echo unknown)"
+  cc_avail="$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || echo "")"
+
+  if [ -n "$bw" ]; then
+    is_uint "$bw" && [ "$bw" -ge 1 ] && [ "$bw" -le 100000 ] || die "--bw 应为 1-100000 的整数（Mbps）"
+    bw_src="手动指定"
+  elif [ -n "$link_mbps" ]; then
+    bw="$link_mbps"
+    [ "$bw" -gt 10000 ] && bw=10000
+    bw_src="网卡标称速率"
+  else
+    if [ "$ram_mb" -le 512 ]; then bw=300
+    elif [ "$ram_mb" -le 1024 ]; then bw=500
+    elif [ "$ram_mb" -le 4096 ]; then bw=1000
+    else bw=2000
+    fi
+    bw_src="虚拟网卡按内存规格自动估算"
   fi
 
+  if [ -n "$rtt" ]; then
+    is_uint "$rtt" && [ "$rtt" -ge 1 ] && [ "$rtt" -le 2000 ] || die "--rtt 应为 1-2000 的整数（ms）"
+    rtt_src="手动指定"
+  else
+    rtt=150
+    rtt_src="默认跨海参考值"
+  fi
+
+  if [ "$role" = "auto" ]; then
+    if [ "$ram_mb" -le 1024 ]; then eff_role="proxy"; else eff_role="mixed"; fi
+  else
+    eff_role="$role"
+  fi
+
+  local bdp_bytes target_bytes cap_bytes buf_max buf_reason buf_def
+  local p_low p_mid p_high backlog bdp_mb buf_max_mb buf_def_mb
+  local mem_low_mb mem_mid_mb mem_high_mb half_max
+  bdp_bytes=$(( bw * rtt * 125 ))
+  target_bytes=$(( bdp_bytes * 2 + 2097152 ))
+  cap_bytes=$(( ram_mb * 32768 ))
+  [ "$cap_bytes" -gt 268435456 ] && cap_bytes=268435456
+  [ "$cap_bytes" -lt 4194304 ] && cap_bytes=4194304
+
+  buf_max="$target_bytes"
+  buf_reason="2×BDP + 2MB 余量"
+  if [ "$buf_max" -lt 4194304 ]; then
+    buf_max=4194304
+    buf_reason="下限 4MB"
+  elif [ "$buf_max" -gt "$cap_bytes" ]; then
+    buf_max="$cap_bytes"
+    buf_reason="受 tcp_mem 预算约束 (内存/32)"
+  fi
+
+  case "$eff_role" in
+    proxy) buf_def=1048576 ;;
+    bulk)
+      buf_def="$bdp_bytes"
+      [ "$buf_def" -lt 1048576 ] && buf_def=1048576
+      [ "$buf_def" -gt 8388608 ] && buf_def=8388608
+      ;;
+    *) buf_def=2097152 ;;
+  esac
+  half_max=$(( buf_max / 2 ))
+  [ "$buf_def" -gt "$half_max" ] && buf_def="$half_max"
+
+  p_low=$(( ram_mb * 16 ))
+  p_mid=$(( ram_mb * 32 ))
+  p_high=$(( ram_mb * 64 ))
+  [ "$p_low" -lt 4096 ] && p_low=4096
+  [ "$p_mid" -lt 8192 ] && p_mid=8192
+  [ "$p_high" -lt 16384 ] && p_high=16384
+
+  if [ "$ram_mb" -le 512 ]; then backlog=4096; else backlog=16384; fi
+
+  bdp_mb="$(awk -v v="$bdp_bytes" 'BEGIN{printf "%.1f", v/1048576}')"
+  buf_max_mb="$(awk -v v="$buf_max" 'BEGIN{printf "%.1f", v/1048576}')"
+  buf_def_mb="$(awk -v v="$buf_def" 'BEGIN{printf "%.1f", v/1048576}')"
+  mem_low_mb=$(( p_low * 4 / 1024 ))
+  mem_mid_mb=$(( p_mid * 4 / 1024 ))
+  mem_high_mb=$(( p_high * 4 / 1024 ))
+
+  local link_disp="n/a（虚拟网卡）"
+  [ -n "$link_mbps" ] && link_disp="${link_mbps} Mbps"
+  printf '\n%s=== 自动检测与 TCP 参数推导 ===%s\n' "$_c_bold" "$_c_reset"
+  printf '  网卡 / 驱动:  %s / %s（RX 队列: %s）\n' "${iface:-unknown}" "$driver" "$rx_queues"
+  printf '  链路速率:     %s\n' "$link_disp"
+  printf '  系统 / 规格:  %s | %s | %s vCPU | %s MB RAM\n' "$kernel" "$virt" "$cores" "$ram_mb"
+  printf '  拥塞算法:     %s\n' "${cc_avail:-unknown}"
+  printf '  推导带宽:     %s Mbps（%s）\n' "$bw" "$bw_src"
+  printf '  参考 RTT:     %s ms（%s）\n' "$rtt" "$rtt_src"
+  printf '  BDP:          %s MB\n' "$bdp_mb"
+  printf '  缓冲区上限:   %s MB / %s（%s）\n' "$buf_max_mb" "$buf_max" "$buf_reason"
+  printf '  默认缓冲区:   %s MB / %s（角色: %s）\n' "$buf_def_mb" "$buf_def" "$eff_role"
+  printf '  tcp_mem:      %sM / %sM / %sM（%s %s %s 页）\n' "$mem_low_mb" "$mem_mid_mb" "$mem_high_mb" "$p_low" "$p_mid" "$p_high"
+  printf '  队列 backlog: %s\n\n' "$backlog"
+
+  if [ "$dry_run" -eq 1 ]; then
+    info "当前为 --dry-run 预览模式，未修改任何系统参数"
+    return 0
+  fi
+
+  need_root; take_lock
   if [ -f /etc/sysctl.d/99-tcpfit.conf ]; then
     warn "检测到 /etc/sysctl.d/99-tcpfit.conf，建议只保留一套 TCP 调优（可先运行 tcpfit rollback 或仅用其中之一）"
   fi
+  if [ "$yes" -eq 0 ] && [ -t 0 ]; then
+    confirm "确认应用以上自动推导的 TCP 参数？" y || die "已取消"
+  fi
 
-  bdp_bytes=$(( bw * rtt * 125 ))
-  target_mb=$(( (bdp_bytes * 2 + 1048575) / 1048576 ))
-  buf_mb="$target_mb"
-  [ "$buf_mb" -lt 4 ] && buf_mb=4
-  [ "$buf_mb" -gt "$cap_mb" ] && buf_mb="$cap_mb"
-  buf_bytes=$(( buf_mb * 1048576 ))
+  take_snapshot
+  modprobe tcp_bbr 2>/dev/null || true
+  local cc="bbr"
+  if ! sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
+    warn "当前内核不支持原生 BBR，回退为 cubic"
+    cc="cubic"
+  fi
 
   cat > "$SYSCTL_TCP" << EOF
-# foxvps-tcp（内存 ${ram_mb}MB / 带宽 ${bw}Mbps / RTT ${rtt}ms，2×BDP=${target_mb}MB，内存上限=${cap_mb}MB）
+# foxvps-tcp（自动推导：内存 ${ram_mb}MB / 带宽 ${bw}Mbps / RTT ${rtt}ms / 角色 ${eff_role}）
 net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_congestion_control = ${cc}
 
-net.core.rmem_max = ${buf_bytes}
-net.core.wmem_max = ${buf_bytes}
-net.ipv4.tcp_rmem = 4096 87380 ${buf_bytes}
-net.ipv4.tcp_wmem = 4096 65536 ${buf_bytes}
+# 缓冲区：上限=${buf_reason}，默认按角色 ${eff_role}
+net.core.rmem_max = ${buf_max}
+net.core.wmem_max = ${buf_max}
+net.core.rmem_default = ${buf_def}
+net.core.wmem_default = ${buf_def}
+net.ipv4.tcp_rmem = 4096 ${buf_def} ${buf_max}
+net.ipv4.tcp_wmem = 4096 ${buf_def} ${buf_max}
+net.ipv4.tcp_mem = ${p_low} ${p_mid} ${p_high}
 net.ipv4.tcp_window_scaling = 1
 net.ipv4.tcp_moderate_rcvbuf = 1
-${tcp_mem_line}
+net.ipv4.tcp_adv_win_scale = 1
 
+# 队列与连接生命周期（不写死 netdev_budget_usecs 和 tcp_fastopen=3）
+net.core.netdev_max_backlog = ${backlog}
+net.core.somaxconn = 8192
+net.ipv4.tcp_max_syn_backlog = 8192
 net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_no_metrics_save = 0
 net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_sack = 1
+net.ipv4.tcp_dsack = 1
+net.ipv4.tcp_timestamps = 1
+net.ipv4.tcp_syncookies = 1
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_keepalive_time = 600
 EOF
-  sed -i '/^$/N;/^\n$/D' "$SYSCTL_TCP"
-  sysctl -p "$SYSCTL_TCP" >/dev/null 2>&1 || die "sysctl -p ${SYSCTL_TCP} 应用失败"
+
+  if ! sysctl --ignore -p "$SYSCTL_TCP" >/dev/null 2>&1; then
+    local line k v
+    while IFS= read -r line; do
+      line="${line%%#*}"
+      [[ "$line" == *=* ]] || continue
+      k="${line%%=*}"; v="${line#*=}"
+      k="$(echo "$k" | tr -d '[:space:]')"
+      v="$(echo "$v" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+      [ -n "$k" ] && sysctl -qw "${k}=${v}" 2>/dev/null || true
+    done < "$SYSCTL_TCP"
+  fi
   apply_fq_to_default_iface
-  ok "TCP 参数已应用（2×BDP=${target_mb}MB，内存上限=${cap_mb}MB，实际写入=${buf_mb}MB）"
+  ok "TCP 自动调优已应用（${cc}+fq，buf_max=${buf_max_mb}MB，buf_def=${buf_def_mb}MB，tcp_mem=${mem_low_mb}M/${mem_mid_mb}M/${mem_high_mb}M）"
 }
 
 # ── 11. docker（自动识别国内/海外源）────────────────────────────────────────
@@ -1321,19 +1492,8 @@ cmd_tools() {
         info "NodeQuality 已结束（退出码 ${rc}；上游脚本收尾 post_cleanup 默认返回 1，若已完成且挂载已清空可忽略）"
       fi
       ;;
-    tcpfit)
-      info "来源: https://github.com/Kylin010/tcpfit（下载到 ~/tcpfit.sh 并先跑只读 detect）"
-      download_script "${HOME}/tcpfit.sh" "https://raw.githubusercontent.com/Kylin010/tcpfit/main/tcpfit.sh" \
-        || die "下载 tcpfit.sh 失败（大陆访问 raw.githubusercontent.com 较慢或超时，可稍后重试）"
-      bash "${HOME}/tcpfit.sh" detect || rc=$?
-      if [ -f "$SYSCTL_TCP" ]; then
-        warn "检测到 ${SYSCTL_TCP}（字典序晚于 99-tcpfit.conf，sysctl --system 或重启后会覆盖 tcpfit 的缓冲参数）。若要运行 tcpfit tune，请先执行: foxvps tcp --off"
-      fi
-      info "如需调优（会改系统），做好快照后手动运行: bash ~/tcpfit.sh"
-      return "$rc"
-      ;;
     *)
-      die "可用工具: bench / nexttrace / nodequality / tcpfit"
+      die "可用工具: bench / nexttrace / nodequality"
       ;;
   esac
 }
@@ -1664,17 +1824,14 @@ cmd_rollback() {
         info "已恢复时区为 ${TIMEZONE}"
       fi
     fi
-    [ -n "${SYSCTL_net_ipv4_tcp_congestion_control:-}" ] && sysctl -qw "net.ipv4.tcp_congestion_control=${SYSCTL_net_ipv4_tcp_congestion_control}" 2>/dev/null || true
-    [ -n "${SYSCTL_net_core_default_qdisc:-}" ] && sysctl -qw "net.core.default_qdisc=${SYSCTL_net_core_default_qdisc}" 2>/dev/null || true
-    [ -n "${SYSCTL_vm_swappiness:-}" ] && sysctl -qw "vm.swappiness=${SYSCTL_vm_swappiness}" 2>/dev/null || true
-    [ -n "${SYSCTL_vm_page_cluster:-}" ] && sysctl -qw "vm.page-cluster=${SYSCTL_vm_page_cluster}" 2>/dev/null || true
-    [ -n "${SYSCTL_net_core_rmem_max:-}" ] && sysctl -qw "net.core.rmem_max=${SYSCTL_net_core_rmem_max}" 2>/dev/null || true
-    [ -n "${SYSCTL_net_core_wmem_max:-}" ] && sysctl -qw "net.core.wmem_max=${SYSCTL_net_core_wmem_max}" 2>/dev/null || true
-    [ -n "${SYSCTL_net_ipv4_tcp_rmem:-}" ] && sysctl -qw "net.ipv4.tcp_rmem=${SYSCTL_net_ipv4_tcp_rmem}" 2>/dev/null || true
-    [ -n "${SYSCTL_net_ipv4_tcp_wmem:-}" ] && sysctl -qw "net.ipv4.tcp_wmem=${SYSCTL_net_ipv4_tcp_wmem}" 2>/dev/null || true
-    [ -n "${SYSCTL_net_ipv4_tcp_mem:-}" ] && sysctl -qw "net.ipv4.tcp_mem=${SYSCTL_net_ipv4_tcp_mem}" 2>/dev/null || true
-    [ -n "${SYSCTL_net_ipv4_tcp_slow_start_after_idle:-}" ] && sysctl -qw "net.ipv4.tcp_slow_start_after_idle=${SYSCTL_net_ipv4_tcp_slow_start_after_idle}" 2>/dev/null || true
-    [ -n "${SYSCTL_net_ipv4_tcp_mtu_probing:-}" ] && sysctl -qw "net.ipv4.tcp_mtu_probing=${SYSCTL_net_ipv4_tcp_mtu_probing}" 2>/dev/null || true
+    local rkey safe_rkey rval
+    for rkey in "${SNAPSHOT_SYSCTL_KEYS[@]}"; do
+      safe_rkey="${rkey//./_}"
+      safe_rkey="${safe_rkey//-/_}"
+      safe_rkey="SYSCTL_${safe_rkey}"
+      rval="${!safe_rkey:-}"
+      [ -n "$rval" ] && sysctl -qw "${rkey}=${rval}" 2>/dev/null || true
+    done
     if [ -n "${DEFAULT_IFACE:-}" ] && [ -n "${ROOT_QDISC:-}" ] && command -v tc >/dev/null 2>&1; then
       tc qdisc replace dev "$DEFAULT_IFACE" root "$ROOT_QDISC" 2>/dev/null || true
     fi
@@ -1783,18 +1940,16 @@ menu_memory() {
 
 menu_network() {
   printf '\n--- 网络与 TCP 调优 ---\n'
-  printf '  1. 开启原生 BBR + fq（推荐）\n'
-  printf '  2. 按带宽和 RTT 推导 TCP 缓冲\n'
-  printf '  3. 下载并运行 tcpfit detect（只读）\n'
-  printf '  4. 移除 Foxvps TCP 缓冲参数\n'
+  printf '  1. 开启原生 BBR + fq（基础稳妥，推荐）\n'
+  printf '  2. 自动检测并推导 TCP 调优（免手动填参数，按网卡与内存自动算）\n'
+  printf '  3. 移除 Foxvps TCP 调优参数\n'
   printf '  0. 返回\n'
   local c
   read -r -p "请选择: " c || return 0
   case "$c" in
     1) (cmd_bbr) || true; pause_key ;;
     2) (cmd_tcp) || true; pause_key ;;
-    3) (cmd_tools tcpfit) || true; pause_key ;;
-    4) (cmd_tcp --off) || true; pause_key ;;
+    3) (cmd_tcp --off) || true; pause_key ;;
     0|q|Q) return 0 ;;
     *) warn "无效选项: ${c}" ;;
   esac
@@ -1846,7 +2001,7 @@ menu_loop() {
     printf '  1. 一键初始化        自动检测配置并一次跑完（推荐）\n'
     printf '  2. 安全与 SSH        UFW / 改 SSH 端口 / Fail2ban / 密钥\n'
     printf '  3. 内存优化          自动推荐 ZRAM 或 SWAP / 关闭清理\n'
-    printf '  4. 网络与 TCP 调优   原生 BBR+fq / 按机推导缓冲 / tcpfit\n'
+    printf '  4. 网络与 TCP 调优   原生 BBR+fq / 自动推导 TCP 参数 / 移除调优\n'
     printf '  5. 安装 Docker       自动识别国内或海外源\n'
     printf '  6. 网络与性能测试    Bench.sh / NextTrace / NodeQuality\n'
     printf '%s-----------------------------------------------%s\n' "$_c_bold" "$_c_reset"
@@ -1891,10 +2046,10 @@ Foxvps v${VERSION} — 2027 Linux VPS 自动检测与一键配置脚本
   foxvps zram [--size auto|<MB>] [--algo zstd] | --off
   foxvps swap [--size 2G] [--swappiness 10] | --off
   foxvps bbr
-  foxvps tcp [--bw 500] [--rtt 180] | --off
+  foxvps tcp [--bw <Mbps>] [--rtt <ms>] [--role auto|proxy|mixed|bulk] [--dry-run] [--yes] | --off
   foxvps mirror [official|aliyun|tuna|ustc|tencent|restore|status] [--http] [--yes]
   foxvps docker [--region auto|global|cn|aliyun] [--yes]
-  foxvps tools [bench|nexttrace|nodequality|tcpfit]
+  foxvps tools [bench|nexttrace|nodequality]
   foxvps rollback [--purge-swap] [--include-ssh] [--yes]
   foxvps install / uninstall [--yes]
   foxvps help | --version

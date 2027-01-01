@@ -24,7 +24,7 @@ bash ~/foxvps.sh
 foxvps auto       # 自动检测并一键初始化（只确认一次）
 foxvps detect     # 只读机器画像与自动建议
 foxvps mirror     # 可选：切换或还原系统 APT 软件源（阿里云/清华/中科大/腾讯/官方）
-foxvps tcp        # 按内存、带宽与 RTT 推导 TCP 缓冲与起步参数
+foxvps tcp        # 自动检测网卡与内存并推导 TCP 参数（支持 --dry-run 预览）
 foxvps rollback   # 按快照回滚（默认保留 SSH 和 Swap）
 ```
 

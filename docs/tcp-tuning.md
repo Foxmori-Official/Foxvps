@@ -259,7 +259,7 @@ sysctl --system
 tc qdisc replace dev 你的网卡名 root fq
 ```
 
-*(若与 `99-bbr.conf` 并存，两处数值保持一致即可；想只保留一份也可以删掉 `99-bbr.conf`。)*
+*(若与 `99-bbr.conf` 并存，两处数值保持一致即可；想只保留一份也可以删掉 `99-bbr.conf`。不想自己手算的话，直接跑 `foxvps tcp` 会自动检测网卡与内存并推导参数，`foxvps tcp --dry-run` 可先只读预览。)*
 
 **档位三：实测自动档（怀疑存在商家硬限速器、已打快照且有控制台）**
 
