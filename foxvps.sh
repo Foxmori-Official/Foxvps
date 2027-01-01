@@ -2048,8 +2048,74 @@ sys.exit(1)
 PY
 }
 
+_ufw_insert_or_update_allow() {
+  local port="$1" fam="$2" src_cidr="0.0.0.0/0" blk=""
+  [ "$fam" = "v6" ] && src_cidr="::/0"
+  if ufw_is_active; then
+    blk="$(_ufw_first_blocking_num "$port" "$fam" || true)"
+    [[ "$blk" =~ ^[1-9][0-9]*$ ]] || return 1
+    ufw insert "$blk" allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
+    if ufw_has_blocking_rule "$port" "$fam"; then
+      ufw allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || true
+    fi
+    if ufw_has_blocking_rule "$port" "$fam"; then
+      ufw delete allow proto tcp from "$src_cidr" to any port "$port" >/dev/null 2>&1 || true
+      blk="$(_ufw_first_blocking_num "$port" "$fam" || true)"
+      [[ "$blk" =~ ^[1-9][0-9]*$ ]] || return 1
+      ufw insert "$blk" allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
+      ufw_has_blocking_rule "$port" "$fam" && return 1
+    fi
+    return 0
+  fi
+
+  blk="$(_ufw_inactive_first_blocking_num "$port" "$fam" || true)"
+  if [[ "$blk" =~ ^[1-9][0-9]*$ ]]; then
+    ufw insert "$blk" allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
+    if ufw_has_blocking_rule "$port" "$fam"; then
+      ufw allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || true
+    fi
+    if ufw_has_blocking_rule "$port" "$fam"; then
+      ufw delete allow proto tcp from "$src_cidr" to any port "$port" >/dev/null 2>&1 || true
+      blk="$(_ufw_inactive_first_blocking_num "$port" "$fam" || true)"
+      [[ "$blk" =~ ^[1-9][0-9]*$ ]] || return 1
+      ufw insert "$blk" allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
+      ufw_has_blocking_rule "$port" "$fam" && return 1
+    fi
+    return 0
+  fi
+
+  if [ "$fam" = "v6" ]; then
+    warn "未能解析 UFW 离线 IPv6 规则编号，已使用 prepend 置顶放行 ${port}/tcp（如存在既有 Fail2ban/黑名单规则请手动检查顺序）"
+    ufw prepend allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
+    if ufw_has_blocking_rule "$port" "$fam"; then
+      ufw allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || true
+    fi
+    if ufw_has_blocking_rule "$port" "$fam"; then
+      ufw delete allow proto tcp from "$src_cidr" to any port "$port" >/dev/null 2>&1 || true
+      ufw prepend allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
+      ufw_has_blocking_rule "$port" "$fam" && return 1
+    fi
+  else
+    warn "未能解析 UFW 离线规则编号，已使用 prepend 置顶放行 ${port}/tcp（如存在既有 Fail2ban/黑名单规则请手动检查顺序）"
+    ufw prepend allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 \
+      || ufw insert 1 allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 \
+      || return 1
+    if ufw_has_blocking_rule "$port" "$fam"; then
+      ufw allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || true
+    fi
+    if ufw_has_blocking_rule "$port" "$fam"; then
+      ufw delete allow proto tcp from "$src_cidr" to any port "$port" >/dev/null 2>&1 || true
+      ufw prepend allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 \
+        || ufw insert 1 allow proto tcp from "$src_cidr" to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 \
+        || return 1
+      ufw_has_blocking_rule "$port" "$fam" && return 1
+    fi
+  fi
+  return 0
+}
+
 ufw_allow_ssh_port() {
-  local port="$1" scope="${2:-both}" need_v4_pre=0 need_v6_pre=0 blk_v4="" blk_v6=""
+  local port="$1" scope="${2:-both}" need_v4_pre=0 need_v6_pre=0
   if [ "$scope" != "v6" ]; then
     ufw_has_blocking_rule "$port" v4 && need_v4_pre=1
   fi
@@ -2063,42 +2129,7 @@ ufw_allow_ssh_port() {
 
   if [ "$scope" != "v6" ]; then
     if [ "$need_v4_pre" -eq 1 ]; then
-      if ufw_is_active; then
-        blk_v4="$(_ufw_first_blocking_num "$port" v4)"
-        [[ "$blk_v4" =~ ^[1-9][0-9]*$ ]] || return 1
-        ufw insert "$blk_v4" allow proto tcp from 0.0.0.0/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
-        if ufw_has_blocking_rule "$port" v4; then
-          ufw delete allow proto tcp from 0.0.0.0/0 to any port "$port" >/dev/null 2>&1 || true
-          blk_v4="$(_ufw_first_blocking_num "$port" v4)"
-          [[ "$blk_v4" =~ ^[1-9][0-9]*$ ]] || return 1
-          ufw insert "$blk_v4" allow proto tcp from 0.0.0.0/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
-          ufw_has_blocking_rule "$port" v4 && return 1
-        fi
-      else
-        blk_v4="$(_ufw_inactive_first_blocking_num "$port" v4 || true)"
-        if [[ "$blk_v4" =~ ^[1-9][0-9]*$ ]]; then
-          ufw insert "$blk_v4" allow proto tcp from 0.0.0.0/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
-          if ufw_has_blocking_rule "$port" v4; then
-            ufw delete allow proto tcp from 0.0.0.0/0 to any port "$port" >/dev/null 2>&1 || true
-            blk_v4="$(_ufw_inactive_first_blocking_num "$port" v4 || true)"
-            [[ "$blk_v4" =~ ^[1-9][0-9]*$ ]] || return 1
-            ufw insert "$blk_v4" allow proto tcp from 0.0.0.0/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
-            ufw_has_blocking_rule "$port" v4 && return 1
-          fi
-        else
-          warn "未能解析 UFW 离线规则编号，已使用 prepend 置顶放行 ${port}/tcp（如存在既有 Fail2ban/黑名单规则请手动检查顺序）"
-          ufw prepend allow proto tcp from 0.0.0.0/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 \
-            || ufw insert 1 allow proto tcp from 0.0.0.0/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 \
-            || return 1
-          if ufw_has_blocking_rule "$port" v4; then
-            ufw delete allow proto tcp from 0.0.0.0/0 to any port "$port" >/dev/null 2>&1 || true
-            ufw prepend allow proto tcp from 0.0.0.0/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 \
-              || ufw insert 1 allow proto tcp from 0.0.0.0/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 \
-              || return 1
-            ufw_has_blocking_rule "$port" v4 && return 1
-          fi
-        fi
-      fi
+      _ufw_insert_or_update_allow "$port" v4 || return 1
     else
       ufw allow proto tcp from 0.0.0.0/0 to any port "$port" comment 'Foxvps SSH' >/dev/null || return 1
     fi
@@ -2106,38 +2137,7 @@ ufw_allow_ssh_port() {
 
   if [ "$scope" != "v4" ] && ufw_ipv6_enabled; then
     if [ "$need_v6_pre" -eq 1 ]; then
-      if ufw_is_active; then
-        blk_v6="$(_ufw_first_blocking_num "$port" v6)"
-        [[ "$blk_v6" =~ ^[1-9][0-9]*$ ]] || return 1
-        ufw insert "$blk_v6" allow proto tcp from ::/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
-        if ufw_has_blocking_rule "$port" v6; then
-          ufw delete allow proto tcp from ::/0 to any port "$port" >/dev/null 2>&1 || true
-          blk_v6="$(_ufw_first_blocking_num "$port" v6)"
-          [[ "$blk_v6" =~ ^[1-9][0-9]*$ ]] || return 1
-          ufw insert "$blk_v6" allow proto tcp from ::/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
-          ufw_has_blocking_rule "$port" v6 && return 1
-        fi
-      else
-        blk_v6="$(_ufw_inactive_first_blocking_num "$port" v6 || true)"
-        if [[ "$blk_v6" =~ ^[1-9][0-9]*$ ]]; then
-          ufw insert "$blk_v6" allow proto tcp from ::/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
-          if ufw_has_blocking_rule "$port" v6; then
-            ufw delete allow proto tcp from ::/0 to any port "$port" >/dev/null 2>&1 || true
-            blk_v6="$(_ufw_inactive_first_blocking_num "$port" v6 || true)"
-            [[ "$blk_v6" =~ ^[1-9][0-9]*$ ]] || return 1
-            ufw insert "$blk_v6" allow proto tcp from ::/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
-            ufw_has_blocking_rule "$port" v6 && return 1
-          fi
-        else
-          warn "未能解析 UFW 离线 IPv6 规则编号，已使用 prepend 置顶放行 ${port}/tcp（如存在既有 Fail2ban/黑名单规则请手动检查顺序）"
-          ufw prepend allow proto tcp from ::/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
-          if ufw_has_blocking_rule "$port" v6; then
-            ufw delete allow proto tcp from ::/0 to any port "$port" >/dev/null 2>&1 || true
-            ufw prepend allow proto tcp from ::/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
-            ufw_has_blocking_rule "$port" v6 && return 1
-          fi
-        fi
-      fi
+      _ufw_insert_or_update_allow "$port" v6 || return 1
     else
       ufw allow proto tcp from ::/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || return 1
     fi
