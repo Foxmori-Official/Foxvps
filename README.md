@@ -4,6 +4,36 @@
 默认用 `root` 执行以下命令；如果是普通用户，先运行 `sudo -i` 切换。
 改动防火墙和 SSH 配置时，保持当前窗口不要关，另开一个新窗口确认能连上再退出旧连接。
 
+## 一键脚本
+
+本仓库已提供自托管脚本 [foxvps.sh](foxvps.sh)，所有本机配置只调用系统自带工具，不依赖第三方脚本源。配置文件全部写入 `*.d/` 目录，首次改动前自动保存基线快照，支持 `rollback` 回滚。
+
+```bash
+# 直接打开交互菜单
+bash <(curl -fsSL https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh)
+
+# 或者先下载查看内容再运行
+curl -fsSL https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh -o ~/foxvps.sh
+less ~/foxvps.sh
+bash ~/foxvps.sh
+```
+
+常用子命令（执行 `foxvps install` 后可全局直接敲 `foxvps`）：
+
+```bash
+bash ~/foxvps.sh detect                 # 只读机器画像
+bash ~/foxvps.sh init --profile minimal # 更新系统、基础包与上海时区
+bash ~/foxvps.sh ufw --ports 80,443     # 自动放行当前 SSH 端口并启用 UFW
+bash ~/foxvps.sh fail2ban --port auto   # 按 systemd 与当前 SSH 端口配置 Fail2ban
+bash ~/foxvps.sh zram                   # 启用 ZRAM（zstd，ram/2）
+bash ~/foxvps.sh swap --size 2G         # 创建 2GB 传统 SWAP
+bash ~/foxvps.sh bbr                    # 启用原生 BBR + fq（并立即切换主网卡队列）
+bash ~/foxvps.sh tcp --bw 500 --rtt 180 # 按内存/带宽/RTT 推导 TCP 缓冲与起步参数
+bash ~/foxvps.sh rollback               # 按快照回滚（默认保留 SSH 和 Swap）
+```
+
+不想用脚本、想看清每一步具体改了什么，继续往下读手动教程。
+
 ## 配置顺序与取舍
 
 按下面这个顺序操作，先摸清机器底细、装齐基础工具再配置防火墙和防爆破，能少走弯路：
@@ -429,6 +459,6 @@ docker compose version
 - [SWAP、ZRAM、ZSWAP 原理与选型](docs/swap-and-zram.md)
 - [常见一键脚本改动清单与 2026 验机工具](docs/scripts-and-tools.md)
 
-当前阶段只有教程文档，不含 `.sh` 脚本。后续会基于这里列出的配置口径整理自托管初始化脚本。
+脚本入口见 [foxvps.sh](foxvps.sh)；遇到使用问题或发现系统兼容差异可在仓库 Issues 反馈。
 
 参考来源（核验时间：2026-12）：NodeSeek 社区经验贴、[Kylin010/tcpfit](https://github.com/Kylin010/tcpfit)、[VPSKnow VPS 工具页](https://vpsknow.com/vps-tools)，以及 Debian 13 / Ubuntu 24.04 & 26.04 官方文档。
