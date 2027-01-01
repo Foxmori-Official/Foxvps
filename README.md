@@ -23,6 +23,7 @@ bash ~/foxvps.sh
 ```bash
 foxvps auto       # 自动检测并一键初始化（只确认一次）
 foxvps detect     # 只读机器画像与自动建议
+foxvps mirror     # 可选：切换或还原系统 APT 软件源（阿里云/清华/中科大/腾讯/官方）
 foxvps tcp        # 按内存、带宽与 RTT 推导 TCP 缓冲与起步参数
 foxvps rollback   # 按快照回滚（默认保留 SSH 和 Swap）
 ```
@@ -91,6 +92,8 @@ nexttrace 211.136.192.6
 apt update && apt upgrade -y
 apt install -y sudo curl wget ca-certificates ufw
 ```
+
+部分云镜像默认自带的软件源偶尔同步滞后，如果 `apt update` 速度慢或提示 `Release file ... is expired`，可以运行 `foxvps mirror` 切换到阿里云、清华、中科大、腾讯或官方源（改前自动备份，随时可 `foxvps mirror restore` 还原）。
 
 这两行里每一项的作用如下：
 

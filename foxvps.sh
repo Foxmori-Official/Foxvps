@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.0.2 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.1.0 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -10,7 +10,7 @@ set -uo pipefail
 umask 022
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
-VERSION="2.0.2"
+VERSION="2.1.0"
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
 INSTALL_BIN="/usr/local/bin/foxvps"
 
@@ -38,6 +38,8 @@ JOURNAL_BACKUP="${BACKUP_DIR}/99-foxvps.journal.orig"
 JOURNAL_OWNED="${STATE_DIR}/journal.owned"
 F2B_BACKUP="${BACKUP_DIR}/99-foxvps.f2b.orig"
 F2B_OWNED="${STATE_DIR}/fail2ban.owned"
+APT_BACKUP_DIR="${BACKUP_DIR}/apt-orig"
+APT_OWNED="${STATE_DIR}/apt.owned"
 
 # ── 输出辅助 ────────────────────────────────────────────────────────────────
 if [ -t 1 ]; then
@@ -248,6 +250,21 @@ detect_docker_region() {
   fi
 }
 
+detect_apt_mirror_summary() {
+  local files=() f hosts
+  for f in /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list; do
+    [ -f "$f" ] && files+=("$f")
+  done
+  [ "${#files[@]}" -gt 0 ] || { echo "未检测到"; return 0; }
+  hosts="$(grep -hE '^[[:space:]]*(URIs:|deb[[:space:]])' "${files[@]}" 2>/dev/null \
+    | grep -oE 'https?://[^/[:space:]]+' \
+    | sed -E 's|^https?://||' \
+    | sort -u \
+    | paste -sd, - \
+    | sed 's/,/, /g' || true)"
+  [ -n "$hosts" ] && echo "$hosts" || echo "未检测到"
+}
+
 short_swap_status() {
   local line
   line="$(swapon --show=NAME,SIZE --noheadings 2>/dev/null | awk '{print $1"(" $2 ")"}' | paste -sd, - || true)"
@@ -441,6 +458,7 @@ cmd_detect() {
   printf '  UFW 防火墙:   %s\n' "$ufw_st"
   printf '  Fail2ban:     %s\n' "$f2b_st"
   printf '  Docker:       %s（自动识别镜像源: %s）\n' "$docker_st" "$docker_reg"
+  printf '  系统软件源:   %s\n' "$(detect_apt_mirror_summary)"
   printf '  时区 / NTP:   %s / synchronized=%s\n' "$tz" "$ntp"
   if is_container_virt; then
     warn "检测到容器虚拟化 (${virt})，通常无法自建 SWAP/ZRAM 或修改底层队列规则"
@@ -452,7 +470,7 @@ cmd_status() {
   printf '\n%s=== Foxvps 托管文件与状态 ===%s\n' "$_c_bold" "$_c_reset"
   local f found=0
   for f in \
-    "$SNAPSHOT" "$SWAP_OWNED" "$ZRAM_OWNED" \
+    "$SNAPSHOT" "$SWAP_OWNED" "$ZRAM_OWNED" "$APT_OWNED" \
     "$SYSCTL_BBR" "$SYSCTL_TCP" "$SYSCTL_MEM" \
     "$ZRAM_CONF" "$JOURNAL_CONF" \
     "$SSH_PORT_CONF" "$SSH_AUTH_CONF" "$F2B_CONF"; do
@@ -1320,6 +1338,250 @@ cmd_tools() {
   esac
 }
 
+# ── 12b. mirror（可选：自研切换 / 还原系统 APT 软件源）──────────────────────
+apt_https_ready() {
+  [ -s /etc/ssl/certs/ca-certificates.crt ]
+}
+
+save_apt_state_to_dir() {
+  local dir="$1" f base
+  mkdir -p "$dir"
+  for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/ubuntu.sources; do
+    base="$(basename "$f")"
+    rm -f "${dir}/${base}" "${dir}/${base}.absent"
+    if [ -f "$f" ]; then
+      cp -a "$f" "${dir}/${base}"
+    else
+      : > "${dir}/${base}.absent"
+    fi
+  done
+}
+
+restore_apt_from_dir() {
+  local dir="$1" f base
+  for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/ubuntu.sources; do
+    base="$(basename "$f")"
+    if [ -f "${dir}/${base}" ]; then
+      mkdir -p "$(dirname "$f")"
+      cp -a "${dir}/${base}" "$f"
+    elif [ -f "${dir}/${base}.absent" ]; then
+      rm -f "$f"
+    fi
+  done
+}
+
+backup_apt_orig_once() {
+  [ -f "$APT_OWNED" ] && return 0
+  take_snapshot
+  save_apt_state_to_dir "$APT_BACKUP_DIR"
+  mkdir -p "$STATE_DIR"
+  : > "$APT_OWNED"
+}
+
+mirror_label() {
+  case "$1" in
+    official) echo "官方源" ;;
+    aliyun)   echo "阿里云" ;;
+    tuna)     echo "清华 TUNA" ;;
+    ustc)     echo "中科大 USTC" ;;
+    tencent)  echo "腾讯云" ;;
+    *)        echo "$1" ;;
+  esac
+}
+
+write_apt_sources() {
+  local os_id="$1" codename="$2" arch="$3" mirror_key="$4" scheme="$5"
+  local main_uri="" sec_uri="" comps="" signed_by="" target_deb822=""
+  local ubuntu_path="ubuntu" host=""
+
+  if [ "$os_id" = "debian" ]; then
+    case "$mirror_key" in
+      official) main_uri="${scheme}://deb.debian.org/debian"; sec_uri="${scheme}://deb.debian.org/debian-security" ;;
+      aliyun)   main_uri="${scheme}://mirrors.aliyun.com/debian"; sec_uri="${scheme}://mirrors.aliyun.com/debian-security" ;;
+      tuna)     main_uri="${scheme}://mirrors.tuna.tsinghua.edu.cn/debian"; sec_uri="${scheme}://mirrors.tuna.tsinghua.edu.cn/debian-security" ;;
+      ustc)     main_uri="${scheme}://mirrors.ustc.edu.cn/debian"; sec_uri="${scheme}://mirrors.ustc.edu.cn/debian-security" ;;
+      tencent)  main_uri="${scheme}://mirrors.cloud.tencent.com/debian"; sec_uri="${scheme}://mirrors.cloud.tencent.com/debian-security" ;;
+      *) die "不支持的镜像源: ${mirror_key}" ;;
+    esac
+    case "$codename" in
+      buster|bullseye) comps="main contrib non-free" ;;
+      *)               comps="main contrib non-free non-free-firmware" ;;
+    esac
+    [ -f /usr/share/keyrings/debian-archive-keyring.gpg ] && signed_by="/usr/share/keyrings/debian-archive-keyring.gpg"
+    [ -f /etc/apt/sources.list.d/debian.sources ] && target_deb822="/etc/apt/sources.list.d/debian.sources"
+  elif [ "$os_id" = "ubuntu" ]; then
+    case "$arch" in
+      amd64|i386) ubuntu_path="ubuntu" ;;
+      *)          ubuntu_path="ubuntu-ports" ;;
+    esac
+    case "$mirror_key" in
+      official)
+        if [ "$ubuntu_path" = "ubuntu" ]; then
+          main_uri="${scheme}://archive.ubuntu.com/ubuntu"
+          sec_uri="${scheme}://security.ubuntu.com/ubuntu"
+        else
+          main_uri="http://ports.ubuntu.com/ubuntu-ports"
+          sec_uri="http://ports.ubuntu.com/ubuntu-ports"
+        fi
+        ;;
+      aliyun)  host="mirrors.aliyun.com" ;;
+      tuna)    host="mirrors.tuna.tsinghua.edu.cn" ;;
+      ustc)    host="mirrors.ustc.edu.cn" ;;
+      tencent) host="mirrors.cloud.tencent.com" ;;
+      *) die "不支持的镜像源: ${mirror_key}" ;;
+    esac
+    if [ -n "$host" ]; then
+      main_uri="${scheme}://${host}/${ubuntu_path}"
+      sec_uri="${scheme}://${host}/${ubuntu_path}"
+    fi
+    comps="main restricted universe multiverse"
+    [ -f /usr/share/keyrings/ubuntu-archive-keyring.gpg ] && signed_by="/usr/share/keyrings/ubuntu-archive-keyring.gpg"
+    [ -f /etc/apt/sources.list.d/ubuntu.sources ] && target_deb822="/etc/apt/sources.list.d/ubuntu.sources"
+  else
+    die "仅支持 Debian / Ubuntu 切换软件源（当前: ${os_id}）"
+  fi
+
+  if [ -n "$target_deb822" ]; then
+    {
+      printf '# Managed by Foxvps mirror (%s)\n' "$mirror_key"
+      printf 'Types: deb\n'
+      printf 'URIs: %s\n' "$main_uri"
+      printf 'Suites: %s %s-updates %s-backports\n' "$codename" "$codename" "$codename"
+      printf 'Components: %s\n' "$comps"
+      [ -n "$signed_by" ] && printf 'Signed-By: %s\n' "$signed_by"
+      printf '\n'
+      printf 'Types: deb\n'
+      printf 'URIs: %s\n' "$sec_uri"
+      printf 'Suites: %s-security\n' "$codename"
+      printf 'Components: %s\n' "$comps"
+      [ -n "$signed_by" ] && printf 'Signed-By: %s\n' "$signed_by"
+    } > "$target_deb822"
+    if [ -f /etc/apt/sources.list ] && grep -qE '^[[:space:]]*deb(-src)?[[:space:]]' /etc/apt/sources.list 2>/dev/null; then
+      printf '# Managed by Foxvps mirror: 已统一迁移至 %s\n' "$target_deb822" > /etc/apt/sources.list
+    fi
+  else
+    cat > /etc/apt/sources.list << EOF
+# Managed by Foxvps mirror (${mirror_key})
+deb ${main_uri} ${codename} ${comps}
+deb ${main_uri} ${codename}-updates ${comps}
+deb ${main_uri} ${codename}-backports ${comps}
+deb ${sec_uri} ${codename}-security ${comps}
+EOF
+  fi
+}
+
+cmd_mirror() {
+  local target="" use_http=0 yes=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      official|aliyun|tuna|ustc|tencent|restore|status)
+        [ -z "$target" ] && { target="$1"; shift; } || die "重复参数: $1" ;;
+      --http) use_http=1; shift ;;
+      --yes|-y) yes=1; shift ;;
+      *) die "未知参数: $1（可选: official / aliyun / tuna / ustc / tencent / restore / status [--http] [--yes]）" ;;
+    esac
+  done
+
+  local os_id codename arch fmt="sources.list"
+  os_id="$(. /etc/os-release 2>/dev/null && printf '%s' "${ID:-}" || true)"
+  codename="$(. /etc/os-release 2>/dev/null && printf '%s' "${VERSION_CODENAME:-}" || true)"
+  arch="$(dpkg --print-architecture 2>/dev/null || uname -m)"
+  if [ "$os_id" = "debian" ] && [ -f /etc/apt/sources.list.d/debian.sources ]; then
+    fmt="DEB822 (/etc/apt/sources.list.d/debian.sources)"
+  elif [ "$os_id" = "ubuntu" ] && [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+    fmt="DEB822 (/etc/apt/sources.list.d/ubuntu.sources)"
+  fi
+
+  if [ -z "$target" ]; then
+    if [ -t 0 ]; then
+      printf '\n--- 切换系统软件源（%s %s / %s）---\n' "$os_id" "$codename" "$arch"
+      printf '  当前源: %s（格式: %s）\n' "$(detect_apt_mirror_summary)" "$fmt"
+      printf '  1. 阿里云   (mirrors.aliyun.com)\n'
+      printf '  2. 清华 TUNA (mirrors.tuna.tsinghua.edu.cn)\n'
+      printf '  3. 中科大 USTC (mirrors.ustc.edu.cn)\n'
+      printf '  4. 腾讯云   (mirrors.cloud.tencent.com)\n'
+      printf '  5. 官方源   (Debian/Ubuntu 官方 CDN)\n'
+      printf '  6. 还原原始软件源\n'
+      printf '  0. 返回\n'
+      local c
+      read -r -p "请选择: " c || return 0
+      case "$c" in
+        1) target="aliyun" ;;
+        2) target="tuna" ;;
+        3) target="ustc" ;;
+        4) target="tencent" ;;
+        5) target="official" ;;
+        6) target="restore" ;;
+        0|q|Q|"") return 0 ;;
+        *) die "无效选项: ${c}" ;;
+      esac
+    else
+      target="status"
+    fi
+  fi
+
+  if [ "$target" = "status" ]; then
+    printf '%s=== 系统软件源状态（只读）===%s\n' "$_c_bold" "$_c_reset"
+    printf '  发行版/代号:  %s / %s (%s)\n' "${os_id:-unknown}" "${codename:-unknown}" "$arch"
+    printf '  配置格式:     %s\n' "$fmt"
+    printf '  当前源域名:   %s\n' "$(detect_apt_mirror_summary)"
+    if [ -f "$APT_OWNED" ] && [ -d "$APT_BACKUP_DIR" ]; then
+      printf '  Foxvps 备份:  有（%s，可执行 foxvps mirror restore 还原）\n' "$APT_BACKUP_DIR"
+    else
+      printf '  Foxvps 备份:  无（尚未改动系统软件源）\n'
+    fi
+    return 0
+  fi
+
+  need_root; need_apt; take_lock
+
+  if [ "$target" = "restore" ]; then
+    [ -f "$APT_OWNED" ] && [ -d "$APT_BACKUP_DIR" ] || die "未检测到 Foxvps 切换前的软件源备份"
+    restore_apt_from_dir "$APT_BACKUP_DIR"
+    rm -rf "$APT_BACKUP_DIR" "$APT_OWNED"
+    APT_UPDATED=0
+    apt_update_once || true
+    ok "已还原原始系统软件源"
+    return 0
+  fi
+
+  case "$os_id" in
+    debian|ubuntu) ;;
+    *) die "仅支持 Debian / Ubuntu 切换软件源（当前: ${os_id:-unknown}）" ;;
+  esac
+  [ -n "$codename" ] || die "无法从 /etc/os-release 识别 VERSION_CODENAME"
+
+  local scheme="https" label tmp_prev was_owned=0
+  if [ "$use_http" -eq 1 ] || ! apt_https_ready; then
+    scheme="http"
+  fi
+  label="$(mirror_label "$target")"
+
+  if [ "$yes" -eq 0 ] && [ -t 0 ]; then
+    confirm "将系统软件源切换为 ${label}（${scheme}，保留第三方源如 docker.sources），是否继续？" y || die "已取消"
+  fi
+
+  [ -f "$APT_OWNED" ] && was_owned=1
+  tmp_prev="$(mktemp -d)" || die "创建临时备份目录失败"
+  save_apt_state_to_dir "$tmp_prev"
+  backup_apt_orig_once
+  write_apt_sources "$os_id" "$codename" "$arch" "$target" "$scheme"
+
+  info "正在使用新源校验 apt-get update..."
+  if DEBIAN_FRONTEND=noninteractive apt-get update -qq; then
+    rm -rf "$tmp_prev"
+    APT_UPDATED=1
+    ok "已切换系统软件源为 ${label}（${scheme}），apt-get update 校验通过"
+  else
+    restore_apt_from_dir "$tmp_prev"
+    if [ "$was_owned" -eq 0 ]; then
+      rm -rf "$APT_BACKUP_DIR" "$APT_OWNED"
+    fi
+    rm -rf "$tmp_prev"
+    die "切换为 ${label} 后 apt-get update 校验失败，已自动还原原软件源"
+  fi
+}
+
 # ── 13. rollback / install / uninstall ──────────────────────────────────────
 cmd_rollback() {
   need_root; take_lock
@@ -1370,6 +1632,12 @@ cmd_rollback() {
         info "已停止 fail2ban（移除 ${F2B_CONF} 后系统无 /var/log/auth.log，保留默认配置重启会报错）"
       fi
     fi
+  fi
+
+  if [ -f "$APT_OWNED" ] && [ -d "$APT_BACKUP_DIR" ]; then
+    restore_apt_from_dir "$APT_BACKUP_DIR"
+    rm -rf "$APT_BACKUP_DIR" "$APT_OWNED"
+    info "已还原原始系统软件源"
   fi
 
   if [ "$include_ssh" -eq 1 ]; then
@@ -1550,19 +1818,21 @@ menu_tools() {
 }
 
 menu_manage() {
-  printf '\n--- 详情、回滚与卸载 ---\n'
+  printf '\n--- 详情、换源与回滚 ---\n'
   printf '  1. 查看完整机器画像与托管文件\n'
-  printf '  2. 限制系统日志（10G 以内小硬盘可选）\n'
-  printf '  3. 回滚配置（默认保留 SSH 和 Swap）\n'
-  printf '  4. 卸载 foxvps 命令\n'
+  printf '  2. 切换 / 还原系统软件源（官方 / 阿里云 / 清华 / 中科大 / 腾讯）\n'
+  printf '  3. 限制系统日志（10G 以内小硬盘可选）\n'
+  printf '  4. 回滚配置（默认保留 SSH 和 Swap）\n'
+  printf '  5. 卸载 foxvps 命令\n'
   printf '  0. 返回\n'
   local c
   read -r -p "请选择: " c || return 0
   case "$c" in
     1) cmd_status; pause_key ;;
-    2) (cmd_journal) || true; pause_key ;;
-    3) (cmd_rollback) || true; pause_key ;;
-    4) (cmd_uninstall) || true; exit 0 ;;
+    2) (cmd_mirror) || true; pause_key ;;
+    3) (cmd_journal) || true; pause_key ;;
+    4) (cmd_rollback) || true; pause_key ;;
+    5) (cmd_uninstall) || true; exit 0 ;;
     0|q|Q) return 0 ;;
     *) warn "无效选项: ${c}" ;;
   esac
@@ -1580,7 +1850,7 @@ menu_loop() {
     printf '  5. 安装 Docker       自动识别国内或海外源\n'
     printf '  6. 网络与性能测试    Bench.sh / NextTrace / NodeQuality\n'
     printf '%s-----------------------------------------------%s\n' "$_c_bold" "$_c_reset"
-    printf '  7. 详情、回滚与卸载\n'
+    printf '  7. 详情、换源与回滚    状态 / 换系统源 / 日志 / 回滚 / 卸载\n'
     printf '  0. 退出\n'
     printf '%s===============================================%s\n' "$_c_bold" "$_c_reset"
     local choice
@@ -1622,6 +1892,7 @@ Foxvps v${VERSION} — 2027 Linux VPS 自动检测与一键配置脚本
   foxvps swap [--size 2G] [--swappiness 10] | --off
   foxvps bbr
   foxvps tcp [--bw 500] [--rtt 180] | --off
+  foxvps mirror [official|aliyun|tuna|ustc|tencent|restore|status] [--http] [--yes]
   foxvps docker [--region auto|global|cn|aliyun] [--yes]
   foxvps tools [bench|nexttrace|nodequality|tcpfit]
   foxvps rollback [--purge-swap] [--include-ssh] [--yes]
@@ -1652,6 +1923,7 @@ main() {
     swap)      cmd_swap "$@" ;;
     bbr)       cmd_bbr "$@" ;;
     tcp)       cmd_tcp "$@" ;;
+    mirror)    cmd_mirror "$@" ;;
     docker)    cmd_docker "$@" ;;
     tools)     cmd_tools "$@" ;;
     rollback)  cmd_rollback "$@" ;;
