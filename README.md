@@ -12,10 +12,10 @@
 | --- | --- | --- | --- |
 | [一、先摸底、先验机](#一先摸底先验机) | 查系统架构、测 IO、回程和 IP | 必做 | 容器机做不了 SWAP 和换核；机器不行趁退款期直接退 |
 | [二、安全底线](#二安全底线防火墙防爆破与-ssh-加固) | UFW、改 SSH 端口、Fail2ban；按需配密钥 | 必做 | 保留密码登录时建议配 UFW、强密码加 Fail2ban；密钥登录门槛稍高，按需选做 |
-| [三、系统基础与日志上限](#三更新系统基础工具时区与日志上限) | 更新软件、装必要包、对时、限日志 | 必做 | 按需装工具，不必把 `nano`+`vim`、`tmux`+`screen` 全装一遍 |
+| [三、系统基础与对时](#三更新系统基础工具与时区) | 更新软件、装必要包、上海时区 | 必做 | 按需装工具，不必把 `nano`+`vim`、`tmux`+`screen` 全装一遍 |
 | [四、内存配置](#四按内存规格配置-zram-与-swap) | 按内存选 ZRAM / SWAP | 看情况 | 512M–1G 优先 ZRAM，1G–4G 常规盘机选 SWAP 或 ZSWAP，4G 以上可不动 |
 | [五、网络与 TCP 调优](#五网络与-tcp-调优) | 原生 BBR + `fq`；进阶按实测调优 | 推荐 | 先开 2 行原生 BBR；单线程跑不满再看 [TCP 调优详解](docs/tcp-tuning.md) |
-| [六、按需工具](#六按需业务工具docker-与-warp) | Docker 与 Cloudflare WARP | 按需 | 用不到就别装；装 Docker 重点防日志写满和端口绕过 UFW |
+| [六、按需工具](#六按需业务工具docker-与-warp) | Docker 与 Cloudflare WARP | 按需 | 用不到就别装；装 Docker 注意内部端口绑 `127.0.0.1`，避免绕过 UFW |
 
 ---
 
@@ -173,7 +173,7 @@ sshd -T | grep -E '^(passwordauthentication|pubkeyauthentication) '
 
 ---
 
-## 三、更新系统、基础工具、时区与日志上限
+## 三、更新系统、基础工具与时区
 
 ### 1. 更新系统与基础包
 
@@ -220,17 +220,17 @@ timedatectl
 grep -q "$(hostname)" /etc/hosts || echo "127.0.0.1 $(hostname)" >> /etc/hosts
 ```
 
-### 3. 限制 `systemd-journald` 日志大小
+### 3. 限制系统日志大小（可选，10GB 以内小硬盘再做）
 
-10G / 20G 小硬盘的机器运行几个月，默认的系统二进制日志可能会悄悄占掉几个 G。这里用独立的 drop-in 文件把上限设为总计 `500M`、单文件 `50M`，系统升级时不会覆盖冲突，想恢复默认删掉该文件即可：
+`systemd-journald` 默认已有限制（分区容量的 10%、最多 4GB），20GB 以上硬盘正常使用不用管。只有 5GB–10GB 极小硬盘想多腾出几百 MB 空间时，再用独立的 drop-in 文件压到总计 `200M`、单文件 `50M`：
 
 ```bash
-journalctl --vacuum-size=500M
+journalctl --vacuum-size=200M
 
 mkdir -p /etc/systemd/journald.conf.d
 cat > /etc/systemd/journald.conf.d/99-foxvps.conf << 'EOF'
 [Journal]
-SystemMaxUse=500M
+SystemMaxUse=200M
 SystemMaxFileSize=50M
 EOF
 
@@ -238,7 +238,7 @@ systemctl restart systemd-journald
 journalctl --disk-usage
 ```
 
-执行清理时提示 `freed 0B`，说明当前日志还不到 `500M`，属于正常情况。
+执行清理时提示 `freed 0B`，说明当前日志还不到 `200M`，属于正常情况。
 
 ### 4. 自动安全更新（按需）
 
@@ -355,20 +355,7 @@ systemctl enable docker --now
 docker compose version
 ```
 
-装完建议马上处理两件事：
-
-1. **限制容器日志大小**：默认 `json-file` 驱动没有体积上限，运行久了容易撑满小盘。编辑 `/etc/docker/daemon.json`（文件已存在时合并字段，不要直接覆盖）：
-   ```json
-   {
-     "log-driver": "json-file",
-     "log-opts": {
-       "max-size": "20m",
-       "max-file": "3"
-     }
-   }
-   ```
-   然后执行 `systemctl restart docker`。
-2. **注意 Docker 绕过 UFW**：Docker 映射端口（如 `-p 5432:5432`）走的是 `PREROUTING` 和 `FORWARD` 链，不会经过 UFW 所在的 `INPUT` 链。不需要公网直连的数据库和后台面板，端口一律写成 `-p 127.0.0.1:5432:5432`，对外走反代，自己管理走 SSH 隧道。平时用 `docker ps --format "table {{.Names}}\t{{.Ports}}"` 检查有没有误绑到 `0.0.0.0`。
+装完注意一件事：**Docker 映射端口（如 `-p 5432:5432`）走的是 `PREROUTING` 和 `FORWARD` 链，会绕过 UFW 所在的 `INPUT` 链。** 不需要公网直连的数据库和后台面板，端口一律写成 `-p 127.0.0.1:5432:5432`，对外走反代，自己管理走 SSH 隧道。平时用 `docker ps --format "table {{.Names}}\t{{.Ports}}"` 检查有没有误绑到 `0.0.0.0`。
 
 ### Cloudflare WARP（按需）
 
