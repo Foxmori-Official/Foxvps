@@ -1338,7 +1338,7 @@ cmd_rollback() {
     cp -a "$JOURNAL_BACKUP" "$JOURNAL_CONF"
     rm -f "$JOURNAL_BACKUP" "$JOURNAL_OWNED"
     systemctl restart systemd-journald 2>/dev/null || true
-  elif [ -f "$JOURNAL_OWNED" ] || [ -f "$JOURNAL_CONF" ]; then
+  elif [ -f "$JOURNAL_OWNED" ]; then
     rm -f "$JOURNAL_CONF" "$JOURNAL_OWNED"
     systemctl restart systemd-journald 2>/dev/null || true
   fi
@@ -1347,7 +1347,7 @@ cmd_rollback() {
     cp -a "$F2B_BACKUP" "$F2B_CONF"
     rm -f "$F2B_BACKUP" "$F2B_OWNED"
     systemctl is-active --quiet fail2ban 2>/dev/null && systemctl restart fail2ban 2>/dev/null || true
-  elif [ -f "$F2B_OWNED" ] || [ -f "$F2B_CONF" ]; then
+  elif [ -f "$F2B_OWNED" ]; then
     rm -f "$F2B_CONF" "$F2B_OWNED"
     if systemctl is-active --quiet fail2ban 2>/dev/null; then
       if [ -f /var/log/auth.log ]; then
