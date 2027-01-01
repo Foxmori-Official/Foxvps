@@ -1,274 +1,133 @@
-# Foxvps — 2026 新手 VPS 入门配置与扫盲教程
+# Foxvps：2026 Linux VPS 配置教程
 
-适用系统：**Debian 12 / 13** · **Ubuntu 24.04 / 26.04 LTS**
+适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS。
+默认用 `root` 执行以下命令；如果是普通用户，先运行 `sudo -i` 切换。
+改动防火墙和 SSH 配置时，保持当前窗口不要关，另开一个新窗口确认能连上再退出旧连接。
 
-这一页从上到下直接照着做就行。每一步都会先用大白话告诉你**「要不要做、这一步是干嘛的」**，再给**可直接复制的 2026 正确命令**——不依赖容易 404 的第三方脚本（比如老帖里的 `yuju520` 已经失效），也帮你提前避开 Debian 13 和 Ubuntu 24.04/26.04 的新坑。
+## 配置顺序与取舍
 
-> **开始前注意两件事：**
-> 1. 以下命令默认以 `root` 身份运行（如果你登录的是普通用户，先输入 `sudo -i` 切换成 `root`）。
-> 2. 凡涉及**防火墙和 SSH 改端口/关密码**的操作，**先不要关当前窗口**，另外开一个新终端连上测试成功，再关旧窗口！
+网上不少初始化教程习惯先装软件、改时区、装 Fail2ban，最后才想起来验机和配 SSH 密钥。实际动手时，下面这个顺序更少返工，也清楚哪些步骤可以跳过：
 
----
-
-## 总览清单：哪些必做、哪些选做？
-
-| 步骤 | 内容 | 建议级别 | 预计耗时 | 一句话作用 |
-| --- | --- | --- | --- | --- |
-| [第一步](#第一步更新系统与安装基础工具) | 更新系统 + 基础工具 | 🔴 **必做** | 1–3 分钟 | 修补漏洞，装齐下载和防火墙工具 |
-| [第二步](#第二步设置上海时区与检查对时) | 上海时区 + 检查对时 | 🔴 **必做** | 10 秒 | 日志时间正常，证书与验证不报错 |
-| [第三步](#第三步开启-ufw-防火墙) | 开启 UFW 防火墙 | 🔴 **必做** | 30 秒 | 关掉多余端口，只留需要的门 |
-| [第四步](#第四步限制系统日志大小) | 限制系统日志大小 | 🟠 **强烈推荐** | 15 秒 | 防止小硬盘放几个月悄悄爆盘 |
-| [第五步](#第五步内存优化zram-与-swap-二选一) | ZRAM 或 SWAP 二选一 | 🟠 **小内存必做** | 30 秒 | 防止 512M–2G 小鸡爆内存闪退/卡死 |
-| [第六步](#第六步开启-bbr-网络加速) | 开启内核原生 BBR | 🟠 **强烈推荐** | 15 秒 | 提升跨国连接速度，零风险 |
-| [第七步](#第七步ssh-安全加固改端口与密钥登录) | SSH 改端口 / 密钥登录 | 🟠 **强烈推荐** | 2 分钟 | 大幅减少扫爆骚扰，根治密码爆破 |
-| [第八步](#第八步安装-fail2ban-防爆破) | 安装 Fail2ban | 🟡 **推荐** | 1 分钟 | 自动拉黑连续猜错 SSH 密码的 IP |
-| [第九步](#第九步安装-docker要用容器再装) | 安装 Docker + 防坑 | ⚪ **按需选做** | 1–2 分钟 | 要跑容器再装，顺手防爆盘和绕防火墙 |
-| [第十步](#第十步新机验机与进阶工具) | 性能/回程/IP 体检 | ⚪ **按需选做** | 3–20 分钟 | 看清机器底细（新机退货前尤其有用） |
-
-> 💡 刚拿到新 VPS 如果还在退款期，也可以先做[第十步](#第十步新机验机与进阶工具)跑一遍体检，确认硬件和线路没问题再慢慢配。
+| 阶段 | 要做的事 | 建议 | 说明 |
+| --- | --- | --- | --- |
+| [一、先摸底、先验机](#一先摸底先验机) | 查系统架构、测 IO、回程和 IP | 必做 | 容器机做不了 SWAP 和换核；机器不行趁退款期直接退 |
+| [二、安全底线](#二安全底线ssh-密钥防火墙与可选加固) | SSH 密钥、UFW；按需改端口 / Fail2ban | 必做 | 关掉密码后改端口只为清净日志；纯 SSH 小机可省掉 Fail2ban |
+| [三、系统基础与日志上限](#三更新系统基础工具时区与日志上限) | 更新软件、装必要包、对时、限日志 | 必做 | 按需装工具，不必把 `nano`+`vim`、`tmux`+`screen` 全装一遍 |
+| [四、内存配置](#四按内存规格配置-zram-与-swap) | 按内存选 ZRAM / SWAP | 看情况 | 512M–1G 优先 ZRAM，1G–4G 常规盘机选 SWAP 或 ZSWAP，4G 以上可不动 |
+| [五、网络与 TCP 调优](#五网络与-tcp-调优) | 原生 BBR + `fq`；进阶按实测调优 | 推荐 | 先开 2 行原生 BBR；单线程跑不满再看 [TCP 调优详解](docs/tcp-tuning.md) |
+| [六、按需工具](#六按需业务工具docker-与-warp) | Docker 与 Cloudflare WARP | 按需 | 用不到就别装；装 Docker 重点防日志写满和端口绕过 UFW |
 
 ---
 
-## 第一步：更新系统与安装基础工具
+## 一、先摸底、先验机
 
-**建议级别：🔴 必做**
+刚拿到一台 VPS，先确认底细再改配置。如果是 OpenVZ 或 LXC 容器机，内核由宿主共享，后续开不了 SWAP、用不了 ZRAM，也改不了部分网络队列。硬件缩水、回程绕路或 IP 进黑名单，最好在退款窗口内就测出来。
 
-### 这一步是干嘛的？
-新开的 VPS 系统镜像往往是几个月前打包的，先更新一遍补上安全漏洞，再装几个后面立刻会用到的基础小工具。
+下面这组命令只读取信息，不改任何文件：
 
-很多人问第一行命令里每个单词到底啥意思，直接拆开看：
-
-| 命令 / 包名 | 大白话作用 | 为什么要装 |
-| --- | --- | --- |
-| `apt update` | 刷新“软件目录清单” | 只更新清单，不改系统；不先刷新，后面装软件可能找不到最新版 |
-| `apt upgrade -y` | 把已装软件更新到新版并补安全漏洞 | `-y` 表示遇到询问自动点确认，不用一直敲回车 |
-| `sudo` | 让普通用户临时借用管理员权限 | 部分 Debian 最小化系统默认没装 |
-| `curl` / `wget` | 命令行里的下载工具 | 后面下载脚本、测试接口全靠它们 |
-| `ca-certificates` | 系统的 HTTPS 安全证书库 | 没装的话，访问 `https://` 网址会报错打不开 |
-| `ufw` | 简单好用的防火墙开关 | 第三步立刻要用来给服务器关门防扫描 |
-
-### 如何做（二选一）
-
-**方案 A：极简版（推荐新手，系统最干净）**
 ```bash
-apt update && apt upgrade -y
-apt install -y sudo curl wget ca-certificates ufw
+grep PRETTY_NAME /etc/os-release
+uname -r
+systemd-detect-virt
+free -h
+df -hT / /tmp
+sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc
 ```
 
-**方案 B：实用全能版（日常折腾、建站常用）**
-在极简版基础上，多装几个顺手的小工具（`nano`/`vim` 改文本、`htop` 看 CPU 内存、`tmux`/`screen` 防 SSH 断连、`git` 拉项目、`unzip`/`tar` 解压、`lsof` 查端口、`jq` 看 JSON）：
+重点看两项：
+
+- `systemd-detect-virt` 输出 `kvm`、`xen` 或 `vmware` 属于独立内核，后面步骤都能做；输出 `openvz` 或 `lxc` 说明受容器限制。
+- `df -hT /tmp` 在 Debian 13 上默认显示 `tmpfs`，说明 `/tmp` 直接占内存。512MB–1GB 小内存机器往 `/tmp` 下大文件或编译代码，容易吃光内存。
+
+想顺便测硬件和回程，先跑这两条常用入口就行（完整工具清单和注意事项见 [docs/scripts-and-tools.md](docs/scripts-and-tools.md)）：
+
 ```bash
-apt update && apt upgrade -y
-apt install -y sudo curl wget ca-certificates ufw nano vim git htop tmux screen unzip tar lsof jq
+# 快速看硬件、磁盘读写与多地测速（1-3 分钟）
+bash <(curl -fsSL https://raw.githubusercontent.com/teddysun/across/master/bench.sh)
+
+# 安装 NextTrace 后查三网回程（例：上海电信 / 北京联通 / 广州移动）
+bash <(curl -fsSL https://raw.githubusercontent.com/nxtrace/NTrace-core/main/nt_install.sh)
+nexttrace 101.227.255.45
+nexttrace 202.106.0.20
+nexttrace 211.136.192.6
 ```
 
-> 小贴士：跑耗时长的大脚本前，敲一下 `screen -S test`（或者 `tmux`），就算电脑突然断网，服务器上的任务也不会中断。
+公开截图或贴报告链接前，记得遮掉公网 IP、主机名和商家备注。
 
 ---
 
-## 第二步：设置上海时区与检查对时
+## 二、安全底线：SSH 密钥、防火墙与可选加固
 
-**建议级别：🔴 必做**
+公网 IP 接上网几分钟就会收到 22 端口的扫描尝试。先把登录验证和端口访问收紧，后面的操作都在受保护的状态下进行。
 
-### 这一步是干嘛的？
-海外 VPS 默认多是 UTC 时间（比北京时间慢 8 小时），改成上海时间看日志更顺眼；顺便确认系统对时（NTP）是正常的——服务器时间如果差太多，HTTPS 证书、2FA 动态验证码和不少加密协议都会直接报错。
+### 1. 配 Ed25519 密钥并关掉密码登录（必做）
 
-### 如何做
+挡住暴力破解靠的是密钥登录加关闭密码，改端口只能减少扫描日志。
+
+先在你自己的电脑终端（Mac / Linux / Windows PowerShell）生成密钥并上传公钥：
+
 ```bash
-timedatectl set-timezone Asia/Shanghai
-timedatectl
+ssh-keygen -t ed25519
+ssh-copy-id root@你的VPS_IP
 ```
-看到输出里有 `Time zone: Asia/Shanghai` 以及 `System clock synchronized: yes` 就妥了。
 
-> **小避坑**：如果你以后用 `sudo` 时冒出 `sudo: unable to resolve host xxx: Name or service not known`，说明系统主机名没写进本地解析，不影响使用，顺手跑下面这行就能消掉：
-> ```bash
-> grep -q "$(hostname)" /etc/hosts || echo "127.0.0.1 $(hostname)" >> /etc/hosts
-> ```
+上传后立刻新开一个终端窗口运行 `ssh root@你的VPS_IP`，确认不用输密码就能登录进去。确认成功再回到 VPS 上关掉密码登录：
 
----
+```bash
+cat > /etc/ssh/sshd_config.d/99-foxvps-auth.conf << 'EOF'
+PubkeyAuthentication yes
+PasswordAuthentication no
+EOF
 
-## 第三步：开启 UFW 防火墙
+sshd -t && (systemctl reload ssh || systemctl reload sshd)
 
-**建议级别：🔴 必做**
+# 核对最终生效值，必须看到 passwordauthentication no
+sshd -T | grep -E '^(passwordauthentication|pubkeyauthentication) '
+```
 
-### 这一步是干嘛的？
-相当于给 VPS 装个门禁：**默认拦住所有外来连接，只放行你允许的端口**，避免以后误装的服务直接裸露到公网上。
+如果输出里仍是 `passwordauthentication yes`，通常是云镜像自带的 `/etc/ssh/sshd_config.d/50-cloud-init.conf` 排在前面先被读取了。SSH 同名参数遵循“先读到的生效”，跑 `grep -rn PasswordAuthentication /etc/ssh/` 找到对应行改成 `no` 或注释掉，再重载服务并复查一次。
 
-> ⚠️ **保命提醒**：开启前**必须先放行 SSH**，否则一敲 `ufw enable` 自己就被关门外了！
+### 2. 开启 UFW 防火墙（必做）
 
-### 如何做
+如果系统还没装 `ufw`，先运行 `apt update && apt install -y ufw`。
+
+开启防火墙前必须先放行当前 SSH 端口，否则执行 `ufw enable` 后连接会直接断开。
+
 ```bash
 ufw default deny incoming
 ufw default allow outgoing
 
-ufw allow ssh       # 先放行默认 22 端口（如果你原本就用别的 SSH 端口，改成 你的端口/tcp）
-ufw allow 80/tcp    # 建站/申请 HTTPS 证书常用（不建站也可以先不加）
-ufw allow 443/tcp   # 建站/加密访问常用
+ufw allow ssh       # 默认 22 端口；若原本使用其他端口，改成 你的端口/tcp
+ufw allow 80/tcp    # 建站或申请 HTTPS 证书需要，不建站可先跳过
+ufw allow 443/tcp   # HTTPS 或加密服务需要
 
 ufw enable
 ufw status
 ```
-输入 `ufw enable` 后会问一句是否继续，输入 `y` 回车即可。
 
-> 小贴士：阿里云、腾讯云、甲骨文、AWS 等商家网页后台还有一层「云防火墙 / 安全组」——如果新开端口连不上，别忘了两边都要放行。
+输入 `ufw enable` 后按提示输入 `y` 回车。阿里云、腾讯云、甲骨文、AWS 等商家的网页后台还有一层安全组或云防火墙，新开端口时两边都要放行。
 
----
+### 3. 修改 SSH 端口（可选）
 
-## 第四步：限制系统日志大小
+已经关掉密码登录的机器，改端口只用来让认证日志清静一点。操作前确认两件事：
 
-**建议级别：🟠 强烈推荐（10G/20G 小硬盘必做）**
+- NAT 共享 IPv4 的机器不要改 SSH 端口，外网入口依赖商家后台端口映射。
+- 保持当前窗口不要关，等新端口测通后再删掉 22 端口的放行规则。
 
-### 这一步是干嘛的？
-Debian/Ubuntu 的系统日志（`systemd-journald`）默认不怎么管上限，小硬盘 VPS 跑几个月，光日志就可能悄悄吃掉好几个 G 导致爆盘。这里限制为**总大小最多 500M，单个文件最多 50M**。
+下面以 `55555` 为例（可自选 10000–65535）：
 
-### 如何做
-```bash
-# 1. 立即清理超出 500M 的旧日志（提示 freed 0B 说明还不到 500M，正常）
-journalctl --vacuum-size=500M
-
-# 2. 用独立的 drop-in 文件设置上限（系统更新不冲突，想撤销删掉这一个文件就行）
-mkdir -p /etc/systemd/journald.conf.d
-cat > /etc/systemd/journald.conf.d/99-foxvps.conf << 'EOF'
-[Journal]
-SystemMaxUse=500M
-SystemMaxFileSize=50M
-EOF
-
-# 3. 重启日志服务生效，并查看当前占用
-systemctl restart systemd-journald
-journalctl --disk-usage
-```
-
-> 小贴士：在 **Debian 13** 上，`/tmp` 默认是挂在内存里的（`tmpfs`）。小内存机器别把大文件往 `/tmp` 塞，容易直接吃光内存。
-
----
-
-## 第五步：内存优化——ZRAM 与 SWAP 二选一
-
-**建议级别：🟠 512M–2G 小内存必做，4G 以上可选**
-
-### 这一步是干嘛的？
-内存不够用时，Linux 会直接杀掉占内存最大的程序（俗称 OOM），甚至让机器卡死失联。给它配一点缓冲空间能稳很多。
-
-**怎么二选一？（选一个就行，不要乱叠在一起！）**
-- **选方案 A（ZRAM）**：在**内存里实时压缩**，不写硬盘、速度快、保护小鸡 SSD 寿命 → 适合 **512M–1G 极小内存或硬盘慢的机器**。
-- **选方案 B（传统 SWAP）**：在**硬盘上划一块文件**当临时内存，不占 CPU → 适合 **1G–4G 内存、硬盘充裕的机器**。
-
-老教程里引用的 `yuju520` 一键 SWAP 脚本已经 404 失效了，其实根本不用第三方脚本——下面两条方案全是系统自带命令，永久可用。
-
-#### 方案 A：ZRAM（使用系统官方 `systemd-zram-generator` + `zstd`）
-```bash
-apt install -y systemd-zram-generator
-
-cat > /etc/systemd/zram-generator.conf << 'EOF'
-[zram0]
-zram-size = ram / 2
-compression-algorithm = zstd
-swap-priority = 100
-fs-type = swap
-EOF
-
-# 纯 ZRAM 建议调高 swappiness，积极压缩冷内存腾出空间
-cat > /etc/sysctl.d/99-zram.conf << 'EOF'
-vm.swappiness = 100
-vm.page-cluster = 0
-EOF
-
-systemctl daemon-reload
-systemctl start /dev/zram0
-sysctl --system
-zramctl
-```
-*(若极精简云内核缺 `zram` 模块导致启动失败，删掉上面两个配置文件并改用方案 B 即可。)*
-
-#### 方案 B：传统硬盘 SWAP（以创建 2GB 为例）
-```bash
-# 1. 创建 2G 空文件（fallocate 失败时自动回退到 dd）
-fallocate -l 2G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=progress
-
-# 2. 设权限、格式化并立即启用
-chmod 600 /swapfile
-mkswap /swapfile
-swapon /swapfile
-
-# 3. 开机自动挂载（不重复写入）
-grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
-
-# 4. 磁盘 SWAP 建议调低 swappiness（真紧张再用硬盘，避免拖慢系统）
-echo 'vm.swappiness = 10' > /etc/sysctl.d/99-swap.conf
-sysctl --system
-
-# 5. 验证结果
-swapon --show && free -h
-```
-
-> 小贴士：用 `systemd-detect-virt` 看看你的虚拟化类型——如果是 `openvz` 或 `lxc` 容器机，通常没权限自建 ZRAM/SWAP。想弄懂 **ZRAM、SWAP 和 ZSWAP** 的完整区别，可以看拓展阅读：[docs/swap-and-zram.md](docs/swap-and-zram.md)。
-
----
-
-## 第六步：开启 BBR 网络加速
-
-**建议级别：🟠 强烈推荐**
-
-### 这一步是干嘛的？
-海外 VPS 离国内物理距离远、偶尔丢一两个包很正常。Linux 默认的算法（CUBIC）一看到丢包就猛刹车降速；换成 Google 开源的 **BBR**，它会自己判断路宽和延迟，稳着发包，跨国连接（下载、网页、SSH）通常明显更流畅。
-
-新手常被 **BBR、BBRv3、TCP 调优** 绕晕，先看这 3 行就够了：
-
-| 名称 | 一句话大白话 | 新手要不要折腾 |
-| --- | --- | --- |
-| **原生 BBR（BBRv1）** | Linux 系统自带，2 行配置，稳妥提速 | ✅ **必开，就是下面这两行** |
-| **BBRv3** | 第三代升级版，但 **2026 年内核仍未内置**；网上“一键 BBRv3”其实是**替换整个内核** | ❌ **别碰（有变砖失联风险）** |
-| **TCP 调优** | 包含 BBR + 队列 + 缓冲区 + 整形等整套参数；盲抄网上大参数反而容易撑爆小内存 | ⚪ **先用原生 BBR，真跑不满再考虑** |
-
-### 如何做（2026 正确写法）
-> ⚠️ **避坑**：**Debian 13 已经不再读取 `/etc/sysctl.conf`**，老教程往那里写重启后就失效了！正确位置是 `/etc/sysctl.d/`。
-
-```bash
-cat > /etc/sysctl.d/99-bbr.conf << 'EOF'
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
-EOF
-
-sysctl --system
-
-# 验证（返回 bbr 和 fq 即成功）
-sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc
-```
-
-> 想彻底搞懂 BBR、BBRv3、BDP 缓冲区和 `Kylin010/tcpfit` 实测调优的区别，看拓展阅读：[docs/bbr-and-tcp.md](docs/bbr-and-tcp.md)。
-
----
-
-## 第七步：SSH 安全加固——改端口与密钥登录
-
-**建议级别：🟠 强烈推荐**
-
-### 这一步是干嘛的？
-新 VPS 刚上线几分钟就会被全球脚本扫描 22 端口尝试猜密码：
-- **改端口**（比如改成 `55555`）：能挡掉 95% 的盲扫噪音，日志干净很多；
-- **密钥登录 + 关密码**：才是**根治暴力破解**的终极方法（没有私钥文件，别人猜一辈子也进不来）。
-
-> ⚠️ **两条红线，千万看清楚：**
-> 1. **NAT VPS 不要改 SSH 端口！** 共享 IP 的 NAT 机依赖商家端口映射，改完直接连不上。
-> 2. **改完后必须保持当前窗口不断开，新开一个窗口测通了，再关旧窗口！**
-
-### A. 修改 SSH 端口（示例改成 `55555`，可自选 10000–65535）
 ```bash
 NEW_PORT=55555
 
-# 1. 先在防火墙里放行新端口！
 ufw allow "${NEW_PORT}/tcp"
 
-# 2. 用 drop-in 文件修改端口
 cat > /etc/ssh/sshd_config.d/99-foxvps-port.conf << EOF
 Port ${NEW_PORT}
 EOF
 
-# 3. 检查语法有没有写错
 sshd -t
 
-# 4. 重载并重启（自动兼容 Ubuntu 24.04/26.04 的 ssh.socket 与 Debian 的 ssh/sshd）
+# 兼容 Ubuntu 24.04/26.04 的 ssh.socket 与 Debian 的 ssh/sshd 服务
 systemctl daemon-reload
 if systemctl is-active --quiet ssh.socket; then
   systemctl restart ssh.socket
@@ -276,45 +135,16 @@ else
   systemctl restart ssh || systemctl restart sshd
 fi
 
-# 5. 确认新端口真的在监听了！
 ss -tlnp | grep "${NEW_PORT}"
 ```
-- **现在立刻新开一个终端窗口**，用 `ssh -p 55555 root@你的IP` 测试能否登录。
-- **确认新窗口登录成功后**，再回到服务器关掉旧的 22 端口：`ufw delete allow ssh`。
-- *为什么专门处理 `ssh.socket`？* 因为 Ubuntu 24.04 / 26.04 默认改用 `ssh.socket` 接管端口，按老教程只重启 `sshd` 端口根本不会变！如果验证时发现 `22` 还在监听，检查一下 `grep -rn '^Port' /etc/ssh/`，把旧的 `Port 22` 注释掉再重启一次。
 
-### B. （强烈推荐）改用 Ed25519 密钥登录并关闭密码
-1. 在**你自己的电脑**（Mac/Linux/Windows 终端）生成密钥并上传公钥（把端口和 IP 换成你的）：
-   ```bash
-   ssh-keygen -t ed25519
-   ssh-copy-id -p 55555 root@你的VPS_IP
-   ```
-2. **新开一个终端窗口测试**：确保不用输服务器密码就能直接登进 VPS！
-3. **测试通过后**，在 **VPS 上**关闭密码登录：
-   ```bash
-   cat > /etc/ssh/sshd_config.d/99-foxvps-auth.conf << 'EOF'
-   PubkeyAuthentication yes
-   PasswordAuthentication no
-   EOF
+Ubuntu 24.04 和 26.04 LTS 默认由 `ssh.socket` 接管端口，只重启 `ssh` 或 `sshd` 端口不会变化。看到新端口已在监听后，另开终端用 `ssh -p 55555 root@你的VPS_IP` 测试登录。确认能登进去，再回到 VPS 执行 `ufw delete allow ssh`。如果 `ss -tlnp` 里看到 `22` 仍开着，用 `grep -rn '^Port' /etc/ssh/` 检查并注释旧的 `Port 22`，再执行一次重启命令。
 
-   sshd -t && (systemctl reload ssh || systemctl reload sshd)
+### 4. Fail2ban（按需）
 
-   # 核对最终生效值（必须看到 passwordauthentication no）
-   sshd -T | grep -E '^(passwordauthentication|pubkeyauthentication) '
-   ```
-   *(如果看到还是 `yes`，通常是云镜像自带的 `/etc/ssh/sshd_config.d/50-cloud-init.conf` 排在前面覆盖了它，检查 `grep -rn PasswordAuthentication /etc/ssh/` 改掉即可。)*
+如果已经关掉密码登录、只保留 SSH 密钥且不跑公网 Web 服务，跳过 Fail2ban 可以省下一点常驻内存。仍然保留密码登录，或者跑了多个公网服务需要按日志自动封 IP 时，再装它。
 
----
-
-## 第八步：安装 Fail2ban 防爆破
-
-**建议级别：🟡 推荐**
-
-### 这一步是干嘛的？
-像个小门卫，盯着 SSH 登录失败记录：**10 分钟内猜错 3 次，自动把对方 IP 拉黑 24 小时**。
-
-### 如何做（2026 兼容 Debian 12/13 & Ubuntu）
-老教程常写死 `auth.log` 和旧版 `iptables`，在新系统上经常报错起不来。下面写法直接走 `systemd` 日志并联动 `ufw`：
+Debian 12 / 13 默认不装 `rsyslog`，磁盘上没有 `/var/log/auth.log`，老配置写死该路径会启动报错。这里统一走 `backend = systemd` 并联动 `ufw`：
 
 ```bash
 apt install -y fail2ban
@@ -329,7 +159,7 @@ banaction_allports = ufw
 [sshd]
 enabled = true
 backend = systemd
-port = ssh       # ⚠️ 如果第七步改了端口，把 ssh 改成你的真实端口号，如 55555
+port = ssh       # 若上面改了 SSH 端口，这里同步改为实际数字，如 55555
 maxretry = 3
 findtime = 10m
 bantime = 24h
@@ -338,27 +168,196 @@ EOF
 systemctl enable fail2ban --now
 fail2ban-client status sshd
 ```
-*(如果你没装 UFW，把上面两处 `ufw` 改成 `nftables` / `nftables[type=allports]` 即可。)*
+
+如果没装 UFW，把两处 `ufw` 分别换成 `nftables` 和 `nftables[type=allports]`。
 
 ---
 
-## 第九步：安装 Docker（要用容器再装）
+## 三、更新系统、基础工具、时区与日志上限
 
-**建议级别：⚪ 按需选做**
+### 1. 更新系统与基础包
 
-### 这一步是干嘛的？
-跑网站、自托管工具、面板等项目很方便；**不打算跑 Docker 完全不用装**，省内存省硬盘。
+新开的 VPS 镜像通常是几个月前构建的，先更新软件包补齐已知漏洞，再装后续常用的命令：
 
-### 如何做（海外服务器官方源）
+```bash
+apt update && apt upgrade -y
+apt install -y sudo curl wget ca-certificates ufw
+```
+
+这两行里每一项的作用如下：
+
+| 命令 / 包名 | 作用 | 不装/不跑会怎样 |
+| --- | --- | --- |
+| `apt update` | 刷新本地软件目录清单 | 只更新清单不改程序；不跑可能拉不到最新包信息 |
+| `apt upgrade -y` | 把已装软件升级到新版并打安全补丁 | `-y` 自动确认，不需手动逐次按回车 |
+| `sudo` | 让普通用户临时以管理员权限执行命令 | 部分 Debian 最小化镜像默认没带 |
+| `curl` / `wget` | 命令行下载与请求网址 | 拉脚本、测试接口都要用 |
+| `ca-certificates` | 系统的 HTTPS 根证书库 | 缺少它时请求 `https://` 会报证书验证失败 |
+| `ufw` | 防火墙规则管理工具 | 上一步开启防火墙用到 |
+
+不少帖子还会推荐一次性装十几个工具。其实没必要把 `nano` 和 `vim`、`tmux` 和 `screen` 成对装上，用不上的 `python3-pip` 也可以先留着需要再装。平时敲命令排障的话，补下面这几个就够顺手：
+
+```bash
+apt install -y nano htop tmux git lsof jq unzip
+```
+
+其中 `tmux` 用来在服务器后台挂会话，跑长测试前开一个，电脑断网也不会打断任务；`htop` 用来直观查看 CPU、内存和进程占用。
+
+### 2. 设置上海时区与检查对时
+
+海外机默认多用 UTC 时间，和北京时间差 8 小时。改时区只改变显示方式，更关键的是确认 NTP 自动对时处于开启状态——时间偏差过大，HTTPS 证书校验、2FA 动态验证码和部分加密协议会直接报错。
+
+```bash
+timedatectl set-timezone Asia/Shanghai
+timedatectl
+```
+
+输出中能看到 `Time zone: Asia/Shanghai` 和 `System clock synchronized: yes`。
+
+若以后运行 `sudo` 时出现 `sudo: unable to resolve host xxx: Name or service not known`，说明系统主机名没写进本地解析，不影响命令执行，补一行即可消除：
+
+```bash
+grep -q "$(hostname)" /etc/hosts || echo "127.0.0.1 $(hostname)" >> /etc/hosts
+```
+
+### 3. 限制 `systemd-journald` 日志大小
+
+10G / 20G 小硬盘的机器运行几个月，默认的系统二进制日志可能会悄悄占掉几个 G。这里用独立的 drop-in 文件把上限设为总计 `500M`、单文件 `50M`，系统升级时不会覆盖冲突，想恢复默认删掉该文件即可：
+
+```bash
+journalctl --vacuum-size=500M
+
+mkdir -p /etc/systemd/journald.conf.d
+cat > /etc/systemd/journald.conf.d/99-foxvps.conf << 'EOF'
+[Journal]
+SystemMaxUse=500M
+SystemMaxFileSize=50M
+EOF
+
+systemctl restart systemd-journald
+journalctl --disk-usage
+```
+
+执行清理时提示 `freed 0B`，说明当前日志还不到 `500M`，属于正常情况。
+
+### 4. 自动安全更新（按需）
+
+个人长期在线、平时很少登录巡检的服务器，可以装 `unattended-upgrades` 自动拉取官方安全补丁。需要自己控制重启和维护窗口的生产机可以不装：
+
+```bash
+apt install -y unattended-upgrades
+dpkg-reconfigure -plow unattended-upgrades
+```
+
+---
+
+## 四、按内存规格配置 ZRAM 与 SWAP
+
+先看 `free -h` 里的 **`available`**（可用内存），不要只看 `free`——Linux 会拿空闲内存做磁盘缓存，真要用时会自动腾出来。
+
+参考下面规格二选一，不要把 ZRAM 直接叠在大磁盘 SWAP 上（原因见 [docs/swap-and-zram.md](docs/swap-and-zram.md)）：
+
+- 4GB 以上且负载较轻：可以不配。
+- 512MB–1GB 内存，或磁盘 I/O 很差：选方案 A（ZRAM，内存中用 `zstd` 压缩，不写盘）。
+- 1GB–4GB 内存、磁盘富余的 SSD / NVMe：选方案 B（传统 2GB `/swapfile`，不占 CPU；进阶可了解 ZSWAP）。
+- OpenVZ / LXC 容器机：通常没有权限自建，先跳过。
+
+老教程里引用的 `yuju520/Script` 仓库已 404 失效。下面两条方案全部调用系统自带工具，不依赖外部脚本源。
+
+### 方案 A：ZRAM（`systemd-zram-generator` + `zstd`）
+
+```bash
+apt install -y systemd-zram-generator
+
+cat > /etc/systemd/zram-generator.conf << 'EOF'
+[zram0]
+zram-size = ram / 2
+compression-algorithm = zstd
+swap-priority = 100
+fs-type = swap
+EOF
+
+cat > /etc/sysctl.d/99-zram.conf << 'EOF'
+vm.swappiness = 100
+vm.page-cluster = 0
+EOF
+
+systemctl daemon-reload
+systemctl start /dev/zram0
+sysctl --system
+zramctl
+```
+
+使用纯 ZRAM 时 `vm.swappiness` 调高到 `100`、`vm.page-cluster` 设为 `0`，让系统积极压缩冷内存页腾出空间。如果精简云内核未编译 `zram` 模块导致启动失败，删掉上面两个文件改用方案 B。
+
+### 方案 B：传统磁盘 SWAP（以 2GB 为例）
+
+```bash
+fallocate -l 2G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=progress
+chmod 600 /swapfile
+mkswap /swapfile
+swapon /swapfile
+
+grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+
+echo 'vm.swappiness = 10' > /etc/sysctl.d/99-swap.conf
+sysctl --system
+
+swapon --show && free -h
+```
+
+磁盘比内存慢得多，`vm.swappiness` 调低到 `10` 是为了尽量少读写硬盘。根分区为 Btrfs 文件系统时，创建后、写数据前需先执行 `chattr +C /swapfile` 关闭写时复制。
+
+---
+
+## 五、网络与 TCP 调优
+
+先分清三个常被混在一起的概念：
+
+- **原生 BBR（BBRv1）**：Linux 4.9 以上内核自带的拥塞控制算法，2 行配置即可开启。
+- **BBRv3**：第三代改进版。截至 2026 年底，它仍未合入 Linux 主线内核（Debian 13 的 6.12 LTS 和 Ubuntu 24.04/26.04 的 6.8/7.0 自带的 `bbr` 都是 BBRv1）。网上的“一键 BBRv3”需要替换整个内核并修改引导，存在重启失联风险，普通机器不建议折腾。
+- **TCP 调优**：包含拥塞控制、网卡队列规则（`qdisc`）、读写缓冲区（BDP）、路由初始窗口（`initcwnd`）、连接队列和针对商家限速器的出向整形（HTB + `fq`）。
+
+Debian 13 已经移除了 `/etc/sysctl.conf`，参数必须写入 `/etc/sysctl.d/`。先做下面这 2 行基础配置：
+
+```bash
+cat > /etc/sysctl.d/99-bbr.conf << 'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+
+sysctl --system
+
+# 核对参数与网卡实际队列
+sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc
+tc qdisc show
+```
+
+改完 `default_qdisc` 后，已经启动的网卡有时仍停留在 `fq_codel`。确认主网卡名（如 `eth0` 或 `ens3`），需要立即生效时执行：
+
+```bash
+tc qdisc replace dev 你的网卡名 root fq
+```
+
+如果开启原生 BBR + `fq` 后单线程仍然跑不满标称带宽，或者高负载时重传偏高，接着看完整专题：[TCP 调优详解（BBR / BBRv3 / BDP 缓冲 / 限速器整形与回滚）](docs/tcp-tuning.md)。
+
+---
+
+## 六、按需业务工具：Docker 与 WARP
+
+### Docker（要跑容器再装）
+
+海外 VPS 用官方安装脚本即可（大陆服务器可换国内镜像源）。Ubuntu 26.04 LTS 已移除 cgroup v1，不要装过于老旧的 Docker 版本。
+
 ```bash
 curl -fsSL https://get.docker.com | sh
 systemctl enable docker --now
 docker compose version
 ```
-*(大陆服务器访问官方源较慢，可改用国内镜像安装源。)*
 
-### 装完 Docker 必做的两个防坑设置
-1. **限制容器日志大小（防爆盘）**：默认日志无上限，跑久了会写爆硬盘。新建 `/etc/docker/daemon.json`（若文件已存在注意合并内容，别覆盖）：
+装完建议马上处理两件事：
+
+1. **限制容器日志大小**：默认 `json-file` 驱动没有体积上限，运行久了容易撑满小盘。编辑 `/etc/docker/daemon.json`（文件已存在时合并字段，不要直接覆盖）：
    ```json
    {
      "log-driver": "json-file",
@@ -368,50 +367,21 @@ docker compose version
      }
    }
    ```
-   然后 `systemctl restart docker`。
-2. **小心 Docker 绕过 UFW！**：就算你开了 UFW 防火墙，Docker 里写 `-p 5432:5432` 依然会**直接暴露到公网**！不想公网直接访问的数据库/后台面板，端口一律写成 **`-p 127.0.0.1:5432:5432`**（只对本机开放，再用反代或 SSH 隧道访问）。
+   然后执行 `systemctl restart docker`。
+2. **注意 Docker 绕过 UFW**：Docker 映射端口（如 `-p 5432:5432`）走的是 `PREROUTING` 和 `FORWARD` 链，不会经过 UFW 所在的 `INPUT` 链。不需要公网直连的数据库和后台面板，端口一律写成 `-p 127.0.0.1:5432:5432`，对外走反代，自己管理走 SSH 隧道。平时用 `docker ps --format "table {{.Names}}\t{{.Ports}}"` 检查有没有误绑到 `0.0.0.0`。
+
+### Cloudflare WARP（按需）
+
+适合 IPv6-Only 小鸡访问 IPv4 资源，或单独给特定域名做 SOCKS5 分流出口。Cloudflare 共享出口 IP 并非住宅 IP，部分网站仍会弹验证；全局接管也会多绕一跳增加延迟，甚至误改默认路由断掉 SSH。上游仓库 [fscarmen/warp](https://gitlab.com/fscarmen/warp) 已迁至 GitLab。
 
 ---
 
-## 第十步：新机验机与进阶工具
+## 拓展阅读
 
-**建议级别：⚪ 按需选做**
+- [TCP 调优详解：从 BBR、BBRv3 到 BDP 缓冲与限速器整形](docs/tcp-tuning.md)
+- [SWAP、ZRAM、ZSWAP 原理与选型](docs/swap-and-zram.md)
+- [常见一键脚本改动清单与 2026 验机工具](docs/scripts-and-tools.md)
 
-### 这一步是干嘛的？
-看看这台 VPS 的 CPU、硬盘、三网回程线路和 IP 干净程度到底怎么样。跑长测试前记得先 `screen -S test`，**公开截图分享前一定遮掉你的 IP 和主机名**。
+当前阶段只有教程文档，不含 `.sh` 脚本。后续会基于这里列出的配置口径整理自托管初始化脚本。
 
-这里仅列 2026 年仍在维护的常用官方入口：
-
-```bash
-# 1. 快速看硬件、磁盘读写与多地测速（Bench.sh，约 1–3 分钟）
-bash <(curl -fsSL https://raw.githubusercontent.com/teddysun/across/master/bench.sh)
-
-# 2. 综合节点质量体检（NodeQuality，约 15–20 分钟）
-bash <(curl -fsSL https://run.NodeQuality.com)
-
-# 3. 安装 NextTrace 查三网回程路由
-bash <(curl -fsSL https://raw.githubusercontent.com/nxtrace/NTrace-core/main/nt_install.sh)
-# 例如测上海电信 / 北京联通 / 广州移动回程：
-nexttrace 101.227.255.45
-nexttrace 202.106.0.20
-nexttrace 211.136.192.6
-```
-
-- **单栈 IPv6-Only 小鸡想补 IPv4 / 改善部分解锁**：可查阅仍在维护的 [fscarmen/warp（GitLab 官方库）](https://gitlab.com/fscarmen/warp)。
-- **觉得跨国带宽还是跑不满（进阶）**：先用 [Kylin010/tcpfit](https://github.com/Kylin010/tcpfit) 的只读 `detect` 看看机器画像，确认有快照和控制台再考虑调优。
-
----
-
-## 想多懂一点？拓展扫盲阅读（可选）
-
-上面十步已经够把一台 VPS 稳稳当当地初始化好了。如果你还好奇背后的原理、或者想搞清楚网上各种一键脚本都在干什么，再点开下面 3 篇短文就行：
-
-- [BBR、BBRv3 和 TCP 调优到底有什么区别？](docs/bbr-and-tcp.md)
-- [SWAP、ZRAM、ZSWAP 到底有什么区别、怎么选？](docs/swap-and-zram.md)
-- [市面上常见一键脚本黑盒对照表 & 2026 验机工具清单](docs/scripts-and-tools.md)
-
----
-
-### 项目说明与致谢
-- **当前阶段**：纯教程扫盲（不含 `.sh` 脚本）；定稿后下一阶段会整理成**零外部脚本依赖、带改前快照与回滚能力的自托管初始化脚本**。
-- **参考来源**（核验：2026-12）：NodeSeek 社区经验贴、[Kylin010/tcpfit](https://github.com/Kylin010/tcpfit)、[VPSKnow VPS 工具页](https://vpsknow.com/vps-tools)，以及 Debian 13 / Ubuntu 24.04 & 26.04 官方文档。
+参考来源（核验时间：2026-12）：NodeSeek 社区经验贴、[Kylin010/tcpfit](https://github.com/Kylin010/tcpfit)、[VPSKnow VPS 工具页](https://vpsknow.com/vps-tools)，以及 Debian 13 / Ubuntu 24.04 & 26.04 官方文档。
