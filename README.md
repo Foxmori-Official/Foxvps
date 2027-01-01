@@ -130,10 +130,12 @@ timedatectl
 
 ```bash
 HN="$(hostname)"
-awk -v h="$HN" '{sub(/#.*$/, ""); for(i=2;i<=NF;i++) if($i==h){found=1}} END{exit !found}' /etc/hosts || {
-  [ -s /etc/hosts ] && [ "$(tail -c 1 /etc/hosts | wc -l | tr -d ' ')" -eq 0 ] && printf '\n' >> /etc/hosts
-  printf '127.0.0.1 %s\n' "$HN" >> /etc/hosts
-}
+if [[ "$HN" =~ ^[A-Za-z0-9]([A-Za-z0-9_-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9_-]*[A-Za-z0-9])?)*$ ]] && [ "${#HN}" -le 253 ]; then
+  HN="$HN" awk '{sub(/#.*$/, ""); for(i=2;i<=NF;i++) if($i==ENVIRON["HN"]){found=1}} END{exit !found}' /etc/hosts || {
+    [ -s /etc/hosts ] && [ "$(tail -c 1 /etc/hosts | wc -l | tr -d ' ')" -eq 0 ] && printf '\n' >> /etc/hosts
+    printf '127.0.0.1 %s\n' "$HN" >> /etc/hosts
+  }
+fi
 ```
 
 ### 3. 限制系统日志大小（可选，10GB 以内小硬盘再做）
@@ -456,10 +458,10 @@ docker compose version
 
 **大陆服务器（国内镜像源）：**
 
-使用开源脚本 [LinuxMirrors](https://github.com/SuperManito/LinuxMirrors)（运行后可交互选择阿里云、腾讯云、清华等软件源，并按需配置 Docker Hub 镜像加速；使用 `foxvps docker --region cn --yes` 非交互安装时，软件源用 `mirrors.aliyun.com/docker-ce`，Docker Hub 默认走官方 `registry.hub.docker.com`，如需加速请显式传 `--registry <你的加速域名>`）：
+使用开源脚本 [LinuxMirrors](https://github.com/SuperManito/LinuxMirrors)（运行后可交互选择阿里云、腾讯云、清华等软件源，并按需配置 Docker Hub 镜像加速；使用 `foxvps docker --region cn --yes` 非交互安装时，软件源用 `mirrors.aliyun.com/docker-ce`，Docker Hub 默认走官方 `registry.hub.docker.com`，如需加速请显式传 `--registry <你的加速域名[:端口]>`）：
 
 ```bash
-bash <(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://linuxmirrors.cn/docker.sh) --close-firewall false
+bash <(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://linuxmirrors.cn/docker.sh) --protocol https --close-firewall false
 systemctl enable docker --now
 docker compose version
 ```
