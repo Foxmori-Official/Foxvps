@@ -33,6 +33,11 @@ F2B_CONF="/etc/fail2ban/jail.d/99-foxvps.local"
 SWAPFILE="/swapfile"
 SWAP_OWNED="${STATE_DIR}/swapfile.owned"
 ZRAM_OWNED="${STATE_DIR}/zram.owned"
+UFW_OWNED="${STATE_DIR}/ufw.owned"
+JOURNAL_BACKUP="${BACKUP_DIR}/99-foxvps.journal.orig"
+JOURNAL_OWNED="${STATE_DIR}/journal.owned"
+F2B_BACKUP="${BACKUP_DIR}/99-foxvps.f2b.orig"
+F2B_OWNED="${STATE_DIR}/fail2ban.owned"
 
 # ── 输出辅助 ────────────────────────────────────────────────────────────────
 if [ -t 1 ]; then
@@ -240,12 +245,14 @@ short_swap_status() {
 take_snapshot() {
   [ -f "$SNAPSHOT" ] && return 0
   mkdir -p "$STATE_DIR" "$BACKUP_DIR"
-  local iface qdisc tz swap_existed
+  local iface qdisc tz swap_existed ufw_active
   iface="$(detect_default_iface)"
   qdisc="$(detect_root_qdisc "$iface")"
   tz="$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || echo "")"
   swap_existed=0
   [ -e "$SWAPFILE" ] && swap_existed=1
+  ufw_active=0
+  ufw_is_active && ufw_active=1
 
   {
     printf 'CREATED_AT=%q\n' "$(date -Is 2>/dev/null || date)"
@@ -253,6 +260,7 @@ take_snapshot() {
     printf 'ROOT_QDISC=%q\n' "$qdisc"
     printf 'TIMEZONE=%q\n' "$tz"
     printf 'SWAPFILE_PREEXISTED=%q\n' "$swap_existed"
+    printf 'UFW_WAS_ACTIVE=%q\n' "$ufw_active"
     local key val safe_key
     for key in \
       net.ipv4.tcp_congestion_control \
@@ -263,6 +271,7 @@ take_snapshot() {
       net.core.wmem_max \
       net.ipv4.tcp_rmem \
       net.ipv4.tcp_wmem \
+      net.ipv4.tcp_mem \
       net.ipv4.tcp_slow_start_after_idle \
       net.ipv4.tcp_mtu_probing; do
       val="$(sysctl -n "$key" 2>/dev/null | tr '\t' ' ' | tr -s ' ' || true)"
@@ -597,12 +606,16 @@ cmd_journal() {
   take_snapshot
 
   journalctl --vacuum-size="$max_use" >/dev/null 2>&1 || true
-  mkdir -p "$(dirname "$JOURNAL_CONF")"
+  if [ -f "$JOURNAL_CONF" ] && [ ! -f "$JOURNAL_BACKUP" ] && [ ! -f "$JOURNAL_OWNED" ]; then
+    mkdir -p "$BACKUP_DIR"; cp -a "$JOURNAL_CONF" "$JOURNAL_BACKUP"
+  fi
+  mkdir -p "$(dirname "$JOURNAL_CONF")" "$STATE_DIR"
   cat > "$JOURNAL_CONF" << EOF
 [Journal]
 SystemMaxUse=${max_use}
 SystemMaxFileSize=${max_file}
 EOF
+  : > "$JOURNAL_OWNED"
   systemctl restart systemd-journald || die "重启 systemd-journald 失败"
   ok "已限制系统日志: 总计 ${max_use} / 单文件 ${max_file}"
   journalctl --disk-usage 2>/dev/null || true
@@ -621,6 +634,10 @@ cmd_ufw() {
   done
 
   command -v ufw >/dev/null 2>&1 || apt_install ufw
+  take_snapshot
+
+  local was_active=0
+  ufw_is_active && was_active=1
 
   local ssh_ports p
   ssh_ports="$(detect_ssh_ports)"
@@ -649,6 +666,9 @@ cmd_ufw() {
   fi
 
   ufw --force enable >/dev/null || die "UFW 启用失败"
+  if [ "$was_active" -eq 0 ]; then
+    mkdir -p "$STATE_DIR"; : > "$UFW_OWNED"
+  fi
   ok "UFW 已启用（SSH 端口 ${ssh_ports} 已放行；云后台安全组需同步放行）"
   ufw status
 }
@@ -686,6 +706,7 @@ cmd_ssh_port() {
   if [ "$yes" -eq 0 ] && [ -t 0 ]; then
     confirm "确认将 SSH 端口改为 ${port}？" n || die "已取消"
   fi
+  take_snapshot
 
   local old_ports had_conf=0 prev_conf=""
   old_ports="$(detect_ssh_ports)"
@@ -768,6 +789,7 @@ cmd_ssh_key() {
       warn "关闭密码登录前，请确认你已在新窗口通过密钥成功登录"
       confirm "确认关闭 SSH 密码登录？" n || die "已取消"
     fi
+    take_snapshot
     mkdir -p /etc/ssh/sshd_config.d /run/sshd
     cat > "$SSH_AUTH_CONF" << 'EOF'
 PubkeyAuthentication yes
@@ -809,6 +831,7 @@ cmd_fail2ban() {
 
   is_uint "$maxretry" || die "--maxretry 必须是正整数"
   command -v fail2ban-client >/dev/null 2>&1 || apt_install fail2ban python3-systemd
+  take_snapshot
 
   local f2b_port banact banall
   if [ "$port_arg" = "auto" ]; then
@@ -823,7 +846,10 @@ cmd_fail2ban() {
     banact="nftables"; banall="nftables[type=allports]"
   fi
 
-  mkdir -p "$(dirname "$F2B_CONF")"
+  if [ -f "$F2B_CONF" ] && [ ! -f "$F2B_BACKUP" ] && [ ! -f "$F2B_OWNED" ]; then
+    mkdir -p "$BACKUP_DIR"; cp -a "$F2B_CONF" "$F2B_BACKUP"
+  fi
+  mkdir -p "$(dirname "$F2B_CONF")" "$STATE_DIR"
   cat > "$F2B_CONF" << EOF
 [DEFAULT]
 ignoreip = 127.0.0.1/8 ::1
@@ -839,6 +865,7 @@ maxretry = ${maxretry}
 findtime = ${findtime}
 bantime = ${bantime}
 EOF
+  : > "$F2B_OWNED"
 
   systemctl enable fail2ban >/dev/null 2>&1 || true
   systemctl restart fail2ban || die "启动 fail2ban 失败，请运行 journalctl -u fail2ban -n 30 排查"
@@ -1031,6 +1058,7 @@ cmd_bbr() {
   need_root; take_lock
   modprobe tcp_bbr 2>/dev/null || true
   sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr || die "当前内核不支持原生 BBR（需要 Linux 4.9+）"
+  take_snapshot
 
   cat > "$SYSCTL_BBR" << 'EOF'
 # foxvps-bbr (原生 BBRv1 + fq，不替换内核)
@@ -1214,13 +1242,21 @@ cmd_rollback() {
   elif [ -f "$SWAP_OWNED" ]; then info "已保留 Foxvps 创建的 /swapfile（如需一并删除请加 --purge-swap）"
   fi
 
-  if [ -f "$JOURNAL_CONF" ]; then
-    rm -f "$JOURNAL_CONF"
+  if [ -f "$JOURNAL_BACKUP" ]; then
+    cp -a "$JOURNAL_BACKUP" "$JOURNAL_CONF"
+    rm -f "$JOURNAL_BACKUP" "$JOURNAL_OWNED"
+    systemctl restart systemd-journald 2>/dev/null || true
+  elif [ -f "$JOURNAL_OWNED" ] || [ -f "$JOURNAL_CONF" ]; then
+    rm -f "$JOURNAL_CONF" "$JOURNAL_OWNED"
     systemctl restart systemd-journald 2>/dev/null || true
   fi
 
-  if [ -f "$F2B_CONF" ]; then
-    rm -f "$F2B_CONF"
+  if [ -f "$F2B_BACKUP" ]; then
+    cp -a "$F2B_BACKUP" "$F2B_CONF"
+    rm -f "$F2B_BACKUP" "$F2B_OWNED"
+    systemctl is-active --quiet fail2ban 2>/dev/null && systemctl restart fail2ban 2>/dev/null || true
+  elif [ -f "$F2B_OWNED" ] || [ -f "$F2B_CONF" ]; then
+    rm -f "$F2B_CONF" "$F2B_OWNED"
     if systemctl is-active --quiet fail2ban 2>/dev/null; then
       if [ -f /var/log/auth.log ]; then
         systemctl restart fail2ban 2>/dev/null || true
@@ -1242,6 +1278,19 @@ cmd_rollback() {
   if [ -f "$SNAPSHOT" ]; then
     # shellcheck disable=SC1090
     source "$SNAPSHOT"
+    if [ -f "$UFW_OWNED" ] && [ "${UFW_WAS_ACTIVE:-1}" -eq 0 ] && command -v ufw >/dev/null 2>&1; then
+      ufw --force disable >/dev/null 2>&1 || true
+      rm -f "$UFW_OWNED"
+      info "已关闭由 Foxvps 开启的 UFW 防火墙"
+    fi
+    if [ -n "${TIMEZONE:-}" ] && command -v timedatectl >/dev/null 2>&1; then
+      local cur_tz
+      cur_tz="$(timedatectl show -p Timezone --value 2>/dev/null || echo "")"
+      if [ "$cur_tz" != "$TIMEZONE" ]; then
+        timedatectl set-timezone "$TIMEZONE" 2>/dev/null || true
+        info "已恢复时区为 ${TIMEZONE}"
+      fi
+    fi
     [ -n "${SYSCTL_net_ipv4_tcp_congestion_control:-}" ] && sysctl -qw "net.ipv4.tcp_congestion_control=${SYSCTL_net_ipv4_tcp_congestion_control}" 2>/dev/null || true
     [ -n "${SYSCTL_net_core_default_qdisc:-}" ] && sysctl -qw "net.core.default_qdisc=${SYSCTL_net_core_default_qdisc}" 2>/dev/null || true
     [ -n "${SYSCTL_vm_swappiness:-}" ] && sysctl -qw "vm.swappiness=${SYSCTL_vm_swappiness}" 2>/dev/null || true
@@ -1250,6 +1299,7 @@ cmd_rollback() {
     [ -n "${SYSCTL_net_core_wmem_max:-}" ] && sysctl -qw "net.core.wmem_max=${SYSCTL_net_core_wmem_max}" 2>/dev/null || true
     [ -n "${SYSCTL_net_ipv4_tcp_rmem:-}" ] && sysctl -qw "net.ipv4.tcp_rmem=${SYSCTL_net_ipv4_tcp_rmem}" 2>/dev/null || true
     [ -n "${SYSCTL_net_ipv4_tcp_wmem:-}" ] && sysctl -qw "net.ipv4.tcp_wmem=${SYSCTL_net_ipv4_tcp_wmem}" 2>/dev/null || true
+    [ -n "${SYSCTL_net_ipv4_tcp_mem:-}" ] && sysctl -qw "net.ipv4.tcp_mem=${SYSCTL_net_ipv4_tcp_mem}" 2>/dev/null || true
     [ -n "${SYSCTL_net_ipv4_tcp_slow_start_after_idle:-}" ] && sysctl -qw "net.ipv4.tcp_slow_start_after_idle=${SYSCTL_net_ipv4_tcp_slow_start_after_idle}" 2>/dev/null || true
     [ -n "${SYSCTL_net_ipv4_tcp_mtu_probing:-}" ] && sysctl -qw "net.ipv4.tcp_mtu_probing=${SYSCTL_net_ipv4_tcp_mtu_probing}" 2>/dev/null || true
     if [ -n "${DEFAULT_IFACE:-}" ] && [ -n "${ROOT_QDISC:-}" ] && command -v tc >/dev/null 2>&1; then
@@ -1378,7 +1428,7 @@ menu_network() {
 }
 
 menu_tools() {
-  printf '\n--- 新机验机（调用官方活跃工具）---\n'
+  printf '\n--- 网络与性能测试（调用官方活跃工具）---\n'
   printf '  1. Bench.sh（快速看硬件与测速，1-3 分钟）\n'
   printf '  2. NextTrace（安装并查三网回程）\n'
   printf '  3. NodeQuality（综合体检，15-20 分钟）\n'
@@ -1418,12 +1468,12 @@ menu_loop() {
   self_install_quiet
   while true; do
     print_compact_header
-    printf '  1. 一键初始化      自动检测配置并一次跑完（推荐）\n'
-    printf '  2. 安全与 SSH      UFW / 改 SSH 端口 / Fail2ban / 密钥\n'
-    printf '  3. 内存优化        自动推荐 ZRAM 或 SWAP / 关闭清理\n'
-    printf '  4. 网络与 TCP 调优 原生 BBR+fq / 按机推导缓冲 / tcpfit\n'
-    printf '  5. 安装 Docker     自动识别国内或海外源\n'
-    printf '  6. 新机验机        Bench.sh / NextTrace / NodeQuality\n'
+    printf '  1. 一键初始化        自动检测配置并一次跑完（推荐）\n'
+    printf '  2. 安全与 SSH        UFW / 改 SSH 端口 / Fail2ban / 密钥\n'
+    printf '  3. 内存优化          自动推荐 ZRAM 或 SWAP / 关闭清理\n'
+    printf '  4. 网络与 TCP 调优   原生 BBR+fq / 按机推导缓冲 / tcpfit\n'
+    printf '  5. 安装 Docker       自动识别国内或海外源\n'
+    printf '  6. 网络与性能测试    Bench.sh / NextTrace / NodeQuality\n'
     printf '%s-----------------------------------------------%s\n' "$_c_bold" "$_c_reset"
     printf '  7. 详情、回滚与卸载\n'
     printf '  0. 退出\n'
