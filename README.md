@@ -430,7 +430,7 @@ systemctl enable docker --now
 docker compose version
 ```
 
-如果能访问 `get.docker.com`、只想把安装包源切到阿里云，也可以直接跑：
+如果能访问 `get.docker.com`、只想把安装包源切到阿里云，也可以直接跑（该方式仍需先连通 `get.docker.com`；大陆机器若遇连接重置，直接用上面的 `LinuxMirrors`）：
 
 ```bash
 curl -fsSL https://get.docker.com | sh -s -- --mirror Aliyun

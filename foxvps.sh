@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.0.0 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.0.1 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -10,7 +10,7 @@ set -uo pipefail
 umask 022
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
-VERSION="2.0.0"
+VERSION="2.0.1"
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
 INSTALL_BIN="/usr/local/bin/foxvps"
 
@@ -293,11 +293,28 @@ self_install_quiet() {
     install -m 755 "$src" "$INSTALL_BIN" 2>/dev/null && \
       ok "已安装全局命令 ${INSTALL_BIN}，以后直接输入 foxvps 即可打开"
   elif [ ! -f "$INSTALL_BIN" ]; then
-    if curl -fsSL --max-time 10 "$REPO_RAW_URL" -o "$INSTALL_BIN" 2>/dev/null; then
+    if curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 "$REPO_RAW_URL" -o "$INSTALL_BIN" 2>/dev/null; then
       chmod 755 "$INSTALL_BIN"
       ok "已安装全局命令 ${INSTALL_BIN}，以后直接输入 foxvps 即可打开"
     fi
   fi
+}
+
+download_script() {
+  local dest="$1" primary="$2" fallback="${3:-}"
+  rm -f "$dest"
+  if curl -fsSL --retry 2 --retry-delay 2 --connect-timeout 15 --max-time 120 "$primary" -o "$dest" && [ -s "$dest" ]; then
+    return 0
+  fi
+  rm -f "$dest"
+  if [ -n "$fallback" ]; then
+    warn "主地址下载失败，尝试备用地址: ${fallback}"
+    if curl -fsSL --retry 2 --retry-delay 2 --connect-timeout 15 --max-time 120 "$fallback" -o "$dest" && [ -s "$dest" ]; then
+      return 0
+    fi
+    rm -f "$dest"
+  fi
+  return 1
 }
 
 # ── 1. detect / status（只读）───────────────────────────────────────────────
@@ -1107,10 +1124,16 @@ cmd_tcp() {
   local ram_mb cap_mb bdp_bytes target_mb buf_mb buf_bytes tcp_mem_line=""
   ram_mb="$(detect_ram_mb)"
   if [ "$ram_mb" -le 1024 ]; then
-    cap_mb=8; tcp_mem_line="net.ipv4.tcp_mem = 65536 98304 131072"
+    cap_mb=8
+    local p_low=$(( ram_mb * 16 )) p_mid=$(( ram_mb * 32 )) p_high=$(( ram_mb * 64 ))
+    tcp_mem_line="net.ipv4.tcp_mem = ${p_low} ${p_mid} ${p_high}"
   elif [ "$ram_mb" -le 2048 ]; then cap_mb=32
   elif [ "$ram_mb" -le 4096 ]; then cap_mb=64
   else cap_mb=128
+  fi
+
+  if [ -f /etc/sysctl.d/99-tcpfit.conf ]; then
+    warn "检测到 /etc/sysctl.d/99-tcpfit.conf，建议只保留一套 TCP 调优（可先运行 tcpfit rollback 或仅用其中之一）"
   fi
 
   bdp_bytes=$(( bw * rtt * 125 ))
@@ -1159,17 +1182,49 @@ cmd_docker() {
     info "自动识别软件源地区: $([ "$region" = "cn" ] && echo "大陆（使用 LinuxMirrors）" || echo "海外（使用 get.docker.com）")"
   fi
 
+  local tmp_script rc=0
+  tmp_script="$(mktemp)" || die "创建临时文件失败"
   case "$region" in
     global)
-      curl -fsSL https://get.docker.com | sh || die "Docker 安装失败"
+      if ! download_script "$tmp_script" "https://get.docker.com"; then
+        rm -f "$tmp_script"
+        die "下载 get.docker.com 失败（大陆网络常出现连接重置，可改用: foxvps docker --region cn）"
+      fi
+      sh "$tmp_script" || rc=$?
+      rm -f "$tmp_script"
+      [ "$rc" -eq 0 ] || die "Docker 安装失败（退出码 ${rc}）"
       ;;
     cn)
-      bash <(curl -sSL https://linuxmirrors.cn/docker.sh) || die "LinuxMirrors 安装失败"
+      if ! download_script "$tmp_script" "https://linuxmirrors.cn/docker.sh"; then
+        rm -f "$tmp_script"
+        die "下载 https://linuxmirrors.cn/docker.sh 失败"
+      fi
+      if [ "$yes" -eq 1 ]; then
+        bash "$tmp_script" \
+          --source mirrors.aliyun.com/docker-ce \
+          --source-registry docker.1ms.run \
+          --protocol https \
+          --use-intranet-source false \
+          --install-latest true \
+          --close-firewall false \
+          --ignore-backup-tips || rc=$?
+      else
+        bash "$tmp_script" --close-firewall false || rc=$?
+      fi
+      rm -f "$tmp_script"
+      [ "$rc" -eq 0 ] || die "LinuxMirrors 安装失败（退出码 ${rc}）"
       ;;
     aliyun)
-      curl -fsSL https://get.docker.com | sh -s -- --mirror Aliyun || die "Docker 安装失败"
+      if ! download_script "$tmp_script" "https://get.docker.com"; then
+        rm -f "$tmp_script"
+        die "下载 get.docker.com 失败（大陆网络常出现连接重置，可改用: foxvps docker --region cn）"
+      fi
+      sh "$tmp_script" --mirror Aliyun || rc=$?
+      rm -f "$tmp_script"
+      [ "$rc" -eq 0 ] || die "Docker 安装失败（退出码 ${rc}）"
       ;;
     *)
+      rm -f "$tmp_script"
       die "--region 仅支持 auto / global / cn / aliyun"
       ;;
   esac
@@ -1189,25 +1244,62 @@ cmd_tools() {
     esac
   done
 
+  local tmp_script rc=0
   case "$name" in
     bench)
       info "来源: https://github.com/teddysun/across (bench.sh)"
-      bash <(curl -fsSL https://raw.githubusercontent.com/teddysun/across/master/bench.sh)
+      tmp_script="$(mktemp)" || die "创建临时文件失败"
+      if ! download_script "$tmp_script" "https://raw.githubusercontent.com/teddysun/across/master/bench.sh"; then
+        rm -f "$tmp_script"
+        die "下载 bench.sh 失败"
+      fi
+      bash "$tmp_script" || rc=$?
+      rm -f "$tmp_script"
+      return "$rc"
       ;;
     nexttrace)
       info "来源: https://github.com/nxtrace/NTrace-core"
-      bash <(curl -fsSL https://raw.githubusercontent.com/nxtrace/NTrace-core/main/nt_install.sh)
+      tmp_script="$(mktemp)" || die "创建临时文件失败"
+      if ! download_script "$tmp_script" \
+        "https://raw.githubusercontent.com/nxtrace/NTrace-core/main/nt_install.sh" \
+        "https://nxtrace.org/nt"; then
+        rm -f "$tmp_script"
+        die "下载 NextTrace 安装脚本失败"
+      fi
+      sh "$tmp_script" || rc=$?
+      rm -f "$tmp_script"
+      if [ "$rc" -ne 0 ]; then
+        warn "NextTrace 安装未完成（大陆网络拉取 GitHub Releases 二进制较慢或超时时可稍后重试）"
+        return "$rc"
+      fi
       info "回程示例: nexttrace 101.227.255.45 | nexttrace 202.106.0.20 | nexttrace 211.136.192.6"
       ;;
     nodequality)
       info "来源: https://run.NodeQuality.com（公开结果前记得遮挡 IP 和主机名）"
-      bash <(curl -fsSL https://run.NodeQuality.com)
+      tmp_script="$(mktemp)" || die "创建临时文件失败"
+      if ! download_script "$tmp_script" "https://run.NodeQuality.com"; then
+        rm -f "$tmp_script"
+        die "下载 NodeQuality 入口脚本失败"
+      fi
+      bash "$tmp_script" || rc=$?
+      rm -f "$tmp_script"
+      if mount 2>/dev/null | grep -q nodequality; then
+        warn "检测到未卸载的 nodequality 挂载目录，请先重启 VPS 再清理 .nodequality* 目录"
+        return 1
+      elif [ "$rc" -ne 0 ]; then
+        info "NodeQuality 已结束（退出码 ${rc}；上游脚本收尾 post_cleanup 默认返回 1，若已完成且挂载已清空可忽略）"
+      fi
       ;;
     tcpfit)
       info "来源: https://github.com/Kylin010/tcpfit（下载到 ~/tcpfit.sh 并先跑只读 detect）"
-      curl -fsSL https://raw.githubusercontent.com/Kylin010/tcpfit/main/tcpfit.sh -o "${HOME}/tcpfit.sh"
-      bash "${HOME}/tcpfit.sh" detect
+      download_script "${HOME}/tcpfit.sh" "https://raw.githubusercontent.com/Kylin010/tcpfit/main/tcpfit.sh" \
+        || die "下载 tcpfit.sh 失败（大陆访问 raw.githubusercontent.com 较慢或超时，可稍后重试）"
+      bash "${HOME}/tcpfit.sh" detect || rc=$?
+      if [ -f "$SYSCTL_TCP" ]; then
+        warn "检测到 ${SYSCTL_TCP}（字典序晚于 99-tcpfit.conf，sysctl --system 或重启后会覆盖 tcpfit 的缓冲参数）。若要运行 tcpfit tune，请先执行: foxvps tcp --off"
+      fi
       info "如需调优（会改系统），做好快照后手动运行: bash ~/tcpfit.sh"
+      return "$rc"
       ;;
     *)
       die "可用工具: bench / nexttrace / nodequality / tcpfit"
@@ -1315,7 +1407,7 @@ cmd_install() {
   if [ -f "$src" ] && [ -r "$src" ] && [[ "$src" != /dev/fd/* ]]; then
     install -m 755 "$src" "$INSTALL_BIN"
   else
-    curl -fsSL "$REPO_RAW_URL" -o "$INSTALL_BIN" || die "下载 ${REPO_RAW_URL} 失败"
+    curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 "$REPO_RAW_URL" -o "$INSTALL_BIN" || die "下载 ${REPO_RAW_URL} 失败"
     chmod 755 "$INSTALL_BIN"
   fi
   ok "已安装到 ${INSTALL_BIN}，后续直接运行 foxvps 即可"

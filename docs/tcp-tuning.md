@@ -272,6 +272,8 @@ bash ~/tcpfit.sh detect
 # bash ~/tcpfit.sh
 ```
 
+如果之前用过 `foxvps tcp`，运行 `tcpfit tune` 前先执行 `foxvps tcp --off`，避免 `/etc/sysctl.d/99-zz-foxvps-tcp.conf` 在 `sysctl --system` 或重启后覆盖 `99-tcpfit.conf`。
+
 ### 3. 复测对比与回滚
 
 改完立刻用同一个 `iperf3` 对端再跑一遍，记录吞吐和 `Retr` 的变化，并在白天和晚高峰（20:00–23:00）各看一次。
