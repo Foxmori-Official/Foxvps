@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.3.0 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.3.1 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -10,7 +10,7 @@ set -uo pipefail
 umask 022
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
-VERSION="2.3.0"
+VERSION="2.3.1"
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
 INSTALL_BIN="/usr/local/bin/foxvps"
 
@@ -737,6 +737,7 @@ cmd_ssh_port() {
     esac
   done
 
+  warn "云服务器（华为云/阿里云/腾讯云/AWS/甲骨文等）请先在网页后台安全组放行对应 TCP 端口，再修改 SSH 端口"
   if [ -z "$port" ] && [ -t 0 ]; then
     warn "NAT 共享 IPv4 机器不要改 SSH 端口，否则端口映射失效"
     read -r -p "输入新的 SSH 端口（22 或 1024-65535，回车取消）: " port || die "已取消"
@@ -759,8 +760,9 @@ cmd_ssh_port() {
     prev_conf="$(cat "$SSH_PORT_CONF")"
   fi
 
-  if ufw_is_active && [ "$port" -ne 22 ]; then
+  if ufw_is_active; then
     ufw allow "${port}/tcp" comment 'Foxvps SSH' >/dev/null || die "UFW 放行新端口 ${port} 失败"
+    ok "已在 UFW 放行 ${port}/tcp"
   fi
 
   mkdir -p /etc/ssh/sshd_config.d /run/sshd
@@ -786,9 +788,20 @@ cmd_ssh_port() {
     return 1
   fi
 
+  if systemctl is-active --quiet fail2ban 2>/dev/null && [ -f "$F2B_CONF" ]; then
+    local synced_ports
+    synced_ports="$(detect_ssh_ports | tr ' ' ',')"
+    synced_ports="${synced_ports:-$port}"
+    sed -i -E "s|^port[[:space:]]*=.*|port = ${synced_ports}|" "$F2B_CONF"
+    systemctl reload fail2ban 2>/dev/null || systemctl restart fail2ban 2>/dev/null || true
+    ok "已同步更新 Fail2ban 监控端口为 ${synced_ports}"
+  fi
+
   warn "请保持当前窗口不断开，另开新终端测试: ssh -p ${port} root@你的VPS_IP"
   if [ "$old_ports" != "$port" ] && ufw_is_active; then
-    info "确认新端口登录成功后，再手动删除旧端口规则（例: ufw delete allow 22/tcp）"
+    local del_hint="22"
+    is_uint "$old_ports" && del_hint="$old_ports"
+    info "确认新端口登录成功后，再手动删除旧端口规则（例: ufw delete allow ${del_hint}/tcp）"
   fi
 }
 
