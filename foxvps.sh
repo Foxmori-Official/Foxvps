@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.8 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.9 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -14,8 +14,9 @@ if [ -n "${LC_ALL:-}" ]; then
   unset LC_ALL
 fi
 export LC_MESSAGES=C
+export LC_COLLATE=C
 
-VERSION="2.5.8"
+VERSION="2.5.9"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -226,14 +227,17 @@ replace_file_atomic() {
 }
 
 write_file_atomic() {
-  local target="$1" mode="${2:-644}" dir tmp=""
+  local target="$1" mode="${2:-644}" dir tmp="" staged=0
   dir="$(dirname "$target")"
   mkdir -p "$dir" || return 1
   if tmp="$(mktemp "${dir}/.$(basename "$target").foxvps.XXXXXX" 2>/dev/null)"; then
-    if cat > "$tmp" 2>/dev/null && chmod "$mode" "$tmp" 2>/dev/null && mv -f "$tmp" "$target" 2>/dev/null; then
-      return 0
+    if cat > "$tmp" 2>/dev/null && chmod "$mode" "$tmp" 2>/dev/null; then
+      staged=1
+      if mv -f "$tmp" "$target" 2>/dev/null; then
+        return 0
+      fi
     fi
-    if [ ! -L "$target" ] && [ -f "$target" ] && command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$target" 2>/dev/null; then
+    if [ "$staged" -eq 1 ] && [ ! -L "$target" ] && [ -f "$target" ] && command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$target" 2>/dev/null; then
       if cat "$tmp" > "$target" 2>/dev/null; then
         rm -f "$tmp"
         return 0
@@ -246,7 +250,7 @@ write_file_atomic() {
 }
 
 restore_file_atomic() {
-  local src="$1" target="$2" dir tmp="" tmpdir=""
+  local src="$1" target="$2" dir tmp="" tmpdir="" staged=0
   [ -e "$src" ] || [ -L "$src" ] || return 1
   dir="$(dirname "$target")"
   mkdir -p "$dir" || return 1
@@ -260,10 +264,13 @@ restore_file_atomic() {
     return 1
   fi
   if tmp="$(mktemp "${dir}/.$(basename "$target").foxvps.XXXXXX" 2>/dev/null)"; then
-    if cp -a "$src" "$tmp" 2>/dev/null && mv -f "$tmp" "$target" 2>/dev/null; then
-      return 0
+    if cp -a "$src" "$tmp" 2>/dev/null; then
+      staged=1
+      if mv -f "$tmp" "$target" 2>/dev/null; then
+        return 0
+      fi
     fi
-    if [ ! -L "$target" ] && [ -f "$target" ] && command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$target" 2>/dev/null; then
+    if [ "$staged" -eq 1 ] && [ ! -L "$target" ] && [ -f "$target" ] && command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$target" 2>/dev/null; then
       if cat "$tmp" > "$target" 2>/dev/null; then
         rm -f "$tmp"
         return 0
@@ -272,6 +279,28 @@ restore_file_atomic() {
     rm -f "$tmp"
     return 1
   fi
+  return 1
+}
+
+backup_file_atomic() {
+  local src="$1" dst="$2" dir tmp="" tmpdir=""
+  [ -e "$src" ] || [ -L "$src" ] || return 1
+  dir="$(dirname "$dst")"
+  mkdir -p "$dir" || return 1
+  if [ -L "$src" ]; then
+    tmpdir="$(mktemp -d "${dir}/.foxvps-bak.XXXXXX" 2>/dev/null)" || return 1
+    if ln -s "$(readlink "$src")" "${tmpdir}/link" 2>/dev/null && mv -f "${tmpdir}/link" "$dst" 2>/dev/null; then
+      rm -rf "$tmpdir"
+      return 0
+    fi
+    rm -rf "$tmpdir"
+    return 1
+  fi
+  tmp="$(mktemp "${dir}/.$(basename "$dst").foxvps.XXXXXX" 2>/dev/null)" || return 1
+  if cp -a "$src" "$tmp" 2>/dev/null && mv -f "$tmp" "$dst" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$tmp"
   return 1
 }
 
@@ -388,10 +417,17 @@ detect_ssh_ports() {
   cfg="$(sshd_dump_config)"
   if [ -n "$cfg" ]; then
     raw="$(printf '%s\n' "$cfg" | awk '
-      $1=="port" && $2~/^[0-9]+$/ {print $2}
+      $1=="port" && $2~/^[0-9]+$/ { ports[++pc] = $2 }
       $1=="listenaddress" {
-        n=split($2,a,":");
-        if (n>=2 && a[n]~/^[0-9]+$/) print a[n]
+        has_la = 1
+        if ($2 ~ /^127\./ || $2 ~ /^\[?::1\]?:/) next
+        n = split($2, a, ":")
+        if (n >= 2 && a[n] ~ /^[0-9]+$/) print a[n]
+      }
+      END {
+        if (!has_la) {
+          for (i = 1; i <= pc; i++) print ports[i]
+        }
       }')"
   fi
   if systemctl is-active --quiet ssh.socket 2>/dev/null; then
@@ -405,6 +441,7 @@ detect_ssh_ports() {
         read -r -a sock_toks <<< "$sline"
         for tok in "${sock_toks[@]}"; do
           [[ "$tok" == "("* ]] && continue
+          if [[ "$tok" =~ ^127\. ]] || [[ "$tok" =~ ^\[?::1\]?: ]]; then continue; fi
           if [[ "$tok" =~ :([0-9]+)$ ]]; then
             raw+=$'\n'"${BASH_REMATCH[1]}"
           elif [[ "$tok" =~ ^[0-9]+$ ]]; then
@@ -934,7 +971,7 @@ _extract_nondistro_deb822_stanzas() {
           }
         }
       }
-      if (st_bad && st_uri_cnt > 0) {
+      if ((st_bad || st_disabled) && st_uri_cnt > 0) {
         if (out_cnt > 0) print ""
         for (i = 1; i <= st_line_cnt; i++) print st_lines[i]
         out_cnt++
@@ -1598,8 +1635,7 @@ cmd_journal() {
 
   local created_journal_bak=0
   if { [ -f "$JOURNAL_CONF" ] || [ -L "$JOURNAL_CONF" ]; } && [ ! -f "$JOURNAL_BACKUP" ] && [ ! -L "$JOURNAL_BACKUP" ] && [ ! -f "$JOURNAL_OWNED" ]; then
-    if ! mkdir -p "$BACKUP_DIR" || ! cp -a "$JOURNAL_CONF" "$JOURNAL_BACKUP"; then
-      rm -f "$JOURNAL_BACKUP"
+    if ! backup_file_atomic "$JOURNAL_CONF" "$JOURNAL_BACKUP"; then
       cleanup_snapshot_if_idle
       die "备份原 ${JOURNAL_CONF} 失败，已中止修改"
     fi
@@ -1740,9 +1776,11 @@ _ufw_first_blocking_num() {
       gsub(/\((log|log-all)\)/, "", from_part)
       from_part = trim(from_part)
       from_full_l = tolower(from_part)
-      from_is_any_unrestricted = (from_full_l == "anywhere" || from_full_l == "0.0.0.0/0" || from_full_l == "::/0")
+      if (from_full_l ~ /\/(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) next
+      from_is_any_unrestricted = (from_full_l == "anywhere" || from_full_l == "anywhere/tcp" || from_full_l == "0.0.0.0/0" || from_full_l == "::/0")
       from_tok = from_part
       sub(/[[:space:]].*$/, "", from_tok)
+      sub(/\/[Tt][Cc][Pp]$/, "", from_tok)
       from_l = tolower(from_tok)
       from_is_any = (from_l == "anywhere" || from_l == "0.0.0.0/0" || from_l == "::/0")
       if (act == "ALLOW") {
@@ -2237,7 +2275,11 @@ cmd_ufw() {
 restart_ssh_daemon() {
   local prefer_sock="${1:-0}"
   systemctl daemon-reload 9>&-
-  if [ "$prefer_sock" -eq 1 ] || systemctl is-active --quiet ssh.socket 2>/dev/null || systemctl is-failed --quiet ssh.socket 2>/dev/null; then
+  if [ "$prefer_sock" -eq 1 ] \
+    || systemctl is-active --quiet ssh.socket 2>/dev/null \
+    || { systemctl is-failed --quiet ssh.socket 2>/dev/null \
+         && ! systemctl is-active --quiet ssh.service 2>/dev/null \
+         && ! systemctl is-active --quiet sshd.service 2>/dev/null; }; then
     systemctl reset-failed ssh.socket 9>&- 2>/dev/null || true
     systemctl stop ssh.service 9>&- 2>/dev/null || true
     systemctl restart ssh.socket 9>&-
@@ -2369,6 +2411,8 @@ ufw_has_anywhere_allow() {
       if (to_part ~ /[[:space:]]+on[[:space:]]+/ || from_part ~ /[[:space:]]+on[[:space:]]+/) next
       gsub(/\(v6\)/, "", to_part); to_l = tolower(trim(to_part))
       gsub(/\(v6\)/, "", from_part); gsub(/\((log|log-all)\)/, "", from_part); from_l = tolower(trim(from_part))
+      if (from_l ~ /\/(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) next
+      if (from_l == "anywhere/tcp") from_l = "anywhere"
       if (fam == "v4" && from_l != "anywhere" && from_l != "0.0.0.0/0") next
       if (fam == "v6" && from_l != "anywhere" && from_l != "::/0") next
       if (exact == 1 ? (to_l == (p "/tcp")) : (to_l == (p "/tcp") || to_l == p || (p == 22 && (to_l == "ssh" || to_l == "ssh/tcp" || to_l == "openssh" || to_l == "openssh/tcp")))) {
@@ -2526,7 +2570,7 @@ cmd_ssh_port() {
   mkdir -p "$BACKUP_DIR"
   if [ ! -e "$SSH_PORT_BACKUP" ] && [ ! -L "$SSH_PORT_BACKUP" ] && [ ! -e "${SSH_PORT_BACKUP}.absent" ]; then
     if [ "$had_conf" -eq 1 ]; then
-      cp -a "$SSH_PORT_CONF" "$SSH_PORT_BACKUP" || { trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"; die "保存首次 SSH 端口备份失败"; }
+      backup_file_atomic "$SSH_PORT_CONF" "$SSH_PORT_BACKUP" || { trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"; die "保存首次 SSH 端口备份失败"; }
     else
       : > "${SSH_PORT_BACKUP}.absent" || { trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"; die "保存首次 SSH 端口空标记失败"; }
     fi
@@ -2534,9 +2578,9 @@ cmd_ssh_port() {
   fi
   if [ ! -e "$SSH_SOCKET_BACKUP" ] && [ ! -L "$SSH_SOCKET_BACKUP" ] && [ ! -e "${SSH_SOCKET_BACKUP}.absent" ]; then
     if [ "$had_sock" -eq 1 ]; then
-      cp -a "$SSH_SOCKET_DROPIN" "$SSH_SOCKET_BACKUP" || { trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"; die "保存首次 ssh.socket 备份失败"; }
+      backup_file_atomic "$SSH_SOCKET_DROPIN" "$SSH_SOCKET_BACKUP" || { trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"; die "保存首次 ssh.socket 备份失败"; }
     elif [ "$had_leg_sock" -eq 1 ]; then
-      cp -a "$SSH_SOCKET_DROPIN_LEGACY" "$SSH_SOCKET_BACKUP" || { trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"; die "保存首次 ssh.socket 旧备份失败"; }
+      backup_file_atomic "$SSH_SOCKET_DROPIN_LEGACY" "$SSH_SOCKET_BACKUP" || { trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"; die "保存首次 ssh.socket 旧备份失败"; }
     else
       : > "${SSH_SOCKET_BACKUP}.absent" || { trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"; die "保存首次 ssh.socket 空标记失败"; }
     fi
@@ -2775,7 +2819,7 @@ ak_has_cloudinit_stub() {
 
 extract_ssh_key_blob() {
   local line="$1"
-  printf '%s\n' "$line" | grep -oE '(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+[A-Za-z0-9+/=]+' | head -n1 | awk '{print $2}' || true
+  printf '%s\n' "$line" | LC_ALL=C grep -oE '(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+[A-Za-z0-9+/=]+' | head -n1 | awk '{print $2}' || true
 }
 
 ssh_host_matches_single() {
@@ -3314,7 +3358,7 @@ cmd_ssh_key() {
     mkdir -p "$BACKUP_DIR" /etc/ssh/sshd_config.d /run/sshd
     if [ ! -e "$SSH_AUTH_BACKUP" ] && [ ! -L "$SSH_AUTH_BACKUP" ] && [ ! -e "${SSH_AUTH_BACKUP}.absent" ]; then
       if [ "$had_auth" -eq 1 ]; then
-        cp -a "$SSH_AUTH_CONF" "$SSH_AUTH_BACKUP" || { trap - INT TERM; _rollback_ssh_auth_attempt; unset -f _rollback_ssh_auth_attempt; rm -rf "$auth_tmp"; die "保存首次 SSH 认证配置备份失败"; }
+        backup_file_atomic "$SSH_AUTH_CONF" "$SSH_AUTH_BACKUP" || { trap - INT TERM; _rollback_ssh_auth_attempt; unset -f _rollback_ssh_auth_attempt; rm -rf "$auth_tmp"; die "保存首次 SSH 认证配置备份失败"; }
       else
         : > "${SSH_AUTH_BACKUP}.absent" || { trap - INT TERM; _rollback_ssh_auth_attempt; unset -f _rollback_ssh_auth_attempt; rm -rf "$auth_tmp"; die "保存首次 SSH 认证配置空标记失败"; }
       fi
@@ -3338,7 +3382,8 @@ EOF
     auth_reloaded=1
     if ! (systemctl reload ssh 9>&- 2>/dev/null || systemctl reload sshd 9>&- 2>/dev/null || restart_ssh_daemon "$auth_sock_was_active"); then
       trap - INT TERM; _rollback_ssh_auth_attempt; unset -f _rollback_ssh_auth_attempt; rm -rf "$auth_tmp"
-      die "重载 SSH 失败，已还原原配置"
+      (systemctl reload ssh 9>&- 2>/dev/null || systemctl reload sshd 9>&- 2>/dev/null || restart_ssh_daemon "$auth_sock_was_active") || true
+      die "重载 SSH 失败，已还原原配置并尝试恢复 SSH 服务"
     fi
     local eff
     eff="$(LC_ALL=C sshd -T -C "user=${target_user},host=remote.invalid,addr=${probe_addr}" 2>/dev/null | grep -E '^(passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication) ' || true)"
@@ -3423,8 +3468,7 @@ cmd_fail2ban() {
 
   local created_f2b_bak=0
   if { [ -f "$F2B_CONF" ] || [ -L "$F2B_CONF" ]; } && [ ! -f "$F2B_BACKUP" ] && [ ! -L "$F2B_BACKUP" ] && [ ! -f "$F2B_OWNED" ]; then
-    if ! mkdir -p "$BACKUP_DIR" || ! cp -a "$F2B_CONF" "$F2B_BACKUP"; then
-      rm -f "$F2B_BACKUP"
+    if ! backup_file_atomic "$F2B_CONF" "$F2B_BACKUP"; then
       cleanup_snapshot_if_idle
       die "备份原 ${F2B_CONF} 失败，已中止修改"
     fi
@@ -3652,8 +3696,7 @@ cmd_zram() {
   trap '_restore_zram_prev; unset -f _restore_zram_prev; trap - INT TERM; exit 143' TERM
 
   if { [ -f "$ZRAM_CONF" ] || [ -L "$ZRAM_CONF" ]; } && [ ! -f "$ZRAM_BACKUP" ] && [ ! -L "$ZRAM_BACKUP" ] && [ ! -f "$ZRAM_OWNED" ]; then
-    mkdir -p "$BACKUP_DIR"
-    if ! cp -a "$ZRAM_CONF" "$ZRAM_BACKUP"; then
+    if ! backup_file_atomic "$ZRAM_CONF" "$ZRAM_BACKUP"; then
       trap - INT TERM
       rm -rf "$zram_prev_tmp"
       unset -f _restore_zram_prev
@@ -3663,8 +3706,7 @@ cmd_zram() {
     created_zram_bak=1
   fi
   if { [ -f "$SYSCTL_MEM" ] || [ -L "$SYSCTL_MEM" ]; } && [ ! -f "$SYSCTL_MEM_BACKUP" ] && [ ! -L "$SYSCTL_MEM_BACKUP" ] && [ ! -f "$ZRAM_OWNED" ] && [ ! -f "$SWAP_OWNED" ]; then
-    mkdir -p "$BACKUP_DIR"
-    if ! cp -a "$SYSCTL_MEM" "$SYSCTL_MEM_BACKUP"; then
+    if ! backup_file_atomic "$SYSCTL_MEM" "$SYSCTL_MEM_BACKUP"; then
       trap - INT TERM
       [ "$created_zram_bak" -eq 1 ] && rm -f "$ZRAM_BACKUP"
       rm -rf "$zram_prev_tmp"
@@ -3810,8 +3852,7 @@ cmd_swap() {
   take_snapshot
   local created_mem_bak=0 mem_mutated=0 fstab_added=0
   if { [ -f "$SYSCTL_MEM" ] || [ -L "$SYSCTL_MEM" ]; } && [ ! -f "$SYSCTL_MEM_BACKUP" ] && [ ! -L "$SYSCTL_MEM_BACKUP" ] && [ ! -f "$ZRAM_OWNED" ] && [ ! -f "$SWAP_OWNED" ]; then
-    mkdir -p "$BACKUP_DIR"
-    if ! cp -a "$SYSCTL_MEM" "$SYSCTL_MEM_BACKUP"; then
+    if ! backup_file_atomic "$SYSCTL_MEM" "$SYSCTL_MEM_BACKUP"; then
       cleanup_snapshot_if_idle
       die "保存首次 ${SYSCTL_MEM} 备份失败，已中止"
     fi
@@ -3955,7 +3996,7 @@ cmd_bbr() {
   modprobe tcp_bbr 2>/dev/null || true
   sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr || die "当前内核不支持原生 BBR（需要 Linux 4.9+）"
   take_snapshot
-  local was_bbr_owned=0 created_bbr_bak=0 had_prev_bbr=0 bbr_prev_tmp=""
+  local was_bbr_owned=0 created_bbr_bak=0 had_prev_bbr=0 bbr_mutated=0 bbr_prev_tmp=""
   [ -f "$BBR_OWNED" ] && was_bbr_owned=1
   if [ -f "$SYSCTL_BBR" ] || [ -L "$SYSCTL_BBR" ]; then
     bbr_prev_tmp="$(mktemp)" || { cleanup_snapshot_if_idle; die "创建临时文件失败"; }
@@ -3966,42 +4007,56 @@ cmd_bbr() {
     fi
     had_prev_bbr=1
   fi
+
+  _rollback_bbr_attempt() {
+    if [ "${bbr_mutated:-0}" -eq 1 ]; then
+      if [ "${had_prev_bbr:-0}" -eq 1 ] && [ -n "${bbr_prev_tmp:-}" ] && { [ -f "$bbr_prev_tmp" ] || [ -L "$bbr_prev_tmp" ]; }; then
+        restore_file_atomic "$bbr_prev_tmp" "$SYSCTL_BBR" 2>/dev/null || warn "还原 ${SYSCTL_BBR} 失败"
+        sysctl -p "$SYSCTL_BBR" >/dev/null 2>&1 || true
+      else
+        rm -f "$SYSCTL_BBR"
+      fi
+      [ "${was_bbr_owned:-0}" -eq 0 ] && rm -f "$BBR_OWNED"
+    fi
+    [ "${created_bbr_bak:-0}" -eq 1 ] && rm -f "$SYSCTL_BBR_BACKUP"
+    [ -n "${bbr_prev_tmp:-}" ] && rm -f "$bbr_prev_tmp"
+    cleanup_snapshot_if_idle
+  }
+  trap '_rollback_bbr_attempt; unset -f _rollback_bbr_attempt; trap - INT TERM; exit 130' INT
+  trap '_rollback_bbr_attempt; unset -f _rollback_bbr_attempt; trap - INT TERM; exit 143' TERM
+
   if { [ -f "$SYSCTL_BBR" ] || [ -L "$SYSCTL_BBR" ]; } && [ ! -f "$SYSCTL_BBR_BACKUP" ] && [ ! -L "$SYSCTL_BBR_BACKUP" ] && [ ! -f "$BBR_OWNED" ]; then
-    mkdir -p "$BACKUP_DIR"
-    if ! cp -a "$SYSCTL_BBR" "$SYSCTL_BBR_BACKUP"; then
-      [ -n "$bbr_prev_tmp" ] && rm -f "$bbr_prev_tmp"
-      cleanup_snapshot_if_idle
+    if ! backup_file_atomic "$SYSCTL_BBR" "$SYSCTL_BBR_BACKUP"; then
+      trap - INT TERM
+      _rollback_bbr_attempt
+      unset -f _rollback_bbr_attempt
       die "保存首次 ${SYSCTL_BBR} 备份失败，已中止"
     fi
     created_bbr_bak=1
   fi
 
+  bbr_mutated=1
   if ! write_file_atomic "$SYSCTL_BBR" 644 << 'EOF'
 # foxvps-bbr (原生 BBRv1 + fq，不替换内核)
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 EOF
   then
-    [ "$created_bbr_bak" -eq 1 ] && rm -f "$SYSCTL_BBR_BACKUP"
-    [ -n "$bbr_prev_tmp" ] && rm -f "$bbr_prev_tmp"
-    cleanup_snapshot_if_idle
+    trap - INT TERM
+    _rollback_bbr_attempt
+    unset -f _rollback_bbr_attempt
     die "写入 ${SYSCTL_BBR} 失败"
   fi
   mkdir -p "$STATE_DIR"; : > "$BBR_OWNED"
   sysctl -p "$SYSCTL_BBR" >/dev/null 2>&1 || sysctl -qw net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr 2>/dev/null || true
   if [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" != "bbr" ]; then
-    if [ "$had_prev_bbr" -eq 1 ] && [ -n "$bbr_prev_tmp" ] && { [ -f "$bbr_prev_tmp" ] || [ -L "$bbr_prev_tmp" ]; }; then
-      restore_file_atomic "$bbr_prev_tmp" "$SYSCTL_BBR" 2>/dev/null || warn "还原 ${SYSCTL_BBR} 失败"
-      sysctl -p "$SYSCTL_BBR" >/dev/null 2>&1 || true
-    else
-      rm -f "$SYSCTL_BBR"
-    fi
-    [ "$was_bbr_owned" -eq 0 ] && rm -f "$BBR_OWNED"
-    [ "$created_bbr_bak" -eq 1 ] && rm -f "$SYSCTL_BBR_BACKUP"
-    [ -n "$bbr_prev_tmp" ] && rm -f "$bbr_prev_tmp"
-    cleanup_snapshot_if_idle
+    trap - INT TERM
+    _rollback_bbr_attempt
+    unset -f _rollback_bbr_attempt
     die "启用 BBR 失败（可能受容器或内核权限限制），已清理/还原配置"
   fi
+  trap - INT TERM
+  unset -f _rollback_bbr_attempt
   [ -n "$bbr_prev_tmp" ] && rm -f "$bbr_prev_tmp"
   if [ "$(sysctl -n net.core.default_qdisc 2>/dev/null)" != "fq" ]; then
     warn "net.core.default_qdisc 未生效为 fq（可能缺少 sch_fq 模块），请检查内核模块"
@@ -4231,9 +4286,8 @@ save_apt_state_to_dir() {
     idx=$(( idx + 1 ))
     base="f_${idx}_$(basename "$f")"
     rm -f "${dir}/${base}" "${dir}/${base}.absent"
-    if [ -f "$f" ]; then
-      if ! cp -a "$f" "${dir}/${base}"; then
-        rm -f "${dir}/${base}"
+    if [ -f "$f" ] || [ -L "$f" ]; then
+      if ! backup_file_atomic "$f" "${dir}/${base}"; then
         rc=1
         break
       fi
@@ -4297,12 +4351,11 @@ backup_apt_orig_once() {
   [ -f "${APT_BACKUP_DIR}/.manifest" ] || : > "${APT_BACKUP_DIR}/.manifest" || return 1
   idx="$(wc -l < "${APT_BACKUP_DIR}/.manifest" | tr -d ' ')"
   while IFS= read -r f; do
-    [ -n "$f" ] && [ -f "$f" ] || continue
+    [ -n "$f" ] && { [ -f "$f" ] || [ -L "$f" ]; } || continue
     if ! awk -F'\t' -v target="$f" '$2==target{found=1} END{exit !found}' "${APT_BACKUP_DIR}/.manifest" 2>/dev/null; then
       idx=$(( idx + 1 ))
       base="f_${idx}_$(basename "$f")"
-      if ! cp -a "$f" "${APT_BACKUP_DIR}/${base}"; then
-        rm -f "${APT_BACKUP_DIR}/${base}"
+      if ! backup_file_atomic "$f" "${APT_BACKUP_DIR}/${base}"; then
         return 1
       fi
       if ! printf '%s\t%s\n' "$base" "$f" >> "${APT_BACKUP_DIR}/.manifest"; then
@@ -4347,7 +4400,9 @@ write_apt_sources() {
     elif [ -f /usr/share/keyrings/debian-archive-keyring.gpg ]; then
       signed_by="/usr/share/keyrings/debian-archive-keyring.gpg"
     fi
-    [ -f /etc/apt/sources.list.d/debian.sources ] && target_deb822="/etc/apt/sources.list.d/debian.sources"
+    if [ -f /etc/apt/sources.list.d/debian.sources ] && [ -n "$(extract_deb822_uris /etc/apt/sources.list.d/debian.sources)" ]; then
+      target_deb822="/etc/apt/sources.list.d/debian.sources"
+    fi
   elif [ "$os_id" = "ubuntu" ]; then
     case "$arch" in
       amd64|i386) ubuntu_path="ubuntu" ;;
@@ -4375,7 +4430,9 @@ write_apt_sources() {
     fi
     comps="main restricted universe multiverse"
     [ -f /usr/share/keyrings/ubuntu-archive-keyring.gpg ] && signed_by="/usr/share/keyrings/ubuntu-archive-keyring.gpg"
-    [ -f /etc/apt/sources.list.d/ubuntu.sources ] && target_deb822="/etc/apt/sources.list.d/ubuntu.sources"
+    if [ -f /etc/apt/sources.list.d/ubuntu.sources ] && [ -n "$(extract_deb822_uris /etc/apt/sources.list.d/ubuntu.sources)" ]; then
+      target_deb822="/etc/apt/sources.list.d/ubuntu.sources"
+    fi
   else
     die "仅支持 Debian / Ubuntu 切换软件源（当前: ${os_id}）"
   fi
@@ -4397,9 +4454,7 @@ write_apt_sources() {
 
   if [ -n "$target_deb822" ]; then
     local preserved_stanzas=""
-    if ! is_distro_sources_file "$target_deb822" "$os_id" "$codename"; then
-      preserved_stanzas="$(_extract_nondistro_deb822_stanzas "$target_deb822" "$os_id" "$codename")"
-    fi
+    preserved_stanzas="$(_extract_nondistro_deb822_stanzas "$target_deb822" "$os_id" "$codename")"
     wr_tmp="$(mktemp "$(dirname "$target_deb822")/.foxvps.XXXXXX")" || die "创建临时文件失败"
     {
       printf '# Managed by Foxvps mirror (%s)\n' "$mirror_key"
@@ -4415,11 +4470,11 @@ write_apt_sources() {
       printf 'Components: %s\n' "$comps"
       [ -n "$signed_by" ] && printf 'Signed-By: %s\n' "$signed_by"
       if [ -n "$preserved_stanzas" ]; then
-        printf '\n# Preserved non-distro stanzas\n%s\n' "$preserved_stanzas"
+        printf '\n# Preserved non-distro/disabled stanzas\n\n%s\n' "$preserved_stanzas"
       fi
     } > "$wr_tmp"
     if [ -n "$preserved_stanzas" ]; then
-      warn "检测到 ${target_deb822} 包含非发行版/自定义源段，已原样保留；如为旧自定义镜像请手动清理"
+      warn "检测到 ${target_deb822} 包含非发行版或已禁用源段，已原样保留；如为旧自定义镜像请手动清理"
     fi
     chmod 644 "$wr_tmp" 2>/dev/null || true
     mv -f "$wr_tmp" "$target_deb822" || { rm -f "$wr_tmp"; die "写入 ${target_deb822} 失败"; }
@@ -4888,16 +4943,19 @@ cmd_rollback() {
                 fi
               fi
             fi
-            local final_ports rb_listen_ok=1 rb_port_cnt=0 rb_lp
+            local final_ports rb_listen_ok=1 rb_v4_ok=0 rb_port_cnt=0 rb_lp
             final_ports="$(detect_ssh_ports)"
             for rb_lp in $final_ports; do
               rb_port_cnt=$(( rb_port_cnt + 1 ))
-              if ! is_valid_port "$rb_lp" || ! ssh_listening_on_port "$rb_lp" "$rb_need_v4"; then
+              if ! is_valid_port "$rb_lp" || ! ssh_listening_on_port "$rb_lp" 0; then
                 rb_listen_ok=0
                 break
               fi
+              if [ "$rb_need_v4" -eq 1 ] && [ "$rb_v4_ok" -eq 0 ] && ssh_listening_on_port "$rb_lp" 1; then
+                rb_v4_ok=1
+              fi
             done
-            if [ "$rb_port_cnt" -gt 0 ] && [ "$rb_listen_ok" -eq 1 ]; then
+            if [ "$rb_port_cnt" -gt 0 ] && [ "$rb_listen_ok" -eq 1 ] && { [ "$rb_need_v4" -eq 0 ] || [ "$rb_v4_ok" -eq 1 ]; }; then
               trap - INT TERM
               [ "$rb_port_acted" -eq 1 ] && rm -f "$SSH_PORT_BACKUP"
               [ "$rb_port_acted" -eq 2 ] && rm -f "${SSH_PORT_BACKUP}.absent"
@@ -4950,6 +5008,7 @@ cmd_rollback() {
         done
       fi
     fi
+    local init_tz_done=1
     if [ "$touched_init" -eq 1 ] && [ -n "${TIMEZONE:-}" ]; then
       local cur_tz tz_ok=0
       cur_tz="$(detect_timezone)"
@@ -4964,11 +5023,12 @@ cmd_rollback() {
         if [ "$tz_ok" -eq 1 ]; then
           info "已恢复时区为 ${TIMEZONE}"
         else
-          warn "恢复时区为 ${TIMEZONE} 失败"
+          init_tz_done=0
+          warn "恢复时区为 ${TIMEZONE} 失败（保留标记 ${INIT_OWNED} 与快照以便重试）"
         fi
       fi
     fi
-    rm -f "$INIT_OWNED"
+    [ "$init_tz_done" -eq 1 ] && rm -f "$INIT_OWNED"
     local rkey safe_rkey rval
     for rkey in "${SNAPSHOT_SYSCTL_KEYS[@]}"; do
       case "$rkey" in
@@ -5138,8 +5198,8 @@ menu_memory() {
          pause_key ;;
       4)
          local had_mem=0
-         { [ -f "$ZRAM_OWNED" ] || [ -f "$ZRAM_BACKUP" ] || [ -f "$SWAP_OWNED" ]; } && had_mem=1
-         [ -f "$ZRAM_OWNED" ] || [ -f "$ZRAM_BACKUP" ] && { (cmd_zram --off) || true; }
+         { [ -f "$ZRAM_OWNED" ] || [ -f "$ZRAM_BACKUP" ] || [ -L "$ZRAM_BACKUP" ] || [ -f "$SWAP_OWNED" ]; } && had_mem=1
+         { [ -f "$ZRAM_OWNED" ] || [ -f "$ZRAM_BACKUP" ] || [ -L "$ZRAM_BACKUP" ]; } && { (cmd_zram --off) || true; }
          [ -f "$SWAP_OWNED" ] && { (cmd_swap --off) || true; }
          [ "$had_mem" -eq 0 ] && info "未检测到 Foxvps 创建的 ZRAM 或 SWAP"
          pause_key ;;
