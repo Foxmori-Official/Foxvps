@@ -10,7 +10,7 @@
 | 一键装 BBRv3 | 替换整个 Linux 内核，修改 GRUB 引导项并重启 | 高 | 普通机器不建议换核，见 [TCP 调优详解](tcp-tuning.md) |
 | 传统死参数 TCP 调优 | 往 sysctl 塞入固定大缓冲、端口范围、连接回收参数 | 中 | 不盲抄固定值，按 BDP 和内存推导 |
 | 实测型 TCP 调优（`tcpfit`） | 测规格、BDP 和限速器拐点，按需改参数与 HTB+`fq`，改前存快照 | 中高 | 确认单流跑不满再先跑只读 `detect` |
-| 一键加 SWAP | `fallocate`/`dd` 建 `/swapfile`、`chmod 600`、`mkswap`、`swapon`、写 `/etc/fstab` | 中低 | `yuju520` 已 404，用系统自带命令即可 |
+| 一键加 SWAP | `fallocate`/`dd` 建 `/swapfile`、`chmod 600`、`mkswap`、`swapon`、写 `/etc/fstab` | 中低 | 直接用系统自带命令即可 |
 | 一键开 ZRAM | 加载 `zram` 模块或装 `systemd-zram-generator`，挂高优先级 `zram0` | 低-中 | 用发行版官方 `systemd-zram-generator` |
 | 一键日志瘦身 | `journalctl --vacuum-size` 并限制 `journald` 上限 | 低 | 写 `/etc/systemd/journald.conf.d/` drop-in |
 | 一键改 SSH 端口 | 改端口配置、放行防火墙、重启服务（Ubuntu 24.04+ 需重启 `ssh.socket`） | 高 | 手动分步做并保留旧窗口测试 |
@@ -62,7 +62,7 @@
 
 ## 日常避坑习惯
 
-- **查仓库维护状态**：已经 404 的 `yuju520/Script` 或自 2023-12 起停更的 `BlueSkyXN/SKY-BOX` 不要再往新机上运行。
+- **查仓库维护状态**：先看仓库最后更新时间和 Issues，长期停更的工具箱（如自 2023-12 起未再更新的 `BlueSkyXN/SKY-BOX`）不要再往新机上运行。
 - **不熟的脚本先下载再看**：把脚本保存到当前目录用 `less` 扫一遍，确认有没有改动 SSH、防火墙、内核或静默上传数据，再决定是否执行。小内存 Debian 13 不要把大文件下到 `/tmp`（默认是 `tmpfs`）。
 - **分享结果前脱敏**：聚合测试脚本常生成第三方在线报告链接，公开发帖前遮掉公网 IP、主机名和商家备注。
 

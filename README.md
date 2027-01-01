@@ -262,7 +262,7 @@ dpkg-reconfigure -plow unattended-upgrades
 - 1GB–4GB 内存、磁盘富余的 SSD / NVMe：选方案 B（传统 2GB `/swapfile`，不占 CPU；进阶可了解 ZSWAP）。
 - OpenVZ / LXC 容器机：通常没有权限自建，先跳过。
 
-老教程里引用的 `yuju520/Script` 仓库已 404 失效。下面两条方案全部调用系统自带工具，不依赖外部脚本源。
+下面两条方案全部调用系统自带工具，不依赖外部脚本源。
 
 ### 方案 A：ZRAM（`systemd-zram-generator` + `zstd`）
 

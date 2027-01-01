@@ -17,7 +17,7 @@ Linux 会把暂时空闲的内存拿来缓存磁盘文件（Page Cache），真�
 
 在硬盘（SSD / NVMe）上划一个 `/swapfile` 文件或独立分区，物理内存紧张时把不活跃的内存页写入硬盘。
 
-社区里常见的 `yuju520/Script` 一键脚本已经返回 404。它背后的操作其实只有 6 条系统命令：`fallocate`（失败回退 `dd`）建空文件 → `chmod 600` 锁权限 → `mkswap` 格式化 → `swapon` 启用 → 写入 `/etc/fstab` 开机挂载 → 调低 `vm.swappiness`。
+创建和启用传统 SWAP 只需要 6 条系统命令：`fallocate`（失败回退 `dd`）建空文件 → `chmod 600` 锁权限 → `mkswap` 格式化 → `swapon` 启用 → 写入 `/etc/fstab` 开机挂载 → 调低 `vm.swappiness`。
 
 需要注意两件事：
 
