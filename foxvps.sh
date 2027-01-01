@@ -570,7 +570,7 @@ is_distro_sources_file() {
             for (i=1; i<=n; i++) {
               if (arr[i] == "") continue
               uri_cnt++
-              if (arr[i] !~ /^https?:\/\/[^\/[:space:]]+\/(debian|debian-security|ubuntu|ubuntu-ports)\/?$/) { bad = 1; next }
+              if (arr[i] !~ /^https?:\/\/[^\/[:space:]]+\/(debian|debian-security|ubuntu|ubuntu-ports)\/?$/) { bad = 1; continue }
               h = arr[i]; sub(/^https?:\/\//, "", h); sub(/\/.*/, "", h)
               hosts[uri_cnt] = h
             }
