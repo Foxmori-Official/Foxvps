@@ -1210,6 +1210,8 @@ cmd_auto() {
 
   take_snapshot
   trap 'cleanup_snapshot_if_idle' EXIT
+
+  _auto_run_mem() {
     local avail_now need_mb
     case "$mem_plan" in
       zram)
