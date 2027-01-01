@@ -9,11 +9,11 @@
 本仓库提供自托管脚本 [foxvps.sh](foxvps.sh)，所有本机配置只调用系统自带工具，不依赖第三方脚本源。启动时会在菜单顶部显示系统、内存、硬盘、网络队列、UFW、SSH 端口、Fail2ban 和 Swap 概要（完整密码登录状态与镜像源信息可用 `foxvps detect` 或菜单 `6` 查看），把菜单精简为 6 项，选 `1. 一键初始化` 确认一次即可自动跑完。首次改动前会保存基线快照，支持 `rollback` 回滚。
 
 ```bash
-# 打开 6 项交互菜单（首次以 root 运行自动安装全局命令 foxvps）
-bash <(curl -fsSL https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh)
+# 直接打开 6 项交互菜单（下载到本地以 root 运行时自动安装全局命令 foxvps）
+bash <(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh)
 
 # 或者先下载查看内容再运行
-curl -fsSL https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh -o ~/foxvps.sh
+curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh -o ~/foxvps.sh
 less ~/foxvps.sh
 bash ~/foxvps.sh
 ```
@@ -24,7 +24,7 @@ bash ~/foxvps.sh
 foxvps auto       # 自动检测并一键初始化（只确认一次）
 foxvps detect     # 只读机器画像与自动建议
 foxvps mirror     # 可选：切换或还原系统 APT 软件源（阿里云/清华/中科大/腾讯/官方）
-foxvps rollback   # 按快照回滚（默认保留 SSH 和 Swap）
+foxvps rollback   # 按快照回滚（还原配置与时区，并关闭由 Foxvps 开启的 UFW；默认保留 SSH 和 Swap）
 ```
 
 手动按后文教程自行创建的配置文件（如 journald、SSH drop-in、Fail2ban、`zram-generator.conf`、`99-zz-foxvps-*.conf`）不含脚本托管标记，运行 `foxvps rollback` 时会自动保留，不会误删。
@@ -70,10 +70,10 @@ sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc
 
 ```bash
 # 快速看硬件、磁盘读写与多地测速（1-3 分钟）
-bash <(curl -fsSL https://raw.githubusercontent.com/teddysun/across/master/bench.sh)
+bash <(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/teddysun/across/master/bench.sh)
 
 # 安装 NextTrace 后查三网回程（例：上海电信 / 北京联通 / 广州移动）
-bash <(curl -fsSL https://raw.githubusercontent.com/nxtrace/NTrace-core/main/nt_install.sh)
+bash <(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/nxtrace/NTrace-core/main/nt_install.sh)
 nexttrace 101.227.255.45
 nexttrace 202.106.0.20
 nexttrace 211.136.192.6
@@ -443,12 +443,12 @@ tc qdisc replace dev 你的网卡名 root mq
 
 ### Docker（要跑容器再装）
 
-Ubuntu 26.04 LTS 已移除 cgroup v1，不要装过于老旧的 Docker 版本。
+Ubuntu 26.04 LTS 已移除 cgroup v1，不要装过于老旧的 Docker 版本。运行远程安装脚本前，也可先用 `curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 <URL> -o docker-install.sh && less docker-install.sh` 下载查看内容再执行。
 
 **海外 VPS（官方安装脚本）：**
 
 ```bash
-curl -fsSL https://get.docker.com | sh
+curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://get.docker.com | sh
 systemctl enable docker --now
 docker compose version
 ```
@@ -458,7 +458,7 @@ docker compose version
 使用开源脚本 [LinuxMirrors](https://github.com/SuperManito/LinuxMirrors)（运行后可交互选择阿里云、腾讯云、清华等软件源，并按需配置 Docker Hub 镜像加速）：
 
 ```bash
-bash <(curl -sSL https://linuxmirrors.cn/docker.sh) --close-firewall false
+bash <(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://linuxmirrors.cn/docker.sh) --close-firewall false
 systemctl enable docker --now
 docker compose version
 ```
@@ -466,7 +466,7 @@ docker compose version
 如果能访问 `get.docker.com`、只想把安装包源切到阿里云，也可以直接跑（该方式仍需先连通 `get.docker.com`；大陆机器若遇连接重置，直接用上面的 `LinuxMirrors`）：
 
 ```bash
-curl -fsSL https://get.docker.com | sh -s -- --mirror Aliyun
+curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://get.docker.com | sh -s -- --mirror Aliyun
 systemctl enable docker --now
 docker compose version
 ```
