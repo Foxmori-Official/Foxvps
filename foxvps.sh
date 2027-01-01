@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.10 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.11 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.10"
+VERSION="2.5.11"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -172,6 +172,7 @@ require_confirm() {
 
 append_line_safe() {
   local file="$1" line="$2"
+  [ ! -L "$file" ] || return 1
   mkdir -p "$(dirname "$file")"
   if [ -s "$file" ] && [ "$(tail -c 1 "$file" 2>/dev/null | wc -l | tr -d ' ')" -eq 0 ]; then
     printf '\n' >> "$file"
@@ -365,7 +366,7 @@ iface_uses_fq() {
   [ "$root_q" = "fq" ] && return 0
   if [ "$root_q" = "mq" ]; then
     children="$(LC_ALL=C tc qdisc show dev "$iface" 2>/dev/null | awk '
-      $1=="qdisc" && $0 !~ / root / && $2!="ingress" && $2!="clsact" && $0 !~ /parent ffff:/ {print $2}
+      $1=="qdisc" && $0 !~ /(^|[[:space:]])root([[:space:]]|$)/ && $2!="ingress" && $2!="clsact" && $0 !~ /parent ffff:/ {print $2}
     ')"
     [ -n "$children" ] || return 1
     non_fq="$(printf '%s\n' "$children" | grep -vx 'fq' || true)"
@@ -829,10 +830,10 @@ is_distro_sources_file() {
           return 0
         }
         function reset_stanza() {
-          st_uri_cnt = 0; st_host_cnt = 0; st_suite_match = 0; st_suite_bad = 0; st_third_party = 0; st_has_signed = 0; st_trusted_signed = 0; st_inline_signed = 0; st_disabled = 0; cur_field = ""
+          st_uri_cnt = 0; st_host_cnt = 0; st_suite_match = 0; st_suite_bad = 0; st_third_party = 0; st_has_signed = 0; st_trusted_signed = 0; st_inline_signed = 0; st_in_pgp_block = 0; st_disabled = 0; cur_field = ""
         }
         function flush_stanza(    i) {
-          if (st_third_party) bad = 1
+          if (st_third_party || st_in_pgp_block) bad = 1
           if (st_uri_cnt > 0) {
             if (st_suite_bad) bad = 1
             if (codename != "" && !st_suite_match) bad = 1
@@ -884,8 +885,16 @@ is_distro_sources_file() {
           } else if (field == "signed-by") {
             st_has_signed = 1
             if (val == "") return
-            if (st_inline_signed) return
-            if (val ~ /^-----BEGIN PGP PUBLIC KEY BLOCK-----/) { st_inline_signed = 1; return }
+            if (st_in_pgp_block) {
+              if (val ~ /^-----END PGP PUBLIC KEY BLOCK-----[[:space:]]*$/) st_in_pgp_block = 0
+              return
+            }
+            if (val ~ /^-----BEGIN PGP PUBLIC KEY BLOCK-----/) {
+              st_inline_signed = 1
+              st_in_pgp_block = 1
+              if (val ~ /-----END PGP PUBLIC KEY BLOCK-----[[:space:]]*$/) st_in_pgp_block = 0
+              return
+            }
             if (val ~ /^\/(usr\/share\/keyrings|etc\/apt\/trusted\.gpg\.d)\/(debian-archive-keyring\.(gpg|pgp)|ubuntu-archive-keyring\.gpg)[[:space:]]*$/) st_trusted_signed = 1
             else st_third_party = 1
           } else if (field == "suites") {
@@ -966,11 +975,11 @@ _extract_nondistro_deb822_stanzas() {
       return 0
     }
     function reset_stanza() {
-      st_uri_cnt = 0; st_host_cnt = 0; st_suite_match = 0; st_suite_bad = 0; st_third_party = 0; st_has_signed = 0; st_trusted_signed = 0; st_inline_signed = 0; st_disabled = 0; cur_field = ""; st_line_cnt = 0
+      st_uri_cnt = 0; st_host_cnt = 0; st_suite_match = 0; st_suite_bad = 0; st_third_party = 0; st_has_signed = 0; st_trusted_signed = 0; st_inline_signed = 0; st_in_pgp_block = 0; st_disabled = 0; cur_field = ""; st_line_cnt = 0
     }
     function flush_stanza(    i, st_bad) {
       st_bad = 0
-      if (st_third_party) st_bad = 1
+      if (st_third_party || st_in_pgp_block) st_bad = 1
       if (st_uri_cnt > 0) {
         if (st_suite_bad) st_bad = 1
         if (codename != "" && !st_suite_match) st_bad = 1
@@ -1026,8 +1035,16 @@ _extract_nondistro_deb822_stanzas() {
       } else if (field == "signed-by") {
         st_has_signed = 1
         if (val == "") return
-        if (st_inline_signed) return
-        if (val ~ /^-----BEGIN PGP PUBLIC KEY BLOCK-----/) { st_inline_signed = 1; return }
+        if (st_in_pgp_block) {
+          if (val ~ /^-----END PGP PUBLIC KEY BLOCK-----[[:space:]]*$/) st_in_pgp_block = 0
+          return
+        }
+        if (val ~ /^-----BEGIN PGP PUBLIC KEY BLOCK-----/) {
+          st_inline_signed = 1
+          st_in_pgp_block = 1
+          if (val ~ /-----END PGP PUBLIC KEY BLOCK-----[[:space:]]*$/) st_in_pgp_block = 0
+          return
+        }
         if (val ~ /^\/(usr\/share\/keyrings|etc\/apt\/trusted\.gpg\.d)\/(debian-archive-keyring\.(gpg|pgp)|ubuntu-archive-keyring\.gpg)[[:space:]]*$/) st_trusted_signed = 1
         else st_third_party = 1
       } else if (field == "suites") {
@@ -1774,7 +1791,7 @@ _ufw_first_blocking_num() {
       rnum = substr($0, 2, RLENGTH - 2)
       gsub(/[[:space:]]/, "", rnum)
       line = substr($0, RLENGTH + 1)
-      if (tolower(line) ~ /#[[:space:]]*by[[:space:]]+fail2ban/) next
+      if (tolower(line) ~ /#[[:space:]]*by[[:space:]]+fail2ban([[:space:]]|$)/) next
       sub(/[[:space:]]*#.*$/, "", line)
       line = trim(line)
       if (line == "") next
@@ -1892,7 +1909,7 @@ ufw_has_blocking_rule() {
         }
       }
       {
-        if (tolower($0) ~ /comment[[:space:]]+['\''"].*by[[:space:]]+fail2ban/) next
+        if (tolower($0) ~ /[[:space:]]+comment[[:space:]]+['\''"][[:space:]]*by[[:space:]]+fail2ban([[:space:]'\''"]|$)/) next
         line = tolower($0)
         sub(/[[:space:]]+comment[[:space:]]+.*$/, "", line)
         sub(/[[:space:]]*#.*$/, "", line)
@@ -2085,7 +2102,7 @@ else:
     offset = 0
 
 for idx, (tmp, comment_txt) in enumerate(target_rules, 1):
-    if comment_txt and re.search(r"by\s+fail2ban", comment_txt, re.I):
+    if comment_txt and re.match(r"^\s*by\s+fail2ban(?:\s|$)", comment_txt, re.I):
         continue
     action_raw = tmp[0].lower()
     if ":" in action_raw:
@@ -2274,8 +2291,7 @@ cmd_ufw() {
 
   if [ -n "$extra_ports" ]; then
     local -a port_list=()
-    local IFS=','
-    read -r -a port_list <<< "$extra_ports"
+    IFS=',' read -r -a port_list <<< "$extra_ports"
     for p in "${port_list[@]}"; do
       p="${p#"${p%%[![:space:]]*}"}"
       p="${p%"${p##*[![:space:]]}"}"
@@ -2378,13 +2394,19 @@ ssh_listening_on_port() {
     && ! systemctl is-active --quiet sshd 2>/dev/null; then
     return 1
   fi
-  local hex_p found_v4=0 found_v6=0 sock_dual=0
+  local hex_p found_v4=0 found_v6=0 sock_dual=0 is_be=0 lo6_pat='^00000000000000000000000001000000:'
+  case "$(uname -m 2>/dev/null || true)" in
+    s390x|s390|ppc|ppc64|sparc*|mips|mips64|m68k|hppa*)
+      is_be=1
+      lo6_pat='^00000000000000000000000000000001:'
+      ;;
+  esac
   hex_p="$(printf '%04X' "$port")"
-  if [ -r /proc/net/tcp ] && awk -v hp=":${hex_p}" 'NR>1 && $4=="0A" && $2 ~ hp"$" && $2 !~ /^0100007F:/ {hit=1} END{exit !hit}' /proc/net/tcp; then
+  if [ -r /proc/net/tcp ] && awk -v hp=":${hex_p}" -v be="$is_be" 'NR>1 && $4=="0A" && $2 ~ hp"$" && (be ? substr($2,1,2)!="7F" : substr($2,7,2)!="7F") {hit=1} END{exit !hit}' /proc/net/tcp; then
     found_v4=1
   fi
   if [ -r /proc/net/tcp6 ]; then
-    if awk -v hp=":${hex_p}" 'NR>1 && $4=="0A" && $2 ~ hp"$" && $2 !~ /^00000000000000000000000001000000:/ {hit=1} END{exit !hit}' /proc/net/tcp6; then
+    if awk -v hp=":${hex_p}" -v lo6="$lo6_pat" 'NR>1 && $4=="0A" && $2 ~ hp"$" && $2 !~ lo6 {hit=1} END{exit !hit}' /proc/net/tcp6; then
       found_v6=1
       if awk -v hp=":${hex_p}" 'NR>1 && $4=="0A" && $2 ~ ("^00000000000000000000000000000000" hp "$") {hit=1} END{exit !hit}' /proc/net/tcp6; then
         if [ "$sock_active" -eq 1 ] && { [ "$bind_v6only_unit" = "both" ] || { [ "$bind_v6only_unit" != "ipv6-only" ] && [ "$sys_v6only" = "0" ]; }; }; then
@@ -2895,8 +2917,7 @@ sys.exit(0 if hit else 1)
 ssh_host_matches_list() {
   local ip="$1" hlist="$2" mode="${3:-allow}" pos=0 neg=0 neg_mode sub
   local -a parts=()
-  local IFS=','
-  read -r -a parts <<< "$hlist"
+  IFS=',' read -r -a parts <<< "$hlist"
   if [ "$mode" = "allow" ]; then
     neg_mode="deny"
   else
@@ -3466,8 +3487,7 @@ cmd_fail2ban() {
     fi
     local -a f2b_ps=()
     local fp norm_ports=""
-    local IFS=','
-    read -r -a f2b_ps <<< "$port_arg"
+    IFS=',' read -r -a f2b_ps <<< "$port_arg"
     [ "${#f2b_ps[@]}" -gt 0 ] || die "--port 格式无效（示例: auto、22 或 22,22222）"
     for fp in "${f2b_ps[@]}"; do
       fp="${fp#"${fp%%[![:space:]]*}"}"
@@ -4004,7 +4024,7 @@ apply_fq_to_default_iface() {
     while read -r parent_h; do
       [ -n "$parent_h" ] && tc qdisc replace dev "$iface" parent "$parent_h" fq 2>/dev/null || true
     done < <(LC_ALL=C tc qdisc show dev "$iface" 2>/dev/null | awk '
-      $1=="qdisc" && $0 !~ / root / && $2!="ingress" && $2!="clsact" && $0 !~ /parent ffff:/ {
+      $1=="qdisc" && $0 !~ /(^|[[:space:]])root([[:space:]]|$)/ && $2!="ingress" && $2!="clsact" && $0 !~ /parent ffff:/ {
         for (i=1; i<=NF; i++) if ($i=="parent" && $(i+1) ~ /^[0-9a-fA-F]*:[0-9a-fA-F]+$/) { print $(i+1); break }
       }
     ')
@@ -4747,44 +4767,57 @@ cmd_rollback() {
     keep_swap_sysctl=1
   fi
   if [ -f "$SYSCTL_BBR_BACKUP" ] || [ -L "$SYSCTL_BBR_BACKUP" ]; then
-    touched_bbr=1
     if restore_file_atomic "$SYSCTL_BBR_BACKUP" "$SYSCTL_BBR" && rm -f "$SYSCTL_BBR_BACKUP" "$BBR_OWNED"; then
+      touched_bbr=1
       info "已恢复原 ${SYSCTL_BBR}"
     else
       warn "恢复原 ${SYSCTL_BBR} 失败（保留原备份）"
     fi
   elif [ -f "$BBR_OWNED" ]; then
-    touched_bbr=1
-    rm -f "$SYSCTL_BBR" "$BBR_OWNED"
+    if rm -f "$SYSCTL_BBR" "$BBR_OWNED"; then
+      touched_bbr=1
+    fi
   elif [ -f "$SYSCTL_BBR" ] || [ -L "$SYSCTL_BBR" ]; then
     info "检测到无托管标记的 ${SYSCTL_BBR}（可能为手动配置），未自动删除"
   fi
   if [ -f "$SYSCTL_TCP" ]; then
     info "检测到手动 TCP 调优文件 ${SYSCTL_TCP}，未自动删除（请按 docs/tcp-tuning.md 手动回滚）"
   fi
+  local had_managed_mem=0
   if [ -f "$ZRAM_OWNED" ] || [ -f "$ZRAM_BACKUP" ] || [ -L "$ZRAM_BACKUP" ] || { [ "$purge_swap" -eq 1 ] && [ -f "$SWAP_OWNED" ]; } || { [ "$keep_swap_sysctl" -eq 0 ] && { [ -f "$SYSCTL_MEM_BACKUP" ] || [ -L "$SYSCTL_MEM_BACKUP" ]; }; }; then
-    touched_mem=1
+    had_managed_mem=1
   fi
   [ -f "$INIT_OWNED" ] && touched_init=1
 
   if [ -f "$ZRAM_OWNED" ] || [ -f "$ZRAM_BACKUP" ] || [ -L "$ZRAM_BACKUP" ]; then
-    (FOXVPS_IN_ROLLBACK=1 cmd_zram --off) || warn "关闭 ZRAM 时出现警告，继续回滚其余项"
+    if (FOXVPS_IN_ROLLBACK=1 cmd_zram --off); then
+      touched_mem=1
+    else
+      warn "关闭 ZRAM 时出现警告，继续回滚其余项"
+    fi
   else
     { [ -f "$ZRAM_CONF" ] || [ -L "$ZRAM_CONF" ]; } && info "检测到无托管标记的 ${ZRAM_CONF}（可能为手动配置），未自动删除"
-    if { [ -f "$SYSCTL_MEM" ] || [ -L "$SYSCTL_MEM" ]; } && [ "$keep_swap_sysctl" -eq 0 ] && [ "$touched_mem" -eq 0 ]; then
+    if { [ -f "$SYSCTL_MEM" ] || [ -L "$SYSCTL_MEM" ]; } && [ "$keep_swap_sysctl" -eq 0 ] && [ "$had_managed_mem" -eq 0 ]; then
       info "检测到无托管标记的 ${SYSCTL_MEM}（可能为手动配置），未自动删除"
     fi
   fi
 
   if [ "$purge_swap" -eq 1 ] && [ -f "$SWAP_OWNED" ]; then
-    (FOXVPS_IN_ROLLBACK=1 cmd_swap --off) || warn "关闭 Swap 时出现警告，继续回滚其余项"
+    if (FOXVPS_IN_ROLLBACK=1 cmd_swap --off); then
+      touched_mem=1
+    else
+      warn "关闭 Swap 时出现警告，继续回滚其余项"
+    fi
   elif [ -f "$SWAP_OWNED" ]; then
     info "已保留 Foxvps 创建的 /swapfile（如需一并删除请加 --purge-swap）"
   fi
 
-  if [ "$keep_swap_sysctl" -eq 0 ] && { [ -f "$SYSCTL_MEM_BACKUP" ] || [ -L "$SYSCTL_MEM_BACKUP" ]; }; then
-    touched_mem=1
+  if [ "$keep_swap_sysctl" -eq 0 ] \
+    && [ ! -f "$ZRAM_OWNED" ] && [ ! -f "$ZRAM_BACKUP" ] && [ ! -L "$ZRAM_BACKUP" ] \
+    && [ ! -f "$SWAP_OWNED" ] \
+    && { [ -f "$SYSCTL_MEM_BACKUP" ] || [ -L "$SYSCTL_MEM_BACKUP" ]; }; then
     if restore_file_atomic "$SYSCTL_MEM_BACKUP" "$SYSCTL_MEM" && rm -f "$SYSCTL_MEM_BACKUP"; then
+      touched_mem=1
       info "已恢复原 ${SYSCTL_MEM}"
     else
       warn "恢复原 ${SYSCTL_MEM} 失败（保留原备份）"
