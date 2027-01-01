@@ -1315,10 +1315,23 @@ ufw_has_blocking_rule() {
 }
 
 ufw_allow_ssh_port() {
-  local port="$1"
+  local port="$1" first_v6=""
   if ufw_has_blocking_rule "$port"; then
-    ufw insert 1 allow "${port}/tcp" comment 'Foxvps SSH' >/dev/null 2>&1 \
-      || ufw allow "${port}/tcp" comment 'Foxvps SSH' >/dev/null
+    ufw insert 1 allow proto tcp from 0.0.0.0/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 \
+      || ufw insert 1 allow "${port}/tcp" comment 'Foxvps SSH' >/dev/null 2>&1 \
+      || ufw allow "${port}/tcp" comment 'Foxvps SSH' >/dev/null \
+      || return 1
+    if ufw_is_active; then
+      first_v6="$(LC_ALL=C ufw status numbered 2>/dev/null | awk '/\(v6\)/ { match($0, /\[[[:space:]]*[0-9]+\]/); s = substr($0, RSTART + 1, RLENGTH - 2); gsub(/[[:space:]]/, "", s); print s; exit }')"
+      if [[ "$first_v6" =~ ^[1-9][0-9]*$ ]]; then
+        ufw insert "$first_v6" allow proto tcp from ::/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || true
+      else
+        ufw allow proto tcp from ::/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || true
+      fi
+    else
+      ufw insert 1 allow proto tcp from ::/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 \
+        || ufw allow proto tcp from ::/0 to any port "$port" comment 'Foxvps SSH' >/dev/null 2>&1 || true
+    fi
   else
     ufw allow "${port}/tcp" comment 'Foxvps SSH' >/dev/null
   fi
@@ -1502,6 +1515,8 @@ cmd_ssh_port() {
     fi
     if [ "${ufw_added_port:-0}" -eq 1 ] && ! printf ' %s ' "$old_ports" | grep -q " ${port} "; then
       ufw delete allow "${port}/tcp" >/dev/null 2>&1 || true
+      ufw delete allow proto tcp from 0.0.0.0/0 to any port "$port" >/dev/null 2>&1 || true
+      ufw delete allow proto tcp from ::/0 to any port "$port" >/dev/null 2>&1 || true
       info "已同步撤销失败尝试新增的 UFW 规则 ${port}/tcp"
     fi
     if [ "${created_port_bak:-0}" -eq 1 ]; then
