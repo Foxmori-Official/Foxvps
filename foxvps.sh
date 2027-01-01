@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.4.0 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.4.1 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -11,7 +11,7 @@ umask 022
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 export LC_MESSAGES=C
 
-VERSION="2.4.0"
+VERSION="2.4.1"
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
 INSTALL_BIN="/usr/local/bin/foxvps"
 
@@ -2076,10 +2076,13 @@ cmd_rollback() {
     fi
     mkdir -p /run/sshd 2>/dev/null || true
     if sshd -t 2>/dev/null && restart_ssh_daemon; then
-      info "已还原 SSH 配置并重启（监听端口: ${rb_ports}）"
+      sleep 1
+      local final_ports
+      final_ports="$(detect_ssh_ports)"
+      info "已还原 SSH 配置并重启（监听端口: ${final_ports}）"
       if systemctl is-active --quiet fail2ban 2>/dev/null && [ -f "$F2B_CONF" ]; then
-        sync_fail2ban_sshd_ports "$(printf '%s' "$rb_ports" | tr ' ' ',')"
-        info "已同步 Fail2ban [sshd] 端口为 $(printf '%s' "$rb_ports" | tr ' ' ',')"
+        sync_fail2ban_sshd_ports "$(printf '%s' "$final_ports" | tr ' ' ',')"
+        info "已同步 Fail2ban [sshd] 端口为 $(printf '%s' "$final_ports" | tr ' ' ',')"
       fi
     else
       warn "还原 SSH 后校验或重启失败，请立即检查 sshd -t 与端口配置"
@@ -2125,6 +2128,10 @@ cmd_rollback() {
           ;;
       esac
     fi
+  fi
+
+  if [ "$keep_swap_sysctl" -eq 1 ] && [ -f "$SYSCTL_MEM" ]; then
+    sysctl -p "$SYSCTL_MEM" >/dev/null 2>&1 || true
   fi
   ok "回滚完成"
 }
