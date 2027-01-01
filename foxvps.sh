@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.19 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.20 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.19"
+VERSION="2.5.20"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -101,7 +101,7 @@ _apt_split_security_sources() {
 import glob, os, re, sys
 
 sec_dir, nonsec_dir, main_list, parts_dir = sys.argv[1:5]
-SEC_RE = re.compile(r"(-security(?:/|$)|security\.(?:debian\.org|ubuntu\.com)(?::[0-9]+)?(?:/|$))", re.I)
+SEC_RE = re.compile(r"(-security(?:/|$)|security\.(?:debian\.org|ubuntu\.com)\.?(?::[0-9]+)?(?:/|$))", re.I)
 DISABLED_RE = re.compile(r"^(no|false|off|disable|without|0)$", re.I)
 
 def is_sec_token(s):
@@ -281,7 +281,7 @@ apt_update_once() {
     if LC_ALL=C awk '/^E:/ && $0 !~ /^E:[[:space:]]+Release file for (https?:\/\/|mirror\+file:\/+)[^[:space:]]+ is (expired \(invalid since [^)]+\)|not valid yet \(invalid for another [^)]+\))\. Updates for this repository will not be applied\.$/ {bad=1} END{exit !bad}' <<< "$apt_err"; then
       die "apt-get update 失败"
     fi
-    if LC_ALL=C awk '{l=tolower($0); if (l ~ /^e:[[:space:]]+release file for (https?:\/\/|mirror\+file:\/+)[^[:space:]]*((-security\/)|security\.(debian\.org|ubuntu\.com)(:[0-9]+)?\/)[^[:space:]]* is (expired \(invalid since |not valid yet \(invalid for another )/) hit=1} END{exit !hit}' <<< "$apt_err"; then
+    if LC_ALL=C awk '{l=tolower($0); if (l ~ /^e:[[:space:]]+release file for (https?:\/\/|mirror\+file:\/+)[^[:space:]]*((-security\/)|security\.(debian\.org|ubuntu\.com)\.?(:[0-9]+)?\/)[^[:space:]]* is (expired \(invalid since |not valid yet \(invalid for another )/) hit=1} END{exit !hit}' <<< "$apt_err"; then
       die "检测到安全更新仓库 (-security) 的 Release 文件已过期或尚未生效，为防安全更新校验被放宽已拒绝继续（请核对系统时间 timedatectl set-ntp true 或运行 foxvps mirror 换源）"
     fi
     local -a retry_opts=()
@@ -2207,9 +2207,10 @@ cmd_auto() {
 
   [ "$disk_gb" -le 10 ] && do_journal=1
   ssh_password_auth_enabled && do_f2b=1
-  local cur_def_qdisc=""
+  local cur_def_qdisc="" can_check_qdisc=0
   cur_def_qdisc="$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "")"
-  if [ "$is_ctr" -eq 0 ] && { [ "$cur_cc" != "bbr" ] || [ "$cur_def_qdisc" != "fq" ] || { ! iface_uses_fq "$iface" && ! iface_has_custom_shaper "$iface"; }; }; then
+  [ -n "$iface" ] && command -v tc >/dev/null 2>&1 && can_check_qdisc=1
+  if [ "$is_ctr" -eq 0 ] && { [ "$cur_cc" != "bbr" ] || [ "$cur_def_qdisc" != "fq" ] || { [ "$can_check_qdisc" -eq 1 ] && ! iface_uses_fq "$iface" && ! iface_has_custom_shaper "$iface"; }; }; then
     do_bbr=1
   fi
   if [ "$ram_mb" -le 1200 ] && [ "$skip_upgrade" -eq 0 ]; then
@@ -2247,11 +2248,15 @@ cmd_auto() {
   if [ "$is_ctr" -eq 1 ]; then
     printf '  6. 网络加速: 容器虚拟化 (%s) 不支持修改内核 BBR，跳过\n' "$(detect_virt)"
   elif [ "$do_bbr" -eq 1 ]; then
-    if iface_has_custom_shaper "$iface"; then
+    if [ "$can_check_qdisc" -eq 0 ]; then
+      printf '  6. 网络加速: 启用原生 BBR + default_qdisc=fq（缺少 ip/tc，仅写入 sysctl，现行网卡队列待重启生效）\n'
+    elif iface_has_custom_shaper "$iface"; then
       printf '  6. 网络加速: 启用原生 BBR + default_qdisc=fq（检测到 %s 已有自定义流控队列 %s，仅写入 sysctl 不替换现行队列）\n' "${iface:-主网卡}" "${cur_qdisc:-unknown}"
     else
       printf '  6. 网络加速: 启用原生 BBR + fq（并立即切换 %s 队列）\n' "${iface:-主网卡}"
     fi
+  elif [ "$can_check_qdisc" -eq 0 ]; then
+    printf '  6. 网络加速: 已启用 BBR + default_qdisc=fq（缺少 ip/tc 未检查现行网卡队列），跳过\n'
   elif iface_has_custom_shaper "$iface"; then
     printf '  6. 网络加速: 已启用 BBR，检测到自定义流控队列 (%s)，跳过\n' "$cur_qdisc"
   else
@@ -2481,7 +2486,7 @@ ufw_ipv6_enabled() {
 }
 
 ufw_src_matches_ip() {
-  local cip rsrc="$2" rsrc_l rc=0
+  local cip rsrc="$2" mode="${3:-deny}" rsrc_l rc=0
   cip="$(normalize_client_ip "$1")"
   rsrc_l="$(ascii_lower "$rsrc")"
   case "$rsrc_l" in
@@ -2506,8 +2511,11 @@ sys.exit(0 if hit else 1)
     case "$rc" in
       0) return 0 ;;
       1) return 1 ;;
-      *) return 0 ;;
+      *) [ "$mode" = "allow" ] && return 1 || return 0 ;;
     esac
+  fi
+  if [ "$mode" = "allow" ]; then
+    return 1
   fi
   [[ "$rsrc" == */* ]] || [[ "$rsrc" == *:* ]]
 }
@@ -2595,9 +2603,10 @@ ufw_has_scoped_allow() {
       }
       function is_ip_cidr(s) {
         s = tolower(trim(s))
+        sub(/\/tcp$/, "", s)
         if (s == "0.0.0.0/0" || s == "::/0" || s == "anywhere" || s == "any") return 0
         if (s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) return 1
-        if (s ~ /:/ && !is_port_spec(s)) return 1
+        if (s ~ /:/ && !is_port_spec(s) && s !~ /\/(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 1
         return 0
       }
       function port_matches_spec(to_s, tp,    tl, n, dt, spec, k, parts, rng) {
@@ -2670,8 +2679,10 @@ ufw_has_scoped_allow() {
         else if (is_port_spec(from_l)) from_has_src_port_or_app = 1
         else if (!from_is_any && from_l !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/ && from_l !~ /:/) from_has_src_port_or_app = 1
         n_dt = split(to_part, dt_arr, /[[:space:]]+/)
-        to_has_dst_ip = (n_dt >= 1 && is_ip_cidr(dt_arr[1])) ? 1 : 0
-        rdst = to_has_dst_ip ? dt_arr[1] : ""
+        dst_tok = (n_dt >= 1 ? dt_arr[1] : "")
+        sub(/\/[Tt][Cc][Pp]$/, "", dst_tok)
+        to_has_dst_ip = (n_dt >= 1 && is_ip_cidr(dst_tok)) ? 1 : 0
+        rdst = to_has_dst_ip ? dst_tok : ""
         rsrc = from_is_any ? "any" : from_tok
         rhas_sp = from_has_src_port_or_app ? "1" : "0"
         ps_orig = to_part
@@ -2696,6 +2707,7 @@ ufw_has_scoped_allow() {
           if (matched) {
             if (is_unrestricted && is_unrestricted_allow_to(to_part, p)) print "UNRESTRICTED_ALLOW|" rsrc "|" riface "|" rdst "|" rhas_sp "|"
             else if (has_explicit_port) print "SCOPED_ALLOW|" rsrc "|" riface "|" rdst "|" rhas_sp "|"
+            else print "BLANKET_ALLOW|" rsrc "|" riface "|" rdst "|" rhas_sp "|"
           } else if (is_unknown_app) {
             if (is_unrestricted) print "UNRESTRICTED_ALLOW_APP|" rsrc "|" riface "|" rdst "|" rhas_sp "|" ps_orig
             else print "SCOPED_ALLOW_APP|" rsrc "|" riface "|" rdst "|" rhas_sp "|" ps_orig
@@ -2841,6 +2853,7 @@ ufw_has_scoped_allow() {
           if (port_hit) {
             if (is_unrestricted) print "UNRESTRICTED_ALLOW|" rsrc "|" riface "|" rdst "|" rhas_sp "|"
             else if (has_explicit_port) print "SCOPED_ALLOW|" rsrc "|" riface "|" rdst "|" rhas_sp "|"
+            else print "BLANKET_ALLOW|" rsrc "|" riface "|" rdst "|" rhas_sp "|"
           } else if (is_unknown_app) {
             if (is_unrestricted) print "UNRESTRICTED_ALLOW_APP|" rsrc "|" riface "|" rdst "|" rhas_sp "|" unk_orig
             else print "SCOPED_ALLOW_APP|" rsrc "|" riface "|" rdst "|" rhas_sp "|" unk_orig
@@ -2850,7 +2863,7 @@ ufw_has_scoped_allow() {
     ')"
   fi
   [ -n "$events" ] || return 1
-  local seen_scoped=0 cip_covered=0 cip_denied=0 _m_ok=0
+  local seen_explicit_scoped=0 seen_blanket_covering_cip=0 cip_covered=0 cip_denied=0 _m_ok=0
   while IFS='|' read -r ev_kind ev_src ev_iface ev_dst ev_has_sp ev_app; do
     case "$ev_kind" in
       BROAD_DENY_APP|NARROW_DENY_APP|UNRESTRICTED_ALLOW_APP|SCOPED_ALLOW_APP)
@@ -2860,11 +2873,11 @@ ufw_has_scoped_allow() {
     esac
     case "$ev_kind" in
       BROAD_DENY)
-        [ "$seen_scoped" -eq 0 ] && return 1
+        [ "$seen_explicit_scoped" -eq 0 ] && [ "$seen_blanket_covering_cip" -eq 0 ] && return 1
         break
         ;;
       UNRESTRICTED_ALLOW)
-        if [ "$seen_scoped" -eq 0 ] || [ "$cip_denied" -eq 0 ]; then
+        if { [ "$seen_explicit_scoped" -eq 0 ] && [ "$seen_blanket_covering_cip" -eq 0 ]; } || [ "$cip_denied" -eq 0 ]; then
           return 1
         fi
         break
@@ -2872,37 +2885,56 @@ ufw_has_scoped_allow() {
       NARROW_DENY)
         if [ "$cip_same_fam" -eq 1 ] && [ "$cip_covered" -eq 0 ] && [ "$ev_has_sp" != "1" ]; then
           _m_ok=1
-          ufw_src_matches_ip "$cip" "${ev_src:-any}" || _m_ok=0
+          ufw_src_matches_ip "$cip" "${ev_src:-any}" deny || _m_ok=0
           if [ "$_m_ok" -eq 1 ] && [ -n "$ev_iface" ]; then
             { [ -n "$route_dev" ] && [ "$ev_iface" = "$route_dev" ]; } || _m_ok=0
           fi
           if [ "$_m_ok" -eq 1 ] && [ -n "$ev_dst" ]; then
-            { [ -n "$local_ip" ] && ufw_src_matches_ip "$local_ip" "$ev_dst"; } || _m_ok=0
+            { [ -n "$local_ip" ] && ufw_src_matches_ip "$local_ip" "$ev_dst" deny; } || _m_ok=0
           fi
           [ "$_m_ok" -eq 1 ] && cip_denied=1
         fi
         ;;
       SCOPED_ALLOW)
-        seen_scoped=1
+        seen_explicit_scoped=1
         if [ "$cip_same_fam" -eq 1 ] && [ "$cip_denied" -eq 0 ] && [ "$ev_has_sp" != "1" ]; then
           _m_ok=1
-          ufw_src_matches_ip "$cip" "${ev_src:-any}" || _m_ok=0
+          ufw_src_matches_ip "$cip" "${ev_src:-any}" allow || _m_ok=0
           if [ "$_m_ok" -eq 1 ] && [ -n "$ev_iface" ]; then
             { [ -n "$route_dev" ] && [ "$ev_iface" = "$route_dev" ]; } || _m_ok=0
           fi
           if [ "$_m_ok" -eq 1 ] && [ -n "$ev_dst" ]; then
-            { [ -n "$local_ip" ] && ufw_src_matches_ip "$local_ip" "$ev_dst"; } || _m_ok=0
+            { [ -n "$local_ip" ] && ufw_src_matches_ip "$local_ip" "$ev_dst" allow; } || _m_ok=0
           fi
           [ "$_m_ok" -eq 1 ] && cip_covered=1
         fi
         ;;
+      BLANKET_ALLOW)
+        if [ "$cip_same_fam" -eq 1 ] && [ "$cip_denied" -eq 0 ] && [ "$ev_has_sp" != "1" ]; then
+          _m_ok=1
+          ufw_src_matches_ip "$cip" "${ev_src:-any}" allow || _m_ok=0
+          if [ "$_m_ok" -eq 1 ] && [ -n "$ev_iface" ]; then
+            { [ -n "$route_dev" ] && [ "$ev_iface" = "$route_dev" ]; } || _m_ok=0
+          fi
+          if [ "$_m_ok" -eq 1 ] && [ -n "$ev_dst" ]; then
+            { [ -n "$local_ip" ] && ufw_src_matches_ip "$local_ip" "$ev_dst" allow; } || _m_ok=0
+          fi
+          if [ "$_m_ok" -eq 1 ]; then
+            cip_covered=1
+            seen_blanket_covering_cip=1
+          fi
+        fi
+        ;;
     esac
   done <<< "$events"
-  [ "$seen_scoped" -eq 1 ] || return 1
-  if [ "$cip_same_fam" -eq 1 ] && [ "$cip_covered" -eq 0 ]; then
-    return 2
+  if [ "$seen_explicit_scoped" -eq 1 ]; then
+    if [ "$cip_same_fam" -eq 1 ] && [ "$cip_covered" -eq 0 ]; then
+      return 2
+    fi
+    return 0
   fi
-  return 0
+  [ "$seen_blanket_covering_cip" -eq 1 ] && return 0
+  return 1
 }
 
 _ufw_first_blocking_num() {
@@ -2925,9 +2957,10 @@ _ufw_first_blocking_num() {
     }
     function is_ip_cidr(s) {
       s = tolower(trim(s))
+      sub(/\/tcp$/, "", s)
       if (s == "0.0.0.0/0" || s == "::/0" || s == "anywhere" || s == "any") return 0
       if (s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) return 1
-      if (s ~ /:/ && !is_port_spec(s)) return 1
+      if (s ~ /:/ && !is_port_spec(s) && s !~ /\/(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 1
       return 0
     }
     function port_matches_spec(to_s, tp,    tl, n, dt, spec, k, parts, rng) {
@@ -2997,6 +3030,17 @@ _ufw_first_blocking_num() {
       sub(/[[:space:]].*$/, "", act)
       to_has_iface = (to_part ~ /[[:space:]]+on[[:space:]]+/) ? 1 : 0
       from_has_iface = (from_part ~ /[[:space:]]+on[[:space:]]+/) ? 1 : 0
+      riface = ""
+      if (to_has_iface && match(to_part, /[[:space:]]+on[[:space:]]+[^[:space:]]+/)) {
+        _if_s = substr(to_part, RSTART, RLENGTH)
+        sub(/^[[:space:]]+on[[:space:]]+/, "", _if_s); gsub(/\(v6\)/, "", _if_s); riface = _if_s
+      }
+      if (from_has_iface && match(from_part, /[[:space:]]+on[[:space:]]+[^[:space:]]+/)) {
+        _if_s = substr(from_part, RSTART, RLENGTH)
+        sub(/^[[:space:]]+on[[:space:]]+/, "", _if_s); gsub(/\(v6\)/, "", _if_s)
+        if (riface == "") riface = _if_s
+        else if (riface != _if_s) riface = "__MULTI__"
+      }
       gsub(/\(v6\)/, "", to_part)
       sub(/[[:space:]]+on[[:space:]]+[^[:space:]]+/, "", to_part)
       to_part = trim(to_part)
@@ -3021,7 +3065,9 @@ _ufw_first_blocking_num() {
         from_has_src_port_or_app = 1
       }
       n_to = split(to_part, to_dt, /[[:space:]]+/)
-      to_has_dst_ip = (n_to >= 1 && is_ip_cidr(to_dt[1])) ? 1 : 0
+      to_dst_tok = (n_to >= 1 ? to_dt[1] : "")
+      sub(/\/[Tt][Cc][Pp]$/, "", to_dst_tok)
+      to_has_dst_ip = (n_to >= 1 && is_ip_cidr(to_dst_tok)) ? 1 : 0
       ps_orig = to_part
       if (to_has_dst_ip) {
         if (n_to >= 2) {
@@ -3043,8 +3089,8 @@ _ufw_first_blocking_num() {
           if (is_unrestricted_allow_to(to_part, p)) print rnum "|ALLOW|any"
           else if (is_unknown_app) print rnum "|ALLOW_APP|any|" ps_orig
         } else if (matched) {
-          if (has_explicit_port) print rnum "|ALLOW_SCOPED|" (from_is_any ? "any" : from_tok)
-          else print rnum "|ALLOW_BLANKET_SCOPED|" (from_is_any ? "any" : from_tok)
+          if (has_explicit_port || riface != "lo") print rnum "|ALLOW_SCOPED|" (from_is_any ? "any" : from_tok)
+          else print rnum "|ALLOW_BLANKET_LO|" (from_is_any ? "any" : from_tok)
         } else if (is_unknown_app) {
           print rnum "|ALLOW_SCOPED_APP|" (from_is_any ? "any" : from_tok) "|" ps_orig
         }
@@ -3053,8 +3099,8 @@ _ufw_first_blocking_num() {
           if (is_unrestricted_allow_to(to_part, p)) print rnum "|LIMIT_ANY|any"
           else if (is_unknown_app) print rnum "|LIMIT_ANY_APP|any|" ps_orig
         } else if (matched) {
-          if (has_explicit_port) print rnum "|LIMIT_RESTRICTED|" (from_is_any ? "any" : from_tok)
-          else print rnum "|ALLOW_BLANKET_SCOPED|" (from_is_any ? "any" : from_tok)
+          if (has_explicit_port || riface != "lo") print rnum "|LIMIT_RESTRICTED|" (from_is_any ? "any" : from_tok)
+          else print rnum "|ALLOW_BLANKET_LO|" (from_is_any ? "any" : from_tok)
         } else if (is_unknown_app) {
           print rnum "|LIMIT_SCOPED_APP|" (from_is_any ? "any" : from_tok) "|" ps_orig
         }
@@ -3124,7 +3170,7 @@ _ufw_first_blocking_num() {
       else
         unsafe_after_blk=1
       fi
-    elif [ "$ract" = "ALLOW_BLANKET_SCOPED" ]; then
+    elif [ "$ract" = "ALLOW_BLANKET_LO" ]; then
       if [ -n "$blk_num" ]; then
         unsafe_after_blk=1
       fi
@@ -3528,11 +3574,15 @@ for idx, (tmp, comment_txt) in enumerate(target_rules, 1):
         continue
     action = re.sub(r"_log(-all)?$", "", action_raw)
     has_iface = False
+    iface_name = ""
     if len(tmp) in (7, 9):
         d = tmp[-1].lower()
         if d.startswith("out") or d.startswith("fwd"):
             continue
-        has_iface = ("_" in d)
+        if "_" in d:
+            has_iface = True
+            iface_name = d.split("_", 1)[1]
+    is_lo_only = (iface_name == "lo")
     proto = tmp[1].lower()
     if proto not in ("any", "tcp"):
         continue
@@ -3552,7 +3602,7 @@ for idx, (tmp, comment_txt) in enumerate(target_rules, 1):
             break
         elif port_matches(dport, port):
             if blk_idx is None:
-                if has_explicit_port and seen_scoped_allow is None:
+                if (has_explicit_port or not is_lo_only) and seen_scoped_allow is None:
                     seen_scoped_allow = offset + idx
             else:
                 unsafe_after_blk = True
@@ -3563,7 +3613,7 @@ for idx, (tmp, comment_txt) in enumerate(target_rules, 1):
             unsafe_after_blk = True
         elif port_matches(dport, port):
             if blk_idx is None:
-                if has_explicit_port and seen_scoped_allow is None:
+                if (has_explicit_port or not is_lo_only) and seen_scoped_allow is None:
                     seen_scoped_allow = offset + idx
             else:
                 unsafe_after_blk = True
