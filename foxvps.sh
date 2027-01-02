@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.25 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.26 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.25"
+VERSION="2.5.26"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -1979,11 +1979,19 @@ cleanup_snapshot_if_idle() {
   fi
 }
 
+_is_local_script_file() {
+  local src="${1:-}"
+  [ -n "$src" ] && [ -f "$src" ] && [ -r "$src" ] || return 1
+  [[ "$src" != /dev/fd/* ]] && [[ "$src" != /proc/self/fd/* ]] && [[ "$src" != /proc/*/fd/* ]] && [[ "$src" != /dev/stdin ]] || return 1
+  head -n 1 "$src" 2>/dev/null | grep -q '^#!/' || return 1
+  grep -qx "VERSION=\"${VERSION}\"" "$src" 2>/dev/null || return 1
+}
+
 self_install_quiet() {
   [ "$(id -u)" -eq 0 ] || return 0
-  local src="${BASH_SOURCE[0]:-$0}" tmp="" bin_dir
+  local src="${BASH_SOURCE[0]:-}" tmp="" bin_dir
   bin_dir="$(dirname "$INSTALL_BIN")"
-  if [ -f "$src" ] && [ -r "$src" ] && [[ "$src" != /dev/fd/* ]] && [[ "$src" != /proc/self/fd/* ]]; then
+  if _is_local_script_file "$src"; then
     if [ -f "$INSTALL_BIN" ] && { [ "$src" -ef "$INSTALL_BIN" ] || cmp -s "$src" "$INSTALL_BIN" 2>/dev/null; }; then
       return 0
     fi
@@ -2532,12 +2540,13 @@ sys.exit(0 if hit else 1)
 }
 
 _ufw_app_covers_port() {
-  local app_name="$1" port="$2" info_out=""
-  [ -n "$app_name" ] || return 0
-  command -v ufw >/dev/null 2>&1 || return 0
-  info_out="$(LC_ALL=C ufw app info "$app_name" 2>/dev/null)" || return 0
-  [ -n "$info_out" ] || return 0
-  LC_ALL=C awk -v tp="$port" '
+  local app_name="$1" port="$2" fail_mode="${3:-assume_yes}" fail_rc=0 info_out=""
+  [ "$fail_mode" = "assume_no" ] && fail_rc=1
+  [ -n "$app_name" ] || return "$fail_rc"
+  command -v ufw >/dev/null 2>&1 || return "$fail_rc"
+  info_out="$(LC_ALL=C ufw app info "$app_name" 2>/dev/null)" || return "$fail_rc"
+  [ -n "$info_out" ] || return "$fail_rc"
+  LC_ALL=C awk -v tp="$port" -v fail_rc="$fail_rc" '
     function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
     function parse_spec(s,    n, segs, i, seg, m, parts, j, tok, rng) {
       gsub(/\|/, " ", s)
@@ -2558,7 +2567,7 @@ _ufw_app_covers_port() {
             split(tok, rng, ":")
             if ((rng[1] + 0) <= (tp + 0) && (tp + 0) <= (rng[2] + 0)) hit = 1
           } else {
-            hit = 1
+            if (fail_rc == 0) hit = 1
           }
         }
       }
@@ -2582,8 +2591,39 @@ _ufw_app_covers_port() {
         in_ports = 0
       }
     }
-    END { if (port_cnt == 0) exit 0; exit !hit }
+    END { if (port_cnt == 0) exit fail_rc; exit !hit }
   ' <<< "$info_out"
+}
+
+_ufw_find_on_apps() {
+  local raw="$1" cand found=""
+  command -v ufw >/dev/null 2>&1 || return 0
+  printf '%s\n' "$raw" | grep -q '[[:space:]]on[[:space:]]' || return 0
+  while IFS= read -r cand; do
+    [ -n "$cand" ] || continue
+    if LC_ALL=C ufw app info "$cand" >/dev/null 2>&1; then
+      found+="${cand}"$'\n'
+    fi
+  done < <(printf '%s\n' "$raw" | LC_ALL=C awk '
+    function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+    {
+      s = $0
+      sub(/^\[[[:space:]]*[0-9]+\]/, "", s)
+      sub(/[[:space:]]*#.*$/, "", s)
+      s = trim(s)
+      if (!match(s, /[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+/)) next
+      tp = substr(s, 1, RSTART - 1)
+      gsub(/\(v6\)/, "", tp)
+      tp = trim(tp)
+      if (tp !~ /[[:space:]]+on[[:space:]]+[^[:space:]]+$/) next
+      if (!seen[tp]++) print tp
+      if (match(tp, /[[:space:]]+/)) {
+        rest = trim(substr(tp, RSTART + RLENGTH))
+        if (rest ~ /[[:space:]]+on[[:space:]]+[^[:space:]]+$/ && !seen[rest]++) print rest
+      }
+    }
+  ')
+  printf '%s' "$found"
 }
 
 ufw_has_scoped_allow() {
@@ -2603,7 +2643,15 @@ ufw_has_scoped_allow() {
     route_dev="$(LC_ALL=C ip -o route get "$cip" 2>/dev/null | awk '{for (i=1; i<NF; i++) if ($i=="dev") {print $(i+1); exit}}' || true)"
   fi
   if ufw_is_active; then
-    events="$(LC_ALL=C ufw status numbered 2>/dev/null | LC_ALL=C awk -v p="$port" -v fam="$family" '
+    local raw_status="" on_apps=""
+    raw_status="$(LC_ALL=C ufw status numbered 2>/dev/null || true)"
+    on_apps="$(_ufw_find_on_apps "$raw_status")"
+    events="$(printf '%s\n' "$raw_status" | LC_ALL=C UFW_ON_APPS="$on_apps" awk -v p="$port" -v fam="$family" '
+      BEGIN {
+        known_on_app[""] = 0
+        n_oa = split(ENVIRON["UFW_ON_APPS"], oa_arr, "\n")
+        for (k = 1; k <= n_oa; k++) if (oa_arr[k] != "") known_on_app[oa_arr[k]] = 1
+      }
       function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
       function is_port_spec(s,    n, arr, k) {
         sub(/\/tcp$/, "", s)
@@ -2699,6 +2747,17 @@ ufw_has_scoped_allow() {
         if (is_ip_cidr(tl)) return 0
         return port_matches_spec(tl, tp)
       }
+      function is_known_on_app(tp,    sp, first, rest) {
+        if (tp != "" && (tp in known_on_app) && known_on_app[tp] == 1) return 1
+        sp = match(tp, /[[:space:]]+/)
+        if (sp > 0) {
+          first = substr(tp, 1, RSTART - 1)
+          sub(/\/[Tt][Cc][Pp]$/, "", first)
+          rest = trim(substr(tp, RSTART + RLENGTH))
+          if (is_ip_cidr(first) && rest != "" && (rest in known_on_app) && known_on_app[rest] == 1) return 1
+        }
+        return 0
+      }
       {
         if (!match($0, /^\[[[:space:]]*[0-9]+\]/)) next
         line = substr($0, RLENGTH + 1)
@@ -2713,21 +2772,24 @@ ufw_has_scoped_allow() {
         from_part = substr(line, RSTART + RLENGTH)
         if (act_str ~ /(OUT|FWD)$/) next
         act = act_str; sub(/[[:space:]].*$/, "", act)
-        to_has_iface = (to_part ~ /[[:space:]]+on[[:space:]]+/) ? 1 : 0
-        from_has_iface = (from_part ~ /[[:space:]]+on[[:space:]]+/) ? 1 : 0
-        riface = ""
-        if (to_has_iface && match(to_part, /[[:space:]]+on[[:space:]]+[^[:space:]]+/)) {
+        gsub(/\(v6\)/, "", to_part); to_part = trim(to_part)
+        gsub(/\(v6\)/, "", from_part); gsub(/\((log|log-all)\)/, "", from_part); from_part = trim(from_part)
+        to_has_iface = 0; from_has_iface = 0; riface = ""
+        if (!is_known_on_app(to_part) && match(to_part, /[[:space:]]+on[[:space:]]+[^[:space:]]+$/)) {
+          to_has_iface = 1
           _if_s = substr(to_part, RSTART, RLENGTH)
-          sub(/^[[:space:]]+on[[:space:]]+/, "", _if_s); gsub(/\(v6\)/, "", _if_s); riface = _if_s
+          sub(/^[[:space:]]+on[[:space:]]+/, "", _if_s)
+          riface = _if_s
+          to_part = trim(substr(to_part, 1, RSTART - 1))
         }
-        if (from_has_iface && match(from_part, /[[:space:]]+on[[:space:]]+[^[:space:]]+/)) {
+        if (match(from_part, /[[:space:]]+on[[:space:]]+[^[:space:]]+$/)) {
+          from_has_iface = 1
           _if_s = substr(from_part, RSTART, RLENGTH)
-          sub(/^[[:space:]]+on[[:space:]]+/, "", _if_s); gsub(/\(v6\)/, "", _if_s)
+          sub(/^[[:space:]]+on[[:space:]]+/, "", _if_s)
           if (riface == "") riface = _if_s
           else if (riface != _if_s) riface = "__MULTI__"
+          from_part = trim(substr(from_part, 1, RSTART - 1))
         }
-        gsub(/\(v6\)/, "", to_part); sub(/[[:space:]]+on[[:space:]]+[^[:space:]]+/, "", to_part); to_part = trim(to_part)
-        gsub(/\(v6\)/, "", from_part); sub(/[[:space:]]+on[[:space:]]+[^[:space:]]+/, "", from_part); gsub(/\((log|log-all)\)/, "", from_part); from_part = trim(from_part)
         from_full_l = tolower(from_part)
         if (from_full_l ~ /\/(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) next
         from_is_any_unrestricted = (from_full_l == "anywhere" || from_full_l == "anywhere/tcp" || from_full_l == "0.0.0.0/0" || from_full_l == "::/0")
@@ -2925,7 +2987,11 @@ ufw_has_scoped_allow() {
   local seen_explicit_scoped=0 seen_blanket_covering_cip=0 cip_covered=0 cip_denied=0 _m_ok=0
   while IFS='|' read -r ev_kind ev_src ev_iface ev_dst ev_has_sp ev_app; do
     case "$ev_kind" in
-      BROAD_DENY_APP|NARROW_DENY_APP|UNRESTRICTED_ALLOW_APP|SCOPED_ALLOW_APP)
+      UNRESTRICTED_ALLOW_APP)
+        _ufw_app_covers_port "$ev_app" "$port" assume_no || continue
+        ev_kind="UNRESTRICTED_ALLOW"
+        ;;
+      BROAD_DENY_APP|NARROW_DENY_APP|SCOPED_ALLOW_APP)
         _ufw_app_covers_port "$ev_app" "$port" || continue
         ev_kind="${ev_kind%_APP}"
         ;;
@@ -3001,9 +3067,16 @@ ufw_has_scoped_allow() {
 }
 
 _ufw_first_blocking_num() {
-  local port="$1" family="${2:-v4}" match_any_src="${3:-0}" cip="" events="" rnum ract rsrc
+  local port="$1" family="${2:-v4}" match_any_src="${3:-0}" cip="" events="" raw_status="" on_apps="" rnum ract rsrc
   cip="$(detect_ssh_client_ip)"
-  events="$(LC_ALL=C ufw status numbered 2>/dev/null | LC_ALL=C awk -v p="$port" -v fam="$family" '
+  raw_status="$(LC_ALL=C ufw status numbered 2>/dev/null || true)"
+  on_apps="$(_ufw_find_on_apps "$raw_status")"
+  events="$(printf '%s\n' "$raw_status" | LC_ALL=C UFW_ON_APPS="$on_apps" awk -v p="$port" -v fam="$family" '
+    BEGIN {
+      known_on_app[""] = 0
+      n_oa = split(ENVIRON["UFW_ON_APPS"], oa_arr, "\n")
+      for (k = 1; k <= n_oa; k++) if (oa_arr[k] != "") known_on_app[oa_arr[k]] = 1
+    }
     function trim(s) {
       sub(/^[[:space:]]+/, "", s)
       sub(/[[:space:]]+$/, "", s)
@@ -3110,6 +3183,17 @@ _ufw_first_blocking_num() {
       if (s ~ /:/ && s != "::/0" && (s !~ /\// || s ~ /\/128$/)) return 1
       return 0
     }
+    function is_known_on_app(tp,    sp, first, rest) {
+      if (tp != "" && (tp in known_on_app) && known_on_app[tp] == 1) return 1
+      sp = match(tp, /[[:space:]]+/)
+      if (sp > 0) {
+        first = substr(tp, 1, RSTART - 1)
+        sub(/\/[Tt][Cc][Pp]$/, "", first)
+        rest = trim(substr(tp, RSTART + RLENGTH))
+        if (is_ip_cidr(first) && rest != "" && (rest in known_on_app) && known_on_app[rest] == 1) return 1
+      }
+      return 0
+    }
     {
       if (!match($0, /^\[[[:space:]]*[0-9]+\]/)) next
       rnum = substr($0, 2, RLENGTH - 2)
@@ -3133,26 +3217,27 @@ _ufw_first_blocking_num() {
       if (act_str ~ /(OUT|FWD)$/) next
       act = act_str
       sub(/[[:space:]].*$/, "", act)
-      to_has_iface = (to_part ~ /[[:space:]]+on[[:space:]]+/) ? 1 : 0
-      from_has_iface = (from_part ~ /[[:space:]]+on[[:space:]]+/) ? 1 : 0
-      riface = ""
-      if (to_has_iface && match(to_part, /[[:space:]]+on[[:space:]]+[^[:space:]]+/)) {
-        _if_s = substr(to_part, RSTART, RLENGTH)
-        sub(/^[[:space:]]+on[[:space:]]+/, "", _if_s); gsub(/\(v6\)/, "", _if_s); riface = _if_s
-      }
-      if (from_has_iface && match(from_part, /[[:space:]]+on[[:space:]]+[^[:space:]]+/)) {
-        _if_s = substr(from_part, RSTART, RLENGTH)
-        sub(/^[[:space:]]+on[[:space:]]+/, "", _if_s); gsub(/\(v6\)/, "", _if_s)
-        if (riface == "") riface = _if_s
-        else if (riface != _if_s) riface = "__MULTI__"
-      }
       gsub(/\(v6\)/, "", to_part)
-      sub(/[[:space:]]+on[[:space:]]+[^[:space:]]+/, "", to_part)
       to_part = trim(to_part)
       gsub(/\(v6\)/, "", from_part)
-      sub(/[[:space:]]+on[[:space:]]+[^[:space:]]+/, "", from_part)
       gsub(/\((log|log-all)\)/, "", from_part)
       from_part = trim(from_part)
+      to_has_iface = 0; from_has_iface = 0; riface = ""
+      if (!is_known_on_app(to_part) && match(to_part, /[[:space:]]+on[[:space:]]+[^[:space:]]+$/)) {
+        to_has_iface = 1
+        _if_s = substr(to_part, RSTART, RLENGTH)
+        sub(/^[[:space:]]+on[[:space:]]+/, "", _if_s)
+        riface = _if_s
+        to_part = trim(substr(to_part, 1, RSTART - 1))
+      }
+      if (match(from_part, /[[:space:]]+on[[:space:]]+[^[:space:]]+$/)) {
+        from_has_iface = 1
+        _if_s = substr(from_part, RSTART, RLENGTH)
+        sub(/^[[:space:]]+on[[:space:]]+/, "", _if_s)
+        if (riface == "") riface = _if_s
+        else if (riface != _if_s) riface = "__MULTI__"
+        from_part = trim(substr(from_part, 1, RSTART - 1))
+      }
       from_full_l = tolower(from_part)
       if (from_full_l ~ /\/(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) next
       from_is_any_unrestricted = (from_full_l == "anywhere" || from_full_l == "anywhere/tcp" || from_full_l == "0.0.0.0/0" || from_full_l == "::/0")
@@ -3234,7 +3319,7 @@ _ufw_first_blocking_num() {
     rsrc="$rarg1"
     case "$ract" in
       ALLOW_APP)
-        _ufw_app_covers_port "$rarg2" "$port" || continue
+        _ufw_app_covers_port "$rarg2" "$port" assume_no || continue
         ract="ALLOW"
         ;;
       ALLOW_SCOPED_APP)
@@ -3242,7 +3327,7 @@ _ufw_first_blocking_num() {
         ract="ALLOW_SCOPED"
         ;;
       LIMIT_ANY_APP)
-        _ufw_app_covers_port "$rarg2" "$port" || continue
+        _ufw_app_covers_port "$rarg2" "$port" assume_no || continue
         ract="LIMIT_ANY"
         ;;
       LIMIT_SCOPED_APP)
@@ -3617,20 +3702,27 @@ def port_matches(spec, tp):
     sp = spec.lower().strip()
     if sp in ("", "any", "anywhere"):
         return True
-    sp = re.sub(r"/tcp$", "", sp)
-    if sp in ("", "any", "anywhere"):
-        return True
-    if tp == 22 and sp in ("ssh", "openssh"):
-        return True
-    for part in sp.split(","):
-        if part.isdigit() and int(part) == tp:
+    for seg in sp.split("|"):
+        seg = seg.strip()
+        if not seg:
+            continue
+        if re.search(r"(^|/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$", seg):
+            continue
+        seg = re.sub(r"/tcp$", "", seg)
+        if seg in ("", "any", "anywhere"):
             return True
-        if tp == 22 and part in ("ssh", "openssh"):
+        if tp == 22 and seg in ("ssh", "openssh"):
             return True
-        if ":" in part:
-            a, b = part.split(":", 1)
-            if a.isdigit() and b.isdigit() and int(a) <= tp <= int(b):
+        for part in seg.split(","):
+            part = part.strip()
+            if part.isdigit() and int(part) == tp:
                 return True
+            if tp == 22 and part in ("ssh", "openssh"):
+                return True
+            if ":" in part:
+                a, b = part.split(":", 1)
+                if a.isdigit() and b.isdigit() and int(a) <= tp <= int(b):
+                    return True
     return False
 
 def src_matches(client_ip, rsrc):
@@ -4457,27 +4549,77 @@ restore_ssh_port_files() {
 }
 
 ufw_has_anywhere_allow() {
-  local port="$1" family="${2:-v4}" exact_tcp="${3:-0}"
+  local port="$1" family="${2:-v4}" exact_tcp="${3:-0}" matches="" kind val raw_status="" on_apps=""
   if ! ufw_is_active; then
-    LC_ALL=C ufw show added 2>/dev/null | LC_ALL=C awk -v p="$port" -v fam="$family" -v exact="$exact_tcp" '
+    matches="$(LC_ALL=C ufw show added 2>/dev/null | LC_ALL=C awk -v p="$port" -v fam="$family" -v exact="$exact_tcp" '
+      function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
       function is_v4_addr(s) { return (s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) }
       function is_v6_addr(s) { return (s ~ /:/ && s !~ /^[0-9]+:[0-9]+(\/(tcp|udp))?$/) }
+      function is_port_spec(s,    n, arr, k) {
+        sub(/\/tcp$/, "", s)
+        if (s == "") return 0
+        n = split(s, arr, ",")
+        for (k = 1; k <= n; k++) if (arr[k] !~ /^[0-9]+(:[0-9]+)?$/) return 0
+        return 1
+      }
+      function port_matches_spec(to_s, tp,    tl, n, k, parts, rng) {
+        tl = tolower(trim(to_s))
+        if (tl == "" || tl == "anywhere" || tl == "any") return 1
+        if (tl ~ /[[:space:]]/) return 0
+        if (tl ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 0
+        sub(/\/tcp$/, "", tl)
+        if (tl == "" || tl == "anywhere" || tl == "any") return 1
+        if (tp == 22 && (tl == "ssh" || tl == "openssh")) return 1
+        n = split(tl, parts, ",")
+        for (k = 1; k <= n; k++) {
+          if (parts[k] ~ /^[0-9]+$/ && (parts[k] + 0) == (tp + 0)) return 1
+          if (tp == 22 && parts[k] == "ssh") return 1
+          if (parts[k] ~ /^[0-9]+:[0-9]+$/) {
+            split(parts[k], rng, ":")
+            if ((rng[1] + 0) <= (tp + 0) && (tp + 0) <= (rng[2] + 0)) return 1
+          }
+        }
+        return 0
+      }
+      function tokenize(s, arr,    nt, len, pos, ch, q, tok) {
+        nt = 0; len = length(s); pos = 1
+        while (pos <= len) {
+          while (pos <= len && substr(s, pos, 1) ~ /[[:space:]]/) pos++
+          if (pos > len) break
+          tok = ""; q = ""
+          while (pos <= len) {
+            ch = substr(s, pos, 1)
+            if (q != "") {
+              if (ch == q) { q = ""; pos++; continue }
+              tok = tok ch; pos++
+            } else if (ch == "'"'"'" || ch == "\"") {
+              q = ch; pos++
+            } else if (ch ~ /[[:space:]]/) {
+              break
+            } else {
+              tok = tok ch; pos++
+            }
+          }
+          nt++; arr[nt] = tok
+        }
+        return nt
+      }
       {
-        line = tolower($0)
-        sub(/[[:space:]]+comment[[:space:]]+.*$/, "", line)
-        sub(/[[:space:]]*#.*$/, "", line)
-        sub(/^[[:space:]]+/, "", line)
-        sub(/[[:space:]]+$/, "", line)
-        if (line !~ /^ufw[[:space:]]+(allow|limit)[[:space:]]+/) next
-        n = split(line, t, /[[:space:]]+/)
+        orig = $0
+        sub(/[[:space:]]*#.*$/, "", orig)
+        orig = trim(orig)
+        if (tolower(orig) !~ /^ufw[[:space:]]+(allow|limit)[[:space:]]+/) next
+        n = tokenize(orig, ot)
+        for (k = 1; k <= n; k++) t[k] = tolower(ot[k])
         act = t[2]
         if (exact == 1 && act != "allow") next
-        src = ""; dst = ""; proto = ""; port_spec = ""; app_name = ""
+        src = ""; dst = ""; proto = ""; port_spec = ""; app_name = ""; app_orig = ""
         src_port_spec = ""; src_app = ""; sec = ""
-        has_iface = 0; skip_rule = 0; port_tok_cnt = 0; free_tok = ""
+        has_iface = 0; skip_rule = 0; port_tok_cnt = 0; free_tok = ""; free_orig = ""
         i = 3
         while (i <= n) {
           w = t[i]
+          if (w == "comment") { i += 2; continue }
           if (w == "out" || w == "route") { skip_rule = 1; break }
           if (w == "in" || w == "log" || w == "log-all") { i++; continue }
           if (w == "on") { has_iface = 1; i += 2; continue }
@@ -4491,10 +4633,11 @@ ufw_has_anywhere_allow() {
           }
           if (w == "app") {
             if (sec == "from") src_app = (i + 1 <= n ? t[i + 1] : "")
-            else { app_name = (i + 1 <= n ? t[i + 1] : ""); port_tok_cnt++ }
+            else { app_name = (i + 1 <= n ? t[i + 1] : ""); app_orig = (i + 1 <= n ? ot[i + 1] : ""); port_tok_cnt++ }
             i += 2; continue
           }
           free_tok = (free_tok == "" ? w : free_tok " " w)
+          free_orig = (free_orig == "" ? ot[i] : free_orig " " ot[i])
           port_tok_cnt++
           i++
         }
@@ -4510,62 +4653,186 @@ ufw_has_anywhere_allow() {
         if (fam == "v6" && src != "" && src != "any" && src != "anywhere" && src != "::/0") next
         if (fam == "v4" && dst != "" && dst != "any" && dst != "anywhere" && dst != "0.0.0.0/0") next
         if (fam == "v6" && dst != "" && dst != "any" && dst != "anywhere" && dst != "::/0") next
-        target = ""
-        if (port_spec != "") {
-          target = (proto == "tcp" ? port_spec "/tcp" : port_spec)
-        } else if (app_name != "") {
-          gsub(/['\''"]/, "", app_name)
-          target = app_name
-        } else if (port_tok_cnt > 0) {
-          target = free_tok
-          gsub(/['\''"]/, "", target)
-        }
         if (exact == 1) {
-          if (target == (p "/tcp")) found = 1
+          target = ""
+          if (port_spec != "") target = (proto == "tcp" ? port_spec "/tcp" : port_spec)
+          else if (app_name != "") target = app_name
+          else if (port_tok_cnt > 0) target = free_tok
+          if (target == (p "/tcp")) print "MATCH"
         } else {
-          if (target == (p "/tcp") || target == p || (p == 22 && (target == "ssh" || target == "ssh/tcp" || target == "openssh" || target == "openssh/tcp"))) found = 1
+          if (port_spec != "") {
+            if (port_matches_spec(port_spec, p)) print "MATCH"
+          } else if (app_name != "") {
+            if (p == 22 && (app_name == "openssh" || app_name == "ssh")) print "MATCH"
+            else print "APP|" app_orig
+          } else if (port_tok_cnt == 0) {
+            print "MATCH"
+          } else if (port_matches_spec(free_orig, p)) {
+            print "MATCH"
+          } else if (free_tok !~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/ && !is_port_spec(free_tok)) {
+            print "APP|" free_orig
+          }
         }
       }
-      END { exit !found }
-    '
-    return $?
+    ')"
+  else
+    raw_status="$(LC_ALL=C ufw status 2>/dev/null || true)"
+    on_apps="$(_ufw_find_on_apps "$raw_status")"
+    matches="$(printf '%s\n' "$raw_status" | LC_ALL=C UFW_ON_APPS="$on_apps" awk -v p="$port" -v fam="$family" -v exact="$exact_tcp" '
+      BEGIN {
+        known_on_app[""] = 0
+        n_oa = split(ENVIRON["UFW_ON_APPS"], oa_arr, "\n")
+        for (k = 1; k <= n_oa; k++) if (oa_arr[k] != "") known_on_app[oa_arr[k]] = 1
+      }
+      function trim(s) {
+        sub(/^[[:space:]]+/, "", s)
+        sub(/[[:space:]]+$/, "", s)
+        return s
+      }
+      function is_port_spec(s,    n, arr, k) {
+        sub(/\/tcp$/, "", s)
+        if (s == "") return 0
+        n = split(s, arr, ",")
+        for (k = 1; k <= n; k++) if (arr[k] !~ /^[0-9]+(:[0-9]+)?$/) return 0
+        return 1
+      }
+      function is_ipv4(a,    n, oct, k) {
+        n = split(a, oct, ".")
+        if (n != 4) return 0
+        for (k = 1; k <= 4; k++) {
+          if (oct[k] !~ /^[0-9]+$/ || length(oct[k]) > 3) return 0
+          if ((oct[k] + 0) > 255) return 0
+        }
+        return 1
+      }
+      function is_ipv6(a,    dc, parts, lgroups, rgroups, nl, nr, k, has_v4, g) {
+        if (a == "" || index(a, ":::") > 0) return 0
+        if (a ~ /^:[^:]/ || a ~ /[^:]:$/) return 0
+        dc = index(a, "::")
+        if (dc > 0) {
+          if (index(substr(a, dc + 2), "::") > 0) return 0
+          parts[1] = substr(a, 1, dc - 1)
+          parts[2] = substr(a, dc + 2)
+          nl = (parts[1] == "") ? 0 : split(parts[1], lgroups, ":")
+          nr = (parts[2] == "") ? 0 : split(parts[2], rgroups, ":")
+        } else {
+          nl = split(a, lgroups, ":")
+          nr = 0
+        }
+        has_v4 = 0
+        if (nr > 0 && index(rgroups[nr], ".") > 0) {
+          if (!is_ipv4(rgroups[nr])) return 0
+          has_v4 = 1; nr--
+        } else if (dc == 0 && nl > 0 && index(lgroups[nl], ".") > 0) {
+          if (!is_ipv4(lgroups[nl])) return 0
+          has_v4 = 1; nl--
+        }
+        for (k = 1; k <= nl; k++) {
+          g = lgroups[k]
+          if (g !~ /^[0-9a-f]+$/ || length(g) > 4) return 0
+        }
+        for (k = 1; k <= nr; k++) {
+          g = rgroups[k]
+          if (g !~ /^[0-9a-f]+$/ || length(g) > 4) return 0
+        }
+        if (dc > 0) return ((nl + nr + (has_v4 ? 2 : 0)) < 8)
+        return ((nl + (has_v4 ? 2 : 0)) == 8)
+      }
+      function is_ip_cidr(s,    sl, addr, pfx) {
+        s = tolower(trim(s))
+        sub(/\/tcp$/, "", s)
+        if (s == "0.0.0.0/0" || s == "::/0" || s == "anywhere" || s == "any") return 0
+        sl = index(s, "/")
+        if (sl > 0) {
+          addr = substr(s, 1, sl - 1)
+          pfx = substr(s, sl + 1)
+          if (pfx !~ /^[0-9]+$/ || length(pfx) > 3) return 0
+          if (is_ipv4(addr)) return ((pfx + 0) <= 32)
+          if (is_ipv6(addr)) return ((pfx + 0) <= 128)
+          return 0
+        }
+        if (is_ipv4(s)) return 1
+        if (is_ipv6(s)) return 1
+        return 0
+      }
+      function is_known_on_app(tp,    sp, first, rest) {
+        if (tp != "" && (tp in known_on_app) && known_on_app[tp] == 1) return 1
+        sp = match(tp, /[[:space:]]+/)
+        if (sp > 0) {
+          first = substr(tp, 1, RSTART - 1)
+          sub(/\/[Tt][Cc][Pp]$/, "", first)
+          rest = trim(substr(tp, RSTART + RLENGTH))
+          if (is_ip_cidr(first) && rest != "" && (rest in known_on_app) && known_on_app[rest] == 1) return 1
+        }
+        return 0
+      }
+      function port_matches_spec(to_s, tp,    tl, n, k, parts, rng) {
+        tl = tolower(trim(to_s))
+        if (tl == "" || tl == "anywhere" || tl == "any") return 1
+        if (tl ~ /[[:space:]]/) return 0
+        if (tl ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 0
+        sub(/\/tcp$/, "", tl)
+        if (tl == "" || tl == "anywhere" || tl == "any") return 1
+        if (tp == 22 && (tl == "ssh" || tl == "openssh")) return 1
+        n = split(tl, parts, ",")
+        for (k = 1; k <= n; k++) {
+          if (parts[k] ~ /^[0-9]+$/ && (parts[k] + 0) == (tp + 0)) return 1
+          if (tp == 22 && parts[k] == "ssh") return 1
+          if (parts[k] ~ /^[0-9]+:[0-9]+$/) {
+            split(parts[k], rng, ":")
+            if ((rng[1] + 0) <= (tp + 0) && (tp + 0) <= (rng[2] + 0)) return 1
+          }
+        }
+        return 0
+      }
+      /^--/ { in_rules = 1; next }
+      !in_rules { next }
+      {
+        line = $0
+        sub(/[[:space:]]*#.*$/, "", line)
+        if (trim(line) == "") next
+        rfam = (line ~ /\(v6\)/) ? "v6" : "v4"
+        if (rfam != fam) next
+        if (exact == 1) {
+          if (!match(line, /[[:space:]]+ALLOW([[:space:]]+(IN|OUT|FWD))?[[:space:]]+/)) next
+        } else {
+          if (!match(line, /[[:space:]]+(ALLOW|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+/)) next
+        }
+        to_part = substr(line, 1, RSTART - 1)
+        act_str = trim(substr(line, RSTART, RLENGTH))
+        from_part = substr(line, RSTART + RLENGTH)
+        if (act_str ~ /(OUT|FWD)$/) next
+        gsub(/\(v6\)/, "", to_part); to_part = trim(to_part); to_l = tolower(to_part)
+        gsub(/\(v6\)/, "", from_part); gsub(/\((log|log-all)\)/, "", from_part); from_part = trim(from_part); from_l = tolower(from_part)
+        if (from_part ~ /[[:space:]]+on[[:space:]]+[^[:space:]]+$/) next
+        if (to_part ~ /[[:space:]]+on[[:space:]]+[^[:space:]]+$/ && !is_known_on_app(to_part)) next
+        if (from_l ~ /\/(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) next
+        if (from_l == "anywhere/tcp") from_l = "anywhere"
+        if (fam == "v4" && from_l != "anywhere" && from_l != "0.0.0.0/0") next
+        if (fam == "v6" && from_l != "anywhere" && from_l != "::/0") next
+        if (exact == 1) {
+          if (to_l == (p "/tcp")) print "MATCH"
+        } else {
+          n_dt = split(to_part, dt_arr, /[[:space:]]+/)
+          dst_tok = (n_dt >= 1 ? dt_arr[1] : "")
+          sub(/\/[Tt][Cc][Pp]$/, "", dst_tok)
+          if (n_dt >= 1 && is_ip_cidr(dst_tok)) next
+          if (port_matches_spec(to_part, p)) print "MATCH"
+          else if (to_l !~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/ && !is_port_spec(to_l)) print "APP|" to_part
+        }
+      }
+    ')"
   fi
-  LC_ALL=C ufw status 2>/dev/null | LC_ALL=C awk -v p="$port" -v fam="$family" -v exact="$exact_tcp" '
-    function trim(s) {
-      sub(/^[[:space:]]+/, "", s)
-      sub(/[[:space:]]+$/, "", s)
-      return s
-    }
-    /^--/ { in_rules = 1; next }
-    !in_rules { next }
-    {
-      line = $0
-      sub(/[[:space:]]*#.*$/, "", line)
-      if (trim(line) == "") next
-      rfam = (line ~ /\(v6\)/) ? "v6" : "v4"
-      if (rfam != fam) next
-      if (exact == 1) {
-        if (!match(line, /[[:space:]]+ALLOW([[:space:]]+(IN|OUT|FWD))?[[:space:]]+/)) next
-      } else {
-        if (!match(line, /[[:space:]]+(ALLOW|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+/)) next
-      }
-      to_part = substr(line, 1, RSTART - 1)
-      act_str = trim(substr(line, RSTART, RLENGTH))
-      from_part = substr(line, RSTART + RLENGTH)
-      if (act_str ~ /(OUT|FWD)$/) next
-      if (to_part ~ /[[:space:]]+on[[:space:]]+/ || from_part ~ /[[:space:]]+on[[:space:]]+/) next
-      gsub(/\(v6\)/, "", to_part); to_l = tolower(trim(to_part))
-      gsub(/\(v6\)/, "", from_part); gsub(/\((log|log-all)\)/, "", from_part); from_l = tolower(trim(from_part))
-      if (from_l ~ /\/(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) next
-      if (from_l == "anywhere/tcp") from_l = "anywhere"
-      if (fam == "v4" && from_l != "anywhere" && from_l != "0.0.0.0/0") next
-      if (fam == "v6" && from_l != "anywhere" && from_l != "::/0") next
-      if (exact == 1 ? (to_l == (p "/tcp")) : (to_l == (p "/tcp") || to_l == p || (p == 22 && (to_l == "ssh" || to_l == "ssh/tcp" || to_l == "openssh" || to_l == "openssh/tcp")))) {
-        found = 1
-      }
-    }
-    END { exit !found }
-  '
+  [ -n "$matches" ] || return 1
+  while IFS='|' read -r kind val; do
+    [ -n "$kind" ] || continue
+    if [ "$kind" = "MATCH" ]; then
+      return 0
+    elif [ "$kind" = "APP" ] && [ "$exact_tcp" -eq 0 ]; then
+      _ufw_app_covers_port "$val" "$port" assume_no && return 0
+    fi
+  done <<< "$matches"
+  return 1
 }
 
 _ssh_socket_is_v6_only() {
@@ -4703,7 +4970,7 @@ cmd_ssh_port() {
   elif [ -n "${SSH_CONNECTION:-}" ] || [ -n "${SSH_CLIENT:-}" ]; then
     local conn_ip_nv4
     conn_ip_nv4="$(detect_ssh_client_ip)"
-    if [ -n "$conn_ip_nv4" ] && ! printf '%s' "$conn_ip_nv4" | grep -q ':'; then
+    if [ -n "$conn_ip_nv4" ] && ! is_loopback_ip "$conn_ip_nv4" && ! printf '%s' "$conn_ip_nv4" | grep -q ':'; then
       need_v4=1
     else
       check_v4_fallback=1
@@ -5124,12 +5391,12 @@ _user_can_read_file() {
   if command -v setpriv >/dev/null 2>&1; then
     uid="$(id -u "$u" 2>/dev/null || true)"
     gid="$(id -g "$u" 2>/dev/null || true)"
-    [ -n "$uid" ] && [ -n "$gid" ] && setpriv --reuid="$uid" --regid="$gid" --init-groups test -r "$f" 2>/dev/null && return 0
+    [ -n "$uid" ] && [ -n "$gid" ] && setpriv --reuid="$uid" --regid="$gid" --init-groups test -r "$f" 9>&- 2>/dev/null && return 0
     return 1
   elif command -v runuser >/dev/null 2>&1; then
-    runuser -u "$u" -- test -r "$f" 2>/dev/null
+    runuser -u "$u" -- test -r "$f" 9>&- 2>/dev/null
   elif command -v su >/dev/null 2>&1; then
-    su -s /bin/sh "$u" -c 'test -r "$1"' _ "$f" 2>/dev/null
+    su -s /bin/sh "$u" -c 'test -r "$1"' _ "$f" 9>&- 2>/dev/null
   else
     return 1
   fi
@@ -7374,7 +7641,7 @@ cmd_rollback() {
             if [ -n "${SSH_CONNECTION:-}" ] || [ -n "${SSH_CLIENT:-}" ]; then
               local rb_conn_ip
               rb_conn_ip="$(detect_ssh_client_ip)"
-              if [ -n "$rb_conn_ip" ] && ! printf '%s' "$rb_conn_ip" | grep -q ':'; then
+              if [ -n "$rb_conn_ip" ] && ! is_loopback_ip "$rb_conn_ip" && ! printf '%s' "$rb_conn_ip" | grep -q ':'; then
                 rb_need_v4=1
               else
                 rb_check_v4=1
@@ -7596,13 +7863,13 @@ cmd_install() {
       *) die "未知参数: $1（用法: foxvps install [--yes]）" ;;
     esac
   done
-  local src="${BASH_SOURCE[0]:-$0}" tmp="" bin_dir _install_tmp=""
+  local src="${BASH_SOURCE[0]:-}" tmp="" bin_dir _install_tmp=""
   bin_dir="$(dirname "$INSTALL_BIN")"
   mkdir -p "$bin_dir" || die "创建目录失败: ${bin_dir}"
   trap 'rm -f "${_install_tmp:-}"' EXIT
   trap 'rm -f "${_install_tmp:-}"; exit 130' INT
   trap 'rm -f "${_install_tmp:-}"; exit 143' TERM
-  if [ -f "$src" ] && [ -r "$src" ] && [[ "$src" != /dev/fd/* ]] && [[ "$src" != /proc/self/fd/* ]]; then
+  if _is_local_script_file "$src"; then
     if [ -f "$INSTALL_BIN" ] && [ "$src" -ef "$INSTALL_BIN" ]; then
       trap - EXIT INT TERM
       ok "${INSTALL_BIN} 已是当前脚本，无需重复安装"
@@ -7614,7 +7881,7 @@ cmd_install() {
     _install_tmp=""
   else
     command -v curl >/dev/null 2>&1 || die "缺少 curl，请先安装: apt update && apt install -y curl"
-    warn "当前从流式管道（${src}）运行，install 将从对应版本标签下载脚本（${REPO_TAG_URL}）；如需完全离线审查，请先手动 curl -o ~/foxvps.sh && less ~/foxvps.sh && bash ~/foxvps.sh install"
+    warn "当前从流式管道（${src:-stdin}）运行，install 将从对应版本标签下载脚本（${REPO_TAG_URL}）；如需完全离线审查，请先手动 curl -o ~/foxvps.sh && less ~/foxvps.sh && bash ~/foxvps.sh install"
     require_confirm "确认从 ${REPO_TAG_URL} 下载并安装到 ${INSTALL_BIN}？" n "$yes"
     tmp="$(mktemp "${bin_dir}/.foxvps.XXXXXX")" || die "创建临时文件失败"
     _install_tmp="$tmp"
