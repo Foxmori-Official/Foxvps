@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.37 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.38 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.37"
+VERSION="2.5.38"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -401,8 +401,9 @@ normalize_client_ip() {
     printf '%s' "${BASH_REMATCH[1]}"
     return 0
   fi
-  if [[ "$raw" == *:* ]] && command -v python3 >/dev/null 2>&1; then
-    out="$(python3 -c '
+  if [[ "$raw" == *:* ]]; then
+    if command -v python3 >/dev/null 2>&1; then
+      out="$(python3 -c '
 import ipaddress, sys
 try:
     a = ipaddress.ip_address(sys.argv[1])
@@ -410,8 +411,17 @@ try:
 except Exception:
     print(sys.argv[1])
 ' "$raw" 2>/dev/null || printf '%s' "$raw")"
-    printf '%s' "$out"
-    return 0
+      printf '%s' "$out"
+      return 0
+    fi
+    local words="" w1 w2 w3 w4 w5 w6 w7 w8
+    if words="$(_ipv6_expand_words_awk "$raw")"; then
+      read -r w1 w2 w3 w4 w5 w6 w7 w8 <<< "$words"
+      if [ "$w1" = "0" ] && [ "$w2" = "0" ] && [ "$w3" = "0" ] && [ "$w4" = "0" ] && [ "$w5" = "0" ] && [ "$w6" = "65535" ]; then
+        printf '%d.%d.%d.%d' "$(( w7 / 256 ))" "$(( w7 % 256 ))" "$(( w8 / 256 ))" "$(( w8 % 256 ))"
+        return 0
+      fi
+    fi
   fi
   printf '%s' "$raw"
 }
@@ -816,7 +826,8 @@ detect_timezone() {
     tz="$(timedatectl show -p Timezone --value 2>/dev/null || true)"
   fi
   if [ -z "$tz" ] && [ -L /etc/localtime ]; then
-    tz="$(readlink -f /etc/localtime 2>/dev/null | sed 's|^.*/zoneinfo/||' || true)"
+    tz="$(readlink -f /etc/localtime 2>/dev/null | sed -n 's|^.*/zoneinfo/||p' || true)"
+    [ -n "$tz" ] && [ -f "/usr/share/zoneinfo/${tz}" ] || tz=""
   fi
   if [ -z "$tz" ] && [ -f /etc/timezone ]; then
     tz="$(tr -d '[:space:]' < /etc/timezone 2>/dev/null || true)"
@@ -979,7 +990,7 @@ _sshd_split_include_pats() {
 
 _sshd_flatten_config() {
   local file="$1" depth="${2:-0}" ssh_base="${3:-/etc/ssh}"
-  [ "$depth" -le 5 ] && [ -f "$file" ] && [ -r "$file" ] || return 0
+  [ "$depth" -le 16 ] && [ -f "$file" ] && [ -r "$file" ] || return 0
   local line rest pat m
   local -a pats=()
   while IFS= read -r line || [ -n "$line" ]; do
@@ -1003,7 +1014,7 @@ _sshd_flatten_config() {
 
 _sshd_list_config_files_walk() {
   local file="$1" depth="${2:-0}" ssh_base="${3:-/etc/ssh}"
-  [ "$depth" -le 5 ] && [ -f "$file" ] && [ -r "$file" ] || return 0
+  [ "$depth" -le 16 ] && [ -f "$file" ] && [ -r "$file" ] || return 0
   printf '%s\n' "$file"
   local line rest pat m
   local -a pats=()
@@ -2598,7 +2609,7 @@ _set_timezone_fallback() (
   fi
   ln -sfn "$zi" "$lt_path" 2>/dev/null || return 1
   lt_mutated=1
-  if printf '%s\n' "$tz" | write_file_atomic "$tz_path" 644 2>/dev/null; then
+  if [ ! -f "$tz_path" ] || printf '%s\n' "$tz" | write_file_atomic "$tz_path" 644 2>/dev/null; then
     lt_mutated=0
     return 0
   fi
@@ -6135,20 +6146,22 @@ EOF
 
   if ! sshd -t 2>&1; then
     warn "sshd 配置语法校验失败，正在自动还原..."
-    trap - INT TERM
     _rollback_ssh_port_attempt
+    trap 'rm -rf "${port_tmp:-}"; exit 130' INT
+    trap 'rm -rf "${port_tmp:-}"; exit 143' TERM
     unset -f _rollback_ssh_port_attempt
     rm -rf "$port_tmp"
+    trap - INT TERM
     die "SSH 端口未修改"
   fi
 
   if ! restart_ssh_daemon "$sock_was_active"; then
     warn "重启 SSH 服务失败，正在自动还原旧端口配置..."
+    _rollback_ssh_port_attempt
+    restart_ssh_daemon "$sock_was_active" || true
     trap 'rm -rf "${port_tmp:-}"; exit 130' INT
     trap 'rm -rf "${port_tmp:-}"; exit 143' TERM
-    _rollback_ssh_port_attempt
     unset -f _rollback_ssh_port_attempt
-    restart_ssh_daemon "$sock_was_active" || true
     rm -rf "$port_tmp"
     trap - INT TERM
     die "SSH 端口修改失败，已尝试还原"
@@ -6164,11 +6177,11 @@ EOF
     ok "SSH 已在端口 ${port} 监听"
   else
     warn "未检测到 sshd/systemd 在预期地址端口 :${port}（need_v4=${need_v4}）监听，正在自动还原旧配置..."
+    _rollback_ssh_port_attempt
+    restart_ssh_daemon "$sock_was_active" || true
     trap 'rm -rf "${port_tmp:-}"; exit 130' INT
     trap 'rm -rf "${port_tmp:-}"; exit 143' TERM
-    _rollback_ssh_port_attempt
     unset -f _rollback_ssh_port_attempt
-    restart_ssh_daemon "$sock_was_active" || true
     rm -rf "$port_tmp"
     trap - INT TERM
     die "SSH 端口修改未生效，已自动还原"
@@ -6243,6 +6256,9 @@ sys.exit(0 if hit else 1)
     fi
   fi
   if [[ "$hpat" =~ [a-zA-Z] ]] && [[ "$hpat" != *:* ]]; then
+    [ "$mode" = "deny" ] && return 0 || return 1
+  fi
+  if [[ "$hpat" == *:* ]] && [[ "$ip" == *:* ]] && ! command -v python3 >/dev/null 2>&1; then
     [ "$mode" = "deny" ] && return 0 || return 1
   fi
   [[ "$ip" == $hpat ]]
@@ -6873,11 +6889,13 @@ EOF
         ok "密码登录已关闭，仅允许密钥登录"
       fi
     else
+      _rollback_ssh_auth_attempt
+      (systemctl reload ssh 9>&- 2>/dev/null || systemctl reload sshd 9>&- 2>/dev/null || restart_ssh_daemon "$auth_sock_was_active") || true
       trap 'rm -rf "${auth_tmp:-}"; exit 130' INT
       trap 'rm -rf "${auth_tmp:-}"; exit 143' TERM
-      _rollback_ssh_auth_attempt; unset -f _rollback_ssh_auth_attempt; rm -rf "$auth_tmp"
+      unset -f _rollback_ssh_auth_attempt
+      rm -rf "$auth_tmp"
       trap - INT TERM
-      (systemctl reload ssh 9>&- 2>/dev/null || systemctl reload sshd 9>&- 2>/dev/null || restart_ssh_daemon "$auth_sock_was_active") || true
       warn "生效值仍允许密码或键盘交互认证，已自动还原 ${SSH_AUTH_CONF}；请检查: LC_ALL=C grep -rniE 'PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication' /etc/ssh/"
       return 1
     fi
@@ -8380,14 +8398,15 @@ cmd_mirror() {
     APT_UPDATED=1
     ok "已切换系统软件源为 ${label}（${scheme}），apt-get update 校验通过"
   else
-    trap 'rm -rf "${tmp_prev:-}"' EXIT
-    trap 'rm -rf "${tmp_prev:-}"; exit 130' INT
-    trap 'rm -rf "${tmp_prev:-}"; exit 143' TERM
     restore_apt_from_dir "$tmp_prev" || warn "还原临时软件源备份时出现错误"
     if [ "$was_owned" -eq 0 ]; then
       rm -rf "$APT_BACKUP_DIR" "$APT_OWNED"
       cleanup_snapshot_if_idle
     fi
+    mirror_committed=1
+    trap 'rm -rf "${tmp_prev:-}"' EXIT
+    trap 'rm -rf "${tmp_prev:-}"; exit 130' INT
+    trap 'rm -rf "${tmp_prev:-}"; exit 143' TERM
     rm -rf "$tmp_prev"
     trap - EXIT INT TERM
     unset -f _mirror_cleanup_on_exit
@@ -8715,12 +8734,8 @@ cmd_rollback() {
         fi
         mkdir -p /run/sshd 2>/dev/null || true
         if [ "$rb_ufw_ok" -ne 1 ]; then
-          trap 'rm -rf "${rb_ssh_tmp:-}"; exit 130' INT
-          trap 'rm -rf "${rb_ssh_tmp:-}"; exit 143' TERM
           _restore_rb_ssh_cur
         elif ! sshd -t 2>/dev/null; then
-          trap 'rm -rf "${rb_ssh_tmp:-}"; exit 130' INT
-          trap 'rm -rf "${rb_ssh_tmp:-}"; exit 143' TERM
           _restore_rb_ssh_cur
           warn "还原 SSH 后语法校验失败，已恢复原现场并保留 SSH 备份，请检查 sshd -t 与端口配置"
         else
@@ -8799,20 +8814,18 @@ cmd_rollback() {
                 fi
               fi
             else
-              trap 'rm -rf "${rb_ssh_tmp:-}"; exit 130' INT
-              trap 'rm -rf "${rb_ssh_tmp:-}"; exit 143' TERM
               _restore_rb_ssh_cur
               restart_ssh_daemon "$rb_sock_was_active" || warn "恢复原现场后重启 SSH 失败，请立即在控制台检查 ssh/ssh.socket 状态"
               warn "还原 SSH 后未检测到端口监听（预期: ${final_ports}），已恢复原现场并尝试重启原 SSH 服务（保留 SSH 备份）"
             fi
           else
-            trap 'rm -rf "${rb_ssh_tmp:-}"; exit 130' INT
-            trap 'rm -rf "${rb_ssh_tmp:-}"; exit 143' TERM
             _restore_rb_ssh_cur
             restart_ssh_daemon "$rb_sock_was_active" || warn "恢复原现场后重启 SSH 失败，请立即在控制台检查 ssh/ssh.socket 状态"
             warn "还原 SSH 后重启失败，已恢复原现场并尝试重启原 SSH 服务（保留 SSH 备份）"
           fi
         fi
+        trap 'rm -rf "${rb_ssh_tmp:-}"; exit 130' INT
+        trap 'rm -rf "${rb_ssh_tmp:-}"; exit 143' TERM
         unset -f _restore_rb_ssh_cur
         rm -rf "$rb_ssh_tmp"
         trap - INT TERM
