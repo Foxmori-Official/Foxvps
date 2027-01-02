@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.30 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.31 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.30"
+VERSION="2.5.31"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -1234,6 +1234,7 @@ is_distro_mirror_file() {
 
 is_distro_apt_line() {
   local line="$1" os_id="$2" codename="$3"
+  line="${line%$'\r'}"
   local rest="" opts="" has_signed=0 trusted_keyring=0 uri="" suite="" host="" comp host_arch=""
   [[ "$line" =~ ^[[:space:]]*deb(-src)?[[:space:]]+(.+)$ ]] || return 1
   rest="${BASH_REMATCH[2]}"
@@ -2660,9 +2661,11 @@ _ufw_find_on_apps() {
   fi
   while IFS= read -r cand; do
     [ -n "$cand" ] || continue
-    if LC_ALL=C ufw app info "$cand" >/dev/null 2>&1; then
+    if [[ "$rule_apps" == *$'\n'"${cand}"$'\n'* ]]; then
       found+="${cand}"$'\n'
-    elif [[ "$rule_apps" == *$'\n'"${cand}"$'\n'* ]]; then
+    elif [ "${#rule_files[@]}" -gt 0 ] && [[ "$cand" =~ ^(.+)[[:space:]]+on[[:space:]]+([^[:space:]]+)$ ]] && [[ "$rule_ifaces" == *$'\n'"${BASH_REMATCH[2]}"$'\n'* ]]; then
+      continue
+    elif LC_ALL=C ufw app info "$cand" >/dev/null 2>&1; then
       found+="${cand}"$'\n'
     elif [[ "$cand" =~ ^(.+)[[:space:]]+on[[:space:]]+([^[:space:]]+)$ ]]; then
       prefix="${BASH_REMATCH[1]}"
@@ -2684,7 +2687,7 @@ _ufw_find_on_apps() {
         if (rest ~ /[[:space:]]+on[[:space:]]+[^[:space:]]+$/ && !seen[rest]++) print rest
       }
     }
-    function split_status_rule(line, res,    rest, off, best_s, best_l, best_hd, pat, p_idx, m_s, m_l, gap, from_raw, hp, cf, chd) {
+    function split_status_rule(line, res, has_dir_col,    rest, off, best_s, best_l, best_hd, pat, p_idx, m_s, m_l, gap, from_raw, hp, cf, chd) {
       for (p_idx = 1; p_idx <= 2; p_idx++) {
         if (p_idx == 1) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]][[:space:]]+"
         else pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+"
@@ -2694,6 +2697,7 @@ _ufw_find_on_apps() {
           if (best_s > 0 && m_s > best_s + best_l) {
             gap = substr(line, best_s + best_l, m_s - (best_s + best_l))
             if (index(gap, "#") > 0) break
+            if (p_idx == 1 && trim(gap) != "") break
           }
           cf = substr(line, m_s + m_l)
           hp = index(cf, "#")
@@ -2701,7 +2705,7 @@ _ufw_find_on_apps() {
           gsub(/\((log|log-all)\)/, "", cf)
           cf = trim(cf)
           chd = (substr(line, m_s, m_l) ~ /[[:space:]]+(IN|OUT|FWD)[[:space:]]+$/) ? 1 : 0
-          if (cf != "" && !(best_s > 0 && best_hd == 1 && chd == 0)) {
+          if (cf != "" && !(best_s > 0 && best_hd == 1 && chd == 0 && (has_dir_col == 1 || trim(gap) != ""))) {
             best_s = m_s; best_l = m_l; best_hd = chd
           }
           off = m_s + m_l - 2
@@ -2723,10 +2727,11 @@ _ufw_find_on_apps() {
       return 1
     }
     {
+      is_num = ($0 ~ /^\[[[:space:]]*[0-9]+\]/) ? 1 : 0
       s = $0
       sub(/^\[[[:space:]]*[0-9]+\]/, "", s)
       s = trim(s)
-      if (!split_status_rule(s, sr)) next
+      if (!split_status_rule(s, sr, is_num)) next
       tp = sr["to"]
       gsub(/\(v6\)/, "", tp)
       tp = trim(tp)
@@ -2739,6 +2744,174 @@ _ufw_find_on_apps() {
     }
   ')
   printf '%s' "$found"
+}
+
+_ufw_can_use_user_rules() {
+  local family="${1:-v4}" r4="${UFW_USER_RULES:-/etc/ufw/user.rules}" r6="${UFW_USER6_RULES:-/etc/ufw/user6.rules}" ufw_bin=""
+  if [ -n "${UFW_USER_RULES+x}" ] || [ -n "${UFW_USER6_RULES+x}" ]; then
+    [ -r "$r4" ] || return 1
+    [ "$family" = "v6" ] && [ ! -r "$r6" ] && return 1
+    return 0
+  fi
+  ufw_bin="$(command -v ufw 2>/dev/null || true)"
+  case "$ufw_bin" in
+    /usr/sbin/ufw|/sbin/ufw|/usr/bin/ufw|/bin/ufw) ;;
+    *) return 1 ;;
+  esac
+  [ -r "$r4" ] || return 1
+  [ "$family" = "v6" ] && [ ! -r "$r6" ] && return 1
+  return 0
+}
+
+_ufw_emit_tuple_events() {
+  local mode="$1" port="$2" family="${3:-v4}" exact_tcp="${4:-0}"
+  local r4="${UFW_USER_RULES:-/etc/ufw/user.rules}" r6="${UFW_USER6_RULES:-/etc/ufw/user6.rules}"
+  local -a files=()
+  if [ "$mode" = "blocking" ] && [ "$family" = "v6" ]; then
+    files=("$r4" "$r6")
+  elif [ "$family" = "v6" ]; then
+    files=("$r6")
+  else
+    files=("$r4")
+  fi
+  LC_ALL=C awk -v mode="$mode" -v p="$port" -v fam="$family" -v exact="$exact_tcp" '
+    function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+    function hex_to_ascii(h,    tbl, out, hl, k, hi, lo, v) {
+      tbl = "0123456789abcdef"
+      h = tolower(trim(h))
+      hl = length(h)
+      out = ""
+      for (k = 1; k + 1 <= hl; k += 2) {
+        hi = index(tbl, substr(h, k, 1)) - 1
+        lo = index(tbl, substr(h, k + 1, 1)) - 1
+        if (hi < 0 || lo < 0) return ""
+        v = hi * 16 + lo
+        if (v >= 32 && v <= 126) out = out sprintf("%c", v)
+        else if (v == 9) out = out " "
+      }
+      return out
+    }
+    function tuple_port_matches(spec, tp,    sp, ns, segs, i, seg, np, parts, k, pt, rng) {
+      sp = tolower(trim(spec))
+      if (sp == "" || sp == "any" || sp == "anywhere") return 1
+      ns = split(sp, segs, "|")
+      for (i = 1; i <= ns; i++) {
+        seg = trim(segs[i])
+        if (seg == "") continue
+        if (seg ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) continue
+        sub(/\/tcp$/, "", seg)
+        if (seg == "" || seg == "any" || seg == "anywhere") return 1
+        if (tp == 22 && (seg == "ssh" || seg == "openssh")) return 1
+        np = split(seg, parts, ",")
+        for (k = 1; k <= np; k++) {
+          pt = trim(parts[k])
+          if (pt ~ /^[0-9]+$/ && (pt + 0) == (tp + 0)) return 1
+          if (tp == 22 && (pt == "ssh" || pt == "openssh")) return 1
+          if (pt ~ /^[0-9]+:[0-9]+$/) {
+            split(pt, rng, ":")
+            if ((rng[1] + 0) <= (tp + 0) && (tp + 0) <= (rng[2] + 0)) return 1
+          }
+        }
+      }
+      return 0
+    }
+    function is_single_host_src(s) {
+      if (s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/32)?$/) return 1
+      if (s ~ /:/ && s != "::/0" && (s !~ /\// || s ~ /\/128$/)) return 1
+      return 0
+    }
+    BEGIN { count = 0; dual = (mode == "blocking" && fam == "v6") ? 1 : 0 }
+    {
+      in_v6_file = (dual && NR != FNR) ? 1 : 0
+      raw = $0
+      comment_txt = ""
+      cp = index(raw, " comment=")
+      if (cp > 0) {
+        comment_txt = trim(tolower(hex_to_ascii(substr(raw, cp + 9))))
+        raw = substr(raw, 1, cp - 1)
+      }
+      if (!match(raw, /^### tuple ###[[:space:]]*/)) next
+      tupl = trim(substr(raw, RLENGTH + 1))
+      n = split(tupl, f, /[[:space:]]+/)
+      if (n < 6 || n > 9) next
+      act_raw = tolower(f[1])
+      proto = tolower(f[2])
+      dport = f[3]
+      dst = f[4]
+      sport = f[5]
+      src = f[6]
+      dapp = "-"; sapp = "-"; ifstr = "in"
+      if (n == 7) {
+        ifstr = f[7]
+      } else if (n == 8) {
+        dapp = f[7]; sapp = f[8]
+      } else if (n == 9) {
+        dapp = f[7]; sapp = f[8]; ifstr = f[9]
+      }
+      if (dapp != "-" || sapp != "-") {
+        ak = in_v6_file " " (dapp != "-" ? dapp : dport) " " dst " " (sapp != "-" ? sapp : sport) " " src " " ifstr
+        if (ak in seen_ak) rnum = seen_ak[ak]
+        else { count++; seen_ak[ak] = count; rnum = count }
+      } else {
+        count++; rnum = count
+      }
+      if (dual && !in_v6_file) next
+      if (index(act_raw, ":") > 0) next
+      if (tolower(ifstr) ~ /^(out|fwd)($|_)/ || index(ifstr, "!") > 0) next
+      act = act_raw
+      sub(/_log(-all)?$/, "", act)
+      if (proto != "any" && proto != "tcp") next
+      has_iface = (ifstr ~ /^in_[^[:space:]]+$/) ? 1 : 0
+      riface = has_iface ? substr(ifstr, 4) : ""
+      src_l = tolower(src)
+      dst_l = tolower(dst)
+      src_is_any = (src_l == "" || src_l == "any" || src_l == "anywhere" || src_l == "0.0.0.0/0" || src_l == "::/0") ? 1 : 0
+      dst_is_any = (dst_l == "" || dst_l == "any" || dst_l == "anywhere" || dst_l == "0.0.0.0/0" || dst_l == "::/0") ? 1 : 0
+      rsrc = src_is_any ? "any" : src
+      rdst = dst_is_any ? "" : dst
+      rhas_sp = ((sport != "" && tolower(sport) != "any") || (sapp != "" && sapp != "-")) ? "1" : "0"
+      has_explicit_port = ((dport != "" && tolower(dport) != "any" && tolower(dport) != "anywhere") || (dapp != "" && dapp != "-")) ? 1 : 0
+      is_unrestricted = (!has_iface && dst_is_any && src_is_any && rhas_sp == "0") ? 1 : 0
+      matched = tuple_port_matches(dport, p)
+      is_f2b = (comment_txt ~ /^by[[:space:]]+fail2ban([[:space:]]|$)/ && is_single_host_src(src_l)) ? 1 : 0
+      if (mode == "anywhere") {
+        if (!is_unrestricted) next
+        if (exact == 1) {
+          if (act == "allow" && proto == "tcp" && dport == (p "") && dapp == "-") print "MATCH"
+        } else {
+          if ((act == "allow" || act == "limit") && matched) print "MATCH"
+        }
+        next
+      }
+      if (!matched) next
+      if (mode == "scoped") {
+        if (act == "deny" || act == "reject") {
+          if (is_unrestricted) print "BROAD_DENY\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037"
+          else print "NARROW_DENY\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037"
+        } else if (act == "allow" || act == "limit") {
+          if (is_unrestricted) print "UNRESTRICTED_ALLOW\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037"
+          else if (has_explicit_port) print "SCOPED_ALLOW\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037"
+          else print "BLANKET_ALLOW\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037"
+        }
+      } else if (mode == "blocking") {
+        if (act == "allow") {
+          if (is_unrestricted) print rnum "\037ALLOW\037any"
+          else if (has_explicit_port || riface != "lo") print rnum "\037ALLOW_SCOPED\037" rsrc
+          else print rnum "\037ALLOW_BLANKET_LO\037" rsrc
+        } else if (act == "limit") {
+          if (is_unrestricted) print rnum "\037LIMIT_ANY\037any"
+          else if (has_explicit_port || riface != "lo") print rnum "\037LIMIT_RESTRICTED\037" rsrc
+          else print rnum "\037ALLOW_BLANKET_LO\037" rsrc
+        } else if (act == "deny" || act == "reject") {
+          if (has_iface || !dst_is_any) dkind = "DENY_TARGET_SCOPED"
+          else if (rhas_sp == "1") dkind = "DENY_SCOPED"
+          else if (is_f2b) dkind = "F2B"
+          else dkind = "DENY"
+          print rnum "\037" dkind "\037" rsrc
+        }
+      }
+    }
+  ' "${files[@]}" 2>/dev/null || true
 }
 
 ufw_has_scoped_allow() {
@@ -2758,6 +2931,9 @@ ufw_has_scoped_allow() {
     route_dev="$(LC_ALL=C ip -o route get "$cip" 2>/dev/null | awk '{for (i=1; i<NF; i++) if ($i=="dev") {print $(i+1); exit}}' || true)"
   fi
   if ufw_is_active; then
+    if _ufw_can_use_user_rules "$family"; then
+      events="$(_ufw_emit_tuple_events scoped "$port" "$family")"
+    else
     local raw_status="" on_apps=""
     raw_status="$(LC_ALL=C ufw status numbered 2>/dev/null || true)"
     on_apps="$(_ufw_find_on_apps "$raw_status")"
@@ -2874,7 +3050,7 @@ ufw_has_scoped_allow() {
         }
         return 0
       }
-      function split_status_rule(line, res,    rest, off, best_s, best_l, best_hd, pat, p_idx, m_s, m_l, gap, from_raw, hp, cf, chd) {
+      function split_status_rule(line, res, has_dir_col,    rest, off, best_s, best_l, best_hd, pat, p_idx, m_s, m_l, gap, from_raw, hp, cf, chd) {
         for (p_idx = 1; p_idx <= 2; p_idx++) {
           if (p_idx == 1) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]][[:space:]]+"
           else pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+"
@@ -2884,6 +3060,7 @@ ufw_has_scoped_allow() {
             if (best_s > 0 && m_s > best_s + best_l) {
               gap = substr(line, best_s + best_l, m_s - (best_s + best_l))
               if (index(gap, "#") > 0) break
+              if (p_idx == 1 && trim(gap) != "") break
             }
             cf = substr(line, m_s + m_l)
             hp = index(cf, "#")
@@ -2891,7 +3068,7 @@ ufw_has_scoped_allow() {
             gsub(/\((log|log-all)\)/, "", cf)
             cf = trim(cf)
             chd = (substr(line, m_s, m_l) ~ /[[:space:]]+(IN|OUT|FWD)[[:space:]]+$/) ? 1 : 0
-            if (cf != "" && !(best_s > 0 && best_hd == 1 && chd == 0)) {
+            if (cf != "" && !(best_s > 0 && best_hd == 1 && chd == 0 && (has_dir_col == 1 || trim(gap) != ""))) {
               best_s = m_s; best_l = m_l; best_hd = chd
             }
             off = m_s + m_l - 2
@@ -2916,7 +3093,7 @@ ufw_has_scoped_allow() {
         if (!match($0, /^\[[[:space:]]*[0-9]+\]/)) next
         line = trim(substr($0, RLENGTH + 1))
         if (line == "") next
-        if (!split_status_rule(line, sr)) next
+        if (!split_status_rule(line, sr, 1)) next
         to_part = sr["to"]
         act_str = sr["act"]
         from_part = sr["from"]
@@ -2988,6 +3165,7 @@ ufw_has_scoped_allow() {
         }
       }
     ')"
+    fi
   else
     events="$(LC_ALL=C ufw show added 2>/dev/null | LC_ALL=C awk -v p="$port" -v fam="$family" '
       function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
@@ -3053,7 +3231,7 @@ ufw_has_scoped_allow() {
         i = 3
         while (i <= n) {
           w = t[i]
-          if (w == "comment") { i += 2; continue }
+          if (w == "comment") { break }
           if (w == "out" || w == "route") { skip_rule = 1; break }
           if (w == "in" || w == "log" || w == "log-all") { i++; continue }
           if (w == "on") {
@@ -3232,6 +3410,9 @@ ufw_has_scoped_allow() {
 _ufw_first_blocking_num() {
   local port="$1" family="${2:-v4}" match_any_src="${3:-0}" cip="" events="" raw_status="" on_apps="" rnum ract rsrc
   cip="$(detect_ssh_client_ip)"
+  if _ufw_can_use_user_rules "$family"; then
+    events="$(_ufw_emit_tuple_events blocking "$port" "$family")"
+  else
   raw_status="$(LC_ALL=C ufw status numbered 2>/dev/null || true)"
   on_apps="$(_ufw_find_on_apps "$raw_status")"
   events="$(printf '%s\n' "$raw_status" | LC_ALL=C UFW_ON_APPS="$on_apps" awk -v p="$port" -v fam="$family" '
@@ -3358,7 +3539,7 @@ _ufw_first_blocking_num() {
       }
       return 0
     }
-    function split_status_rule(line, res,    rest, off, best_s, best_l, best_hd, pat, p_idx, m_s, m_l, gap, from_raw, hp, cf, chd) {
+    function split_status_rule(line, res, has_dir_col,    rest, off, best_s, best_l, best_hd, pat, p_idx, m_s, m_l, gap, from_raw, hp, cf, chd) {
       for (p_idx = 1; p_idx <= 2; p_idx++) {
         if (p_idx == 1) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]][[:space:]]+"
         else pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+"
@@ -3368,6 +3549,7 @@ _ufw_first_blocking_num() {
           if (best_s > 0 && m_s > best_s + best_l) {
             gap = substr(line, best_s + best_l, m_s - (best_s + best_l))
             if (index(gap, "#") > 0) break
+            if (p_idx == 1 && trim(gap) != "") break
           }
           cf = substr(line, m_s + m_l)
           hp = index(cf, "#")
@@ -3375,7 +3557,7 @@ _ufw_first_blocking_num() {
           gsub(/\((log|log-all)\)/, "", cf)
           cf = trim(cf)
           chd = (substr(line, m_s, m_l) ~ /[[:space:]]+(IN|OUT|FWD)[[:space:]]+$/) ? 1 : 0
-          if (cf != "" && !(best_s > 0 && best_hd == 1 && chd == 0)) {
+          if (cf != "" && !(best_s > 0 && best_hd == 1 && chd == 0 && (has_dir_col == 1 || trim(gap) != ""))) {
             best_s = m_s; best_l = m_l; best_hd = chd
           }
           off = m_s + m_l - 2
@@ -3402,7 +3584,7 @@ _ufw_first_blocking_num() {
       gsub(/[[:space:]]/, "", rnum)
       line = trim(substr($0, RLENGTH + 1))
       if (line == "") next
-      if (!split_status_rule(line, sr)) next
+      if (!split_status_rule(line, sr, 1)) next
       to_part = sr["to"]
       act_str = sr["act"]
       from_part = sr["from"]
@@ -3508,6 +3690,7 @@ _ufw_first_blocking_num() {
       }
     }
   ')"
+  fi
   [ -n "$events" ] || return 1
   local blk_num="" seen_allow=0 seen_scoped_allow="" unsafe_after_blk=0 rarg1 rarg2 rarg3 _app_rc=0
   while IFS=$'\037' read -r rnum ract rarg1 rarg2 rarg3; do
@@ -3739,8 +3922,10 @@ ufw_has_blocking_rule() {
         while (i <= n) {
           w = t[i]
           if (w == "comment") {
-            if (i + 1 <= n && tolower(trim(ot[i + 1])) ~ /^by[[:space:]]+fail2ban([[:space:]]|$)/) is_f2b_comment = 1
-            i += 2; continue
+            cval = ""
+            for (cj = i + 1; cj <= n; cj++) cval = (cval == "" ? ot[cj] : cval " " ot[cj])
+            if (tolower(trim(cval)) ~ /^by[[:space:]]+fail2ban([[:space:]]|'\''|$)/) is_f2b_comment = 1
+            break
           }
           if (w == "out" || w == "route") { skip_rule = 1; break }
           if (w == "in" || w == "log" || w == "log-all") { i++; continue }
@@ -3948,7 +4133,25 @@ def src_matches(client_ip, rsrc):
 r4 = parse_tuples(r4_path)
 if fam == "v6":
     target_rules = parse_tuples(r6_path)
-    offset = len(r4)
+    r4_seen = {}
+    offset = 0
+    for tmp, _ in r4:
+        dapp = tmp[6] if len(tmp) >= 8 else "-"
+        sapp = tmp[7] if len(tmp) >= 8 else "-"
+        ifstr = tmp[8] if len(tmp) == 9 else (tmp[6] if len(tmp) == 7 else "in")
+        if dapp != "-" or sapp != "-":
+            ak = (
+                (dapp if dapp != "-" else tmp[2].lower()),
+                tmp[3].lower(),
+                (sapp if sapp != "-" else tmp[4].lower()),
+                tmp[5],
+                ifstr,
+            )
+            if ak not in r4_seen:
+                offset += 1
+                r4_seen[ak] = offset
+        else:
+            offset += 1
 else:
     target_rules = r4
     offset = 0
@@ -3966,8 +4169,35 @@ def is_single_host_src(rsrc):
 blk_idx = None
 seen_scoped_allow = None
 unsafe_after_blk = False
-for idx, (tmp, comment_txt) in enumerate(target_rules, 1):
+seen_app_tuples = {}
+count = 0
+for tmp, comment_txt in target_rules:
     action_raw = tmp[0].lower()
+    proto = tmp[1].lower()
+    dport = tmp[2].lower()
+    dst = tmp[3].lower()
+    sport = tmp[4].lower()
+    src = tmp[5]
+    dapp = tmp[6] if len(tmp) >= 8 else "-"
+    sapp = tmp[7] if len(tmp) >= 8 else "-"
+    ifstr = tmp[8] if len(tmp) == 9 else (tmp[6] if len(tmp) == 7 else "in")
+    if dapp != "-" or sapp != "-":
+        ak = (
+            (dapp if dapp != "-" else dport),
+            dst,
+            (sapp if sapp != "-" else sport),
+            src,
+            ifstr,
+        )
+        if ak in seen_app_tuples:
+            idx = seen_app_tuples[ak]
+        else:
+            count += 1
+            seen_app_tuples[ak] = count
+            idx = count
+    else:
+        count += 1
+        idx = count
     if ":" in action_raw:
         continue
     action = re.sub(r"_log(-all)?$", "", action_raw)
@@ -3975,20 +4205,14 @@ for idx, (tmp, comment_txt) in enumerate(target_rules, 1):
     iface_name = ""
     if len(tmp) in (7, 9):
         d = tmp[-1].lower()
-        if d.startswith("out") or d.startswith("fwd"):
+        if d.startswith("out") or d.startswith("fwd") or "!" in d:
             continue
         if "_" in d:
             has_iface = True
             iface_name = d.split("_", 1)[1]
     is_lo_only = (iface_name == "lo")
-    proto = tmp[1].lower()
     if proto not in ("any", "tcp"):
         continue
-    dport = tmp[2].lower()
-    dst = tmp[3].lower()
-    sport = tmp[4].lower()
-    src = tmp[5]
-    sapp = tmp[7] if len(tmp) >= 8 else "-"
     src_is_any = src.lower() in ("", "any", "anywhere", "0.0.0.0/0", "::/0")
     is_f2b_ban = bool(comment_txt and action in ("deny", "reject") and is_single_host_src(src) and re.match(r"^\s*by\s+fail2ban(?:\s|$)", comment_txt, re.I))
     dst_any = dst in ("", "any", "anywhere", "0.0.0.0/0", "::/0")
@@ -4209,11 +4433,12 @@ _ufw_insert_or_update_allow() {
       while (i <= n) {
         w = t[i]
         if (w == "comment") {
-          if (i + 1 <= n && tolower(trim(ot[i + 1])) ~ /^by[[:space:]]+fail2ban([[:space:]]|$)/) {
+          cval = ""
+          for (cj = i + 1; cj <= n; cj++) cval = (cval == "" ? ot[cj] : cval " " ot[cj])
+          if (tolower(trim(cval)) ~ /^by[[:space:]]+fail2ban([[:space:]]|'\''|$)/) {
             hit = 1
-            break
           }
-          i += 2; continue
+          break
         }
         if (w == "in" || w == "out" || w == "log" || w == "log-all") { i++; continue }
         if (w == "proto") { i += 2; continue }
@@ -4851,7 +5076,7 @@ ufw_has_anywhere_allow() {
         i = 3
         while (i <= n) {
           w = t[i]
-          if (w == "comment") { i += 2; continue }
+          if (w == "comment") { break }
           if (w == "out" || w == "route") { skip_rule = 1; break }
           if (w == "in" || w == "log" || w == "log-all") { i++; continue }
           if (w == "on") { has_iface = 1; i += 2; continue }
@@ -4908,6 +5133,9 @@ ufw_has_anywhere_allow() {
       }
     ')"
   else
+    if _ufw_can_use_user_rules "$family"; then
+      matches="$(_ufw_emit_tuple_events anywhere "$port" "$family" "$exact_tcp")"
+    else
     raw_status="$(LC_ALL=C ufw status 2>/dev/null || true)"
     on_apps="$(_ufw_find_on_apps "$raw_status")"
     matches="$(printf '%s\n' "$raw_status" | LC_ALL=C UFW_ON_APPS="$on_apps" awk -v p="$port" -v fam="$family" -v exact="$exact_tcp" '
@@ -5018,7 +5246,7 @@ ufw_has_anywhere_allow() {
         }
         return 0
       }
-      function split_status_rule(line, res,    rest, off, best_s, best_l, best_hd, pat, p_idx, m_s, m_l, gap, from_raw, hp, cf, chd) {
+      function split_status_rule(line, res, has_dir_col,    rest, off, best_s, best_l, best_hd, pat, p_idx, m_s, m_l, gap, from_raw, hp, cf, chd) {
         for (p_idx = 1; p_idx <= 2; p_idx++) {
           if (p_idx == 1) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]][[:space:]]+"
           else pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+"
@@ -5028,6 +5256,7 @@ ufw_has_anywhere_allow() {
             if (best_s > 0 && m_s > best_s + best_l) {
               gap = substr(line, best_s + best_l, m_s - (best_s + best_l))
               if (index(gap, "#") > 0) break
+              if (p_idx == 1 && trim(gap) != "") break
             }
             cf = substr(line, m_s + m_l)
             hp = index(cf, "#")
@@ -5035,7 +5264,7 @@ ufw_has_anywhere_allow() {
             gsub(/\((log|log-all)\)/, "", cf)
             cf = trim(cf)
             chd = (substr(line, m_s, m_l) ~ /[[:space:]]+(IN|OUT|FWD)[[:space:]]+$/) ? 1 : 0
-            if (cf != "" && !(best_s > 0 && best_hd == 1 && chd == 0)) {
+            if (cf != "" && !(best_s > 0 && best_hd == 1 && chd == 0 && (has_dir_col == 1 || trim(gap) != ""))) {
               best_s = m_s; best_l = m_l; best_hd = chd
             }
             off = m_s + m_l - 2
@@ -5061,7 +5290,7 @@ ufw_has_anywhere_allow() {
       {
         line = trim($0)
         if (line == "") next
-        if (!split_status_rule(line, sr)) next
+        if (!split_status_rule(line, sr, 0)) next
         to_part = sr["to"]
         act_str = sr["act"]
         from_part = sr["from"]
@@ -5090,6 +5319,7 @@ ufw_has_anywhere_allow() {
         }
       }
     ')"
+    fi
   fi
   [ -n "$matches" ] || return 1
   while IFS=$'\037' read -r kind val; do
@@ -5332,11 +5562,12 @@ cmd_ssh_port() {
       || [ -e /run/systemd/system-generators/sshd-socket-generator ] || [ -L /run/systemd/system-generators/sshd-socket-generator ] \
       || [ -e /usr/local/lib/systemd/system-generators/sshd-socket-generator ] || [ -L /usr/local/lib/systemd/system-generators/sshd-socket-generator ] \
       || [ -e /etc/systemd/system/ssh.socket ] || [ -L /etc/systemd/system/ssh.socket ] \
-      || [ -e /run/systemd/system/ssh.socket ] || [ -L /run/systemd/system/ssh.socket ]; then
+      || [ -e /run/systemd/system/ssh.socket ] || [ -L /run/systemd/system/ssh.socket ] \
+      || [ -e /usr/local/lib/systemd/system/ssh.socket ] || [ -L /usr/local/lib/systemd/system/ssh.socket ]; then
       need_sock_dropin=1
     else
       local sd df
-      for sd in /etc/systemd/system/ssh.socket.d /run/systemd/system/ssh.socket.d /usr/lib/systemd/system/ssh.socket.d; do
+      for sd in /etc/systemd/system/ssh.socket.d /run/systemd/system/ssh.socket.d /usr/local/lib/systemd/system/ssh.socket.d /usr/lib/systemd/system/ssh.socket.d; do
         [ -d "$sd" ] || continue
         for df in "$sd"/*.conf; do
           [ -e "$df" ] || [ -L "$df" ] || continue
@@ -7522,8 +7753,8 @@ cmd_mirror() {
     [ -n "${tmp_prev:-}" ] && rm -rf "$tmp_prev"
   }
   trap '_mirror_cleanup_on_exit; unset -f _mirror_cleanup_on_exit' EXIT
-  trap 'warn "换源已中断并还原原软件源"; exit 130' INT
-  trap 'warn "换源已中断并还原原软件源"; exit 143' TERM
+  trap 'if [ "${apt_mutated:-0}" -eq 1 ]; then warn "换源已中断并还原原软件源"; else warn "换源已中断"; fi; exit 130' INT
+  trap 'if [ "${apt_mutated:-0}" -eq 1 ]; then warn "换源已中断并还原原软件源"; else warn "换源已中断"; fi; exit 143' TERM
   if ! backup_apt_orig_once; then
     die "保存原始软件源备份失败，未修改系统软件源"
   fi

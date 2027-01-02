@@ -224,7 +224,7 @@ fi
 ss -tlnp | grep "${NEW_PORT}"
 ```
 
-Ubuntu 24.04 和 26.04 LTS 默认由 `ssh.socket` 接管端口，只重启 `ssh` 或 `sshd` 端口不会变化。如果 `/etc/systemd/system/ssh.socket.d/`、`/run/systemd/system/ssh.socket.d/` 或 `/usr/lib/systemd/system/ssh.socket.d/` 下存在自定义或被 `/dev/null` 屏蔽的 `*.conf` drop-in、`/etc/systemd/system/ssh.socket` 或 `/run/systemd/system/ssh.socket` 存在直接单元覆写，或 `sshd-socket-generator` 缺失、被 `{/etc,/run,/usr/local/lib}/systemd/system-generators/` 屏蔽/覆写，还需创建 `/etc/systemd/system/ssh.socket.d/zz-foxvps-port.conf`（必须先用空的 `ListenStream=` 清空继承项再写入新端口；默认双栈写 `BindIPv6Only=both` 与 `ListenStream=55555`，纯 IPv6 监听改用 `BindIPv6Only=ipv6-only` 与 `ListenStream=[::]:55555`，内核已禁用 IPv6 即 `ipv6.disable=1` / 无 `/proc/sys/net/ipv6` 时去掉 `BindIPv6Only=both` 并写 `ListenStream=0.0.0.0:55555`），或直接运行 `foxvps ssh-port 55555` 自动处理：
+Ubuntu 24.04 和 26.04 LTS 默认由 `ssh.socket` 接管端口，只重启 `ssh` 或 `sshd` 端口不会变化。如果 `/etc/systemd/system/ssh.socket.d/`、`/run/systemd/system/ssh.socket.d/`、`/usr/local/lib/systemd/system/ssh.socket.d/` 或 `/usr/lib/systemd/system/ssh.socket.d/` 下存在自定义或被 `/dev/null` 屏蔽的 `*.conf` drop-in、`/etc/systemd/system/ssh.socket`、`/run/systemd/system/ssh.socket` 或 `/usr/local/lib/systemd/system/ssh.socket` 存在直接单元覆写，或 `sshd-socket-generator` 缺失、被 `{/etc,/run,/usr/local/lib}/systemd/system-generators/` 屏蔽/覆写，还需创建 `/etc/systemd/system/ssh.socket.d/zz-foxvps-port.conf`（必须先用空的 `ListenStream=` 清空继承项再写入新端口；默认双栈写 `BindIPv6Only=both` 与 `ListenStream=55555`，纯 IPv6 监听改用 `BindIPv6Only=ipv6-only` 与 `ListenStream=[::]:55555`，内核已禁用 IPv6 即 `ipv6.disable=1` / 无 `/proc/sys/net/ipv6` 时去掉 `BindIPv6Only=both` 并写 `ListenStream=0.0.0.0:55555`），或直接运行 `foxvps ssh-port 55555` 自动处理：
 
 ```ini
 [Socket]
