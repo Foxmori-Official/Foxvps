@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.45 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.46 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.45"
+VERSION="2.5.46"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -2778,20 +2778,22 @@ cmd_journal() {
     if [ -f "$JOURNAL_BACKUP" ] || [ -L "$JOURNAL_BACKUP" ]; then
       restore_file_atomic "$JOURNAL_BACKUP" "$JOURNAL_CONF" && rm -f "$JOURNAL_OWNED" && rm -f "$JOURNAL_BACKUP" \
         || die "恢复原 ${JOURNAL_CONF} 或清理备份标记失败（保留原备份）"
-      systemctl restart systemd-journald 9>&- 2>/dev/null || true
+      cleanup_snapshot_if_idle
+      systemctl restart systemd-journald 9>&- || die "已恢复原 ${JOURNAL_CONF}，但重启 systemd-journald 失败，请手动检查"
       ok "已恢复原 ${JOURNAL_CONF} 并重启 systemd-journald"
     elif [ -f "$JOURNAL_OWNED" ]; then
       if rm -f "$JOURNAL_CONF"; then
         rm -f "$JOURNAL_OWNED" || die "已移除 ${JOURNAL_CONF}，但清理归属标记 ${JOURNAL_OWNED} 失败"
-        systemctl restart systemd-journald 9>&- 2>/dev/null || true
+        cleanup_snapshot_if_idle
+        systemctl restart systemd-journald 9>&- || die "已移除 ${JOURNAL_CONF}，但重启 systemd-journald 失败，请手动检查"
         ok "已移除 ${JOURNAL_CONF} 并重启 systemd-journald"
       else
         die "移除 ${JOURNAL_CONF} 失败（保留归属标记 ${JOURNAL_OWNED}）"
       fi
     else
       info "未检测到 Foxvps 创建的日志上限配置，跳过"
+      cleanup_snapshot_if_idle
     fi
-    cleanup_snapshot_if_idle
     return 0
   fi
 
@@ -4873,7 +4875,10 @@ _ufw_restore_staged_files() {
     if [ -f "${stage_dir}/${st_k}" ] || [ -L "${stage_dir}/${st_k}" ]; then
       restore_file_atomic "${stage_dir}/${st_k}" "$st_f" 2>/dev/null || { warn "还原 ${st_f} 失败"; ok_all=0; }
     elif [ -f "${stage_dir}/${st_k}.absent" ]; then
-      rm -f "$st_f" 2>/dev/null || true
+      if ! rm -f "$st_f" 2>/dev/null; then
+        warn "移除暂存前不存在的 ${st_f} 失败"
+        ok_all=0
+      fi
     fi
   done
   if [ "$reload_if_active" -eq 1 ]; then
@@ -5261,10 +5266,17 @@ cmd_ufw() {
     fi
     if { [ "${ufw_mutated:-0}" -eq 1 ] || [ "${_UFW_ALLOW_MUTATED:-0}" -eq 1 ]; } && [ -n "${ufw_stage_tmp:-}" ] && [ -d "${ufw_stage_tmp:-}" ]; then
       if [ "$was_active" -eq 0 ]; then
-        ufw_is_active && { ufw disable >/dev/null 2>&1 || true; }
-        if ! _ufw_restore_staged_files "$ufw_stage_tmp" 0; then
-          warn "还原 UFW 暂存配置失败，已保留暂存目录（${ufw_stage_tmp}）以便手动恢复"
-          rb_ok=0
+        if ufw_is_active; then
+          if ! ufw --force disable >/dev/null 2>&1; then
+            warn "回滚停用 UFW 失败（内核规则可能仍生效），未覆盖 ${UFW_CONF_DIR}/ufw.conf 并保留暂存目录（${ufw_stage_tmp}）"
+            rb_ok=0
+          fi
+        fi
+        if [ "$rb_ok" -eq 1 ]; then
+          if ! _ufw_restore_staged_files "$ufw_stage_tmp" 0; then
+            warn "还原 UFW 暂存配置失败，已保留暂存目录（${ufw_stage_tmp}）以便手动恢复"
+            rb_ok=0
+          fi
         fi
       else
         if ! _ufw_restore_staged_files "$ufw_stage_tmp" 1; then
@@ -5278,22 +5290,25 @@ cmd_ufw() {
       [ -n "${ufw_stage_tmp:-}" ] && rm -rf "$ufw_stage_tmp"
       cleanup_snapshot_if_idle
     fi
+    [ "$rb_ok" -eq 1 ]
   }
   trap 'trap "" INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt; exit 130' INT
   trap 'trap "" INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt; exit 143' TERM
 
-  local p_scope=""
+  local p_scope="" rb_msg=""
   for p in $ssh_ports; do
     if is_valid_port "$p"; then
       p_scope=""
       if ! p_scope="$(_ufw_plan_ssh_port_scope "$p")"; then
-        trap "" INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM
-        die "检测到 SSH 端口 ${p}/tcp 的跨族或作用域防火墙冲突，已中止启用并回滚本次 UFW 改动"
+        rb_msg="已回滚本次 UFW 改动"
+        trap "" INT TERM; _rollback_cmd_ufw_attempt || rb_msg="回滚未完全成功，请按上方提示检查 UFW 状态"; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM
+        die "检测到 SSH 端口 ${p}/tcp 的跨族或作用域防火墙冲突，已中止启用（${rb_msg}）"
       fi
       if [ "$p_scope" != "SKIP" ]; then
         if ! ufw_allow_ssh_port "$p" "$p_scope"; then
-          trap "" INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM
-          die "UFW 放行 SSH 端口 ${p} 失败，已中止启用并回滚本次 UFW 改动"
+          rb_msg="已回滚本次 UFW 改动"
+          trap "" INT TERM; _rollback_cmd_ufw_attempt || rb_msg="回滚未完全成功，请按上方提示检查 UFW 状态"; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM
+          die "UFW 放行 SSH 端口 ${p} 失败，已中止启用（${rb_msg}）"
         fi
         ufw_mutated=1
       fi
@@ -5301,17 +5316,20 @@ cmd_ufw() {
     fi
   done
   if [ "$allowed_ssh" -lt 1 ]; then
-    trap "" INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM
-    die "未能放行任何有效 SSH 端口，已中止启用 UFW"
+    rb_msg="已回滚本次 UFW 改动"
+    trap "" INT TERM; _rollback_cmd_ufw_attempt || rb_msg="回滚未完全成功，请按上方提示检查 UFW 状态"; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM
+    die "未能放行任何有效 SSH 端口，已中止启用 UFW（${rb_msg}）"
   fi
   ufw_mutated=1
   if ! ufw default deny incoming >/dev/null; then
-    trap "" INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM
-    die "设置 UFW 默认入站策略失败，已回滚本次 UFW 改动"
+    rb_msg="已回滚本次 UFW 改动"
+    trap "" INT TERM; _rollback_cmd_ufw_attempt || rb_msg="回滚未完全成功，请按上方提示检查 UFW 状态"; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM
+    die "设置 UFW 默认入站策略失败（${rb_msg}）"
   fi
   if ! ufw default allow outgoing >/dev/null; then
-    trap "" INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM
-    die "设置 UFW 默认出站策略失败，已回滚本次 UFW 改动"
+    rb_msg="已回滚本次 UFW 改动"
+    trap "" INT TERM; _rollback_cmd_ufw_attempt || rb_msg="回滚未完全成功，请按上方提示检查 UFW 状态"; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM
+    die "设置 UFW 默认出站策略失败（${rb_msg}）"
   fi
 
   if [ -n "$extra_ports" ]; then
@@ -5345,16 +5363,18 @@ cmd_ufw() {
   fi
   ufw_mutated=1
   if ! ufw --force enable >/dev/null; then
-    trap "" INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM
+    rb_msg="已回滚本次 UFW 改动"
+    trap "" INT TERM; _rollback_cmd_ufw_attempt || rb_msg="回滚未完全成功，请按上方提示检查 UFW 状态"; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM
     if [ "$ipv6_disabled_mismatch" -eq 1 ]; then
-      die "UFW 启用失败（内核已禁用 IPv6，请先将 ${UFW_DEFAULT_CONF} 中的 IPV6 改为 no 后重试），已回滚本次 UFW 改动"
+      die "UFW 启用失败（内核已禁用 IPv6，请先将 ${UFW_DEFAULT_CONF} 中的 IPV6 改为 no 后重试；${rb_msg}）"
     fi
-    die "UFW 启用失败，已回滚本次 UFW 改动"
+    die "UFW 启用失败（${rb_msg}）"
   fi
   if [ "$was_active" -eq 0 ]; then
     if ! { mkdir -p "$STATE_DIR" && : > "$UFW_OWNED"; }; then
-      trap "" INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM
-      die "写入归属标记 ${UFW_OWNED} 失败，已回滚本次 UFW 改动"
+      rb_msg="已回滚本次 UFW 改动"
+      trap "" INT TERM; _rollback_cmd_ufw_attempt || rb_msg="回滚未完全成功，请按上方提示检查 UFW 状态"; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM
+      die "写入归属标记 ${UFW_OWNED} 失败（${rb_msg}）"
     fi
   fi
   trap 'rm -rf "${ufw_stage_tmp:-}"; exit 130' INT
@@ -6169,11 +6189,13 @@ cmd_ssh_port() {
   fi
   if [ ! -e "$SSH_SOCKET_BACKUP" ] && [ ! -L "$SSH_SOCKET_BACKUP" ] && [ ! -e "${SSH_SOCKET_BACKUP}.absent" ]; then
     if [ "$had_sock" -eq 1 ]; then
+      rm -f "${SSH_SOCKET_BACKUP}.legacy" || { trap "" INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; trap - INT TERM; die "清理残留 ${SSH_SOCKET_BACKUP}.legacy 失败"; }
       backup_file_atomic "$SSH_SOCKET_DROPIN" "$SSH_SOCKET_BACKUP" || { trap "" INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; trap - INT TERM; die "保存首次 ssh.socket 备份失败"; }
     elif [ "$had_leg_sock" -eq 1 ]; then
       { backup_file_atomic "$SSH_SOCKET_DROPIN_LEGACY" "$SSH_SOCKET_BACKUP" && : > "${SSH_SOCKET_BACKUP}.legacy"; } \
         || { trap "" INT TERM; rm -f "$SSH_SOCKET_BACKUP" "${SSH_SOCKET_BACKUP}.legacy"; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; trap - INT TERM; die "保存首次 ssh.socket 旧备份失败"; }
     else
+      rm -f "${SSH_SOCKET_BACKUP}.legacy" || { trap "" INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; trap - INT TERM; die "清理残留 ${SSH_SOCKET_BACKUP}.legacy 失败"; }
       : > "${SSH_SOCKET_BACKUP}.absent" || { trap "" INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; trap - INT TERM; die "保存首次 ssh.socket 空标记失败"; }
     fi
     created_sock_bak=1
@@ -6530,10 +6552,7 @@ ssh_host_matches_list() {
     neg_mode="allow"
   fi
   for sub in "${parts[@]}"; do
-    if [ "$mode" = "deny" ]; then
-      sub="${sub#"${sub%%[![:space:]]*}"}"
-      sub="${sub%"${sub##*[![:space:]]}"}"
-    fi
+    # Matches OpenSSH match_pattern_list() (strsep on ','): do not trim whitespace so " !ip" is not treated as negation.
     [ -n "$sub" ] || continue
     if [[ "$sub" == !* ]]; then
       sub="${sub#!}"
@@ -6726,7 +6745,7 @@ _ak_permit_is_valid() {
 has_valid_authorized_key() {
   local ak="${1:-/root/.ssh/authorized_keys}" client_ip="${2:-}" use_shared_shadow="${3:-0}"
   local line blob shadowed=" " key_ok=0 _AK_OPTS="" _AK_KEY="" _AK_UNQUOTED=""
-  local i len ch in_q cur opt opt_l val is_restricted has_cmd allow_pty skip_line seen_from seen_cmd seen_principals from_mismatch
+  local i len ch in_q cur opt opt_l val is_restricted has_cmd allow_pty skip_line seen_from seen_cmd seen_principals from_mismatch from_val=""
   [ "$use_shared_shadow" -eq 1 ] && shadowed="${_AK_SHADOWED:- }"
   [ -f "$ak" ] && [ ! -L "$ak" ] && [ -s "$ak" ] || return 1
   while IFS= read -r line || [ -n "$line" ]; do
@@ -6741,7 +6760,7 @@ has_valid_authorized_key() {
     esac
     blob="$(extract_ssh_key_blob "$_AK_KEY")"
     [ -n "$blob" ] || continue
-    is_restricted=0; has_cmd=0; allow_pty=1; skip_line=0; seen_from=0; seen_cmd=0; seen_principals=0; from_mismatch=0
+    is_restricted=0; has_cmd=0; allow_pty=1; skip_line=0; seen_from=0; seen_cmd=0; seen_principals=0; from_mismatch=0; from_val=""
     if [ -n "$_AK_OPTS" ]; then
       local -a _ak_opts=()
       len="${#_AK_OPTS}"; i=0; in_q=0; cur=""
@@ -6807,7 +6826,9 @@ has_valid_authorized_key() {
               _AK_UNQUOTED=""
               if ! _ak_unquote_opt_val "$val"; then
                 skip_line=1; break
-              elif ! ssh_host_matches_list "$client_ip" "$_AK_UNQUOTED" allow; then
+              fi
+              from_val="$_AK_UNQUOTED"
+              if ! ssh_host_matches_list "$client_ip" "$from_val" allow; then
                 from_mismatch=1
               fi
               ;;
@@ -6883,7 +6904,8 @@ has_valid_authorized_key() {
       continue
     fi
     if [ "$from_mismatch" -eq 1 ]; then
-      if [ -z "$client_ip" ] && [ "$is_restricted" -eq 1 ]; then
+      # Shadow conservatively when from= could still match client_ip (e.g. empty IP, hostname, CIDR/wildcard without python3, zone-scoped IPv6).
+      if [ "$is_restricted" -eq 1 ] && ssh_host_matches_list "$client_ip" "$from_val" deny; then
         shadowed+="${blob} "
       fi
       continue
@@ -7706,7 +7728,11 @@ cmd_zram() {
         fi
       fi
       if [ "${was_zram_owned:-0}" -eq 0 ] && [ "$zram_ok" -eq 1 ] && [ "$mem_ok" -eq 1 ]; then
-        rm -f "$ZRAM_OWNED"
+        if ! rm -f "$ZRAM_OWNED"; then
+          warn "回滚清理归属标记 ${ZRAM_OWNED} 失败（保留原备份以便安全恢复）"
+          zram_ok=0
+          mem_ok=0
+        fi
       fi
       systemctl daemon-reload 9>&- 2>/dev/null || true
       [ -f "$ZRAM_CONF" ] && restart_zram_units
@@ -7933,7 +7959,10 @@ cmd_swap() {
     else
       local swap_ok=1 mem_ok=1 fstab_ok=1
       if rm -f "$SWAPFILE"; then
-        rm -f "$SWAP_OWNED"
+        if ! rm -f "$SWAP_OWNED"; then
+          warn "回滚清理归属标记 ${SWAP_OWNED} 失败（保留原备份以便安全恢复）"
+          swap_ok=0
+        fi
       else
         warn "回滚移除 ${SWAPFILE} 失败（保留归属标记 ${SWAP_OWNED}）"
         swap_ok=0
@@ -7951,7 +7980,7 @@ cmd_swap() {
           fi
         fi
       fi
-      if [ "${created_mem_bak:-0}" -eq 1 ] && [ "$mem_ok" -eq 1 ]; then
+      if [ "${created_mem_bak:-0}" -eq 1 ] && [ "$swap_ok" -eq 1 ] && [ "$mem_ok" -eq 1 ]; then
         rm -f "$SYSCTL_MEM_BACKUP"
       fi
       if [ "${fstab_added:-0}" -eq 1 ] && [ -f /etc/fstab ] && grep -qE '^/swapfile[[:space:]]' /etc/fstab 2>/dev/null; then
@@ -7972,36 +8001,45 @@ cmd_swap() {
       fi
     fi
   }
-  trap 'trap "" INT TERM; _cleanup_swap_interrupt; unset -f _cleanup_swap_interrupt; exit 130' INT
-  trap 'trap "" INT TERM; _cleanup_swap_interrupt; unset -f _cleanup_swap_interrupt; exit 143' TERM
+  _abort_swap_pre_mount() {
+    local reason="$1" rm_msg="已清理"
+    trap "" INT TERM
+    rm -f "$SWAPFILE" || rm_msg="清理 ${SWAPFILE} 失败，请手动删除"
+    [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"
+    cleanup_snapshot_if_idle
+    unset -f _cleanup_swap_interrupt _abort_swap_pre_mount
+    trap - INT TERM
+    die "${reason}（${rm_msg}）"
+  }
+  trap 'trap "" INT TERM; _cleanup_swap_interrupt; unset -f _cleanup_swap_interrupt _abort_swap_pre_mount; exit 130' INT
+  trap 'trap "" INT TERM; _cleanup_swap_interrupt; unset -f _cleanup_swap_interrupt _abort_swap_pre_mount; exit 143' TERM
   if [ "$(detect_root_fstype)" = "btrfs" ]; then
     if command -v btrfs >/dev/null 2>&1; then
       btrfs filesystem mkswapfile --size "${size_mb}m" "$SWAPFILE" >/dev/null 2>&1 || {
-        rm -f "$SWAPFILE"
-        install -m 600 /dev/null "$SWAPFILE" || { trap "" INT TERM; rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "创建 ${SWAPFILE}（600 权限）失败"; }
+        rm -f "$SWAPFILE" || _abort_swap_pre_mount "btrfs mkswapfile 失败且移除残留文件失败"
+        install -m 600 /dev/null "$SWAPFILE" || _abort_swap_pre_mount "创建 ${SWAPFILE}（600 权限）失败"
         command -v chattr >/dev/null 2>&1 && chattr +C "$SWAPFILE" 2>/dev/null || warn "btrfs 未能执行 chattr +C"
         btrfs property set "$SWAPFILE" compression none 2>/dev/null || true
-        dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none || { trap "" INT TERM; rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "dd 创建失败"; }
+        dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none || _abort_swap_pre_mount "dd 创建失败"
       }
     else
-      install -m 600 /dev/null "$SWAPFILE" || { trap "" INT TERM; rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "创建 ${SWAPFILE}（600 权限）失败"; }
+      install -m 600 /dev/null "$SWAPFILE" || _abort_swap_pre_mount "创建 ${SWAPFILE}（600 权限）失败"
       command -v chattr >/dev/null 2>&1 && chattr +C "$SWAPFILE" 2>/dev/null || warn "btrfs 未能执行 chattr +C"
-      dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none || { trap "" INT TERM; rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "dd 创建失败"; }
+      dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none || _abort_swap_pre_mount "dd 创建失败"
     fi
   else
-    install -m 600 /dev/null "$SWAPFILE" || { trap "" INT TERM; rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "创建 ${SWAPFILE}（600 权限）失败"; }
+    install -m 600 /dev/null "$SWAPFILE" || _abort_swap_pre_mount "创建 ${SWAPFILE}（600 权限）失败"
     fallocate -l "${size_mb}M" "$SWAPFILE" 2>/dev/null \
       || dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none \
-      || { trap "" INT TERM; rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "创建 swapfile 失败"; }
+      || _abort_swap_pre_mount "创建 swapfile 失败"
   fi
 
-  local _swap_rm_msg="已清理"
-  chmod 600 "$SWAPFILE" || { trap "" INT TERM; rm -f "$SWAPFILE" || _swap_rm_msg="清理 ${SWAPFILE} 失败，请手动删除"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "设置 ${SWAPFILE} 权限 600 失败（${_swap_rm_msg}）"; }
+  chmod 600 "$SWAPFILE" || _abort_swap_pre_mount "设置 ${SWAPFILE} 权限 600 失败"
   if ! mkswap "$SWAPFILE" >/dev/null 2>&1; then
-    trap "" INT TERM; rm -f "$SWAPFILE" || _swap_rm_msg="清理 ${SWAPFILE} 失败，请手动删除"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "mkswap 失败（${_swap_rm_msg}）"
+    _abort_swap_pre_mount "mkswap 失败"
   fi
   if ! swapon "$SWAPFILE" 2>&1; then
-    trap "" INT TERM; rm -f "$SWAPFILE" || _swap_rm_msg="清理 ${SWAPFILE} 失败，请手动删除"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "swapon 失败（${_swap_rm_msg}）"
+    _abort_swap_pre_mount "swapon 失败"
   fi
   if ! grep -qE '^/swapfile[[:space:]]' /etc/fstab 2>/dev/null; then
     if append_line_safe /etc/fstab '/swapfile none swap sw 0 0' 2>/dev/null; then
@@ -8018,16 +8056,16 @@ EOF
   then
     trap "" INT TERM
     _cleanup_swap_interrupt
-    unset -f _cleanup_swap_interrupt
+    unset -f _cleanup_swap_interrupt _abort_swap_pre_mount
     trap - INT TERM
     die "写入 ${SYSCTL_MEM} 失败"
   fi
   if ! { mkdir -p "$STATE_DIR" && : > "$SWAP_OWNED"; }; then
-    trap "" INT TERM; _cleanup_swap_interrupt; unset -f _cleanup_swap_interrupt; trap - INT TERM
+    trap "" INT TERM; _cleanup_swap_interrupt; unset -f _cleanup_swap_interrupt _abort_swap_pre_mount; trap - INT TERM
     die "写入归属标记 ${SWAP_OWNED} 失败，已回滚本次 Swap 改动"
   fi
   trap - INT TERM
-  unset -f _cleanup_swap_interrupt
+  unset -f _cleanup_swap_interrupt _abort_swap_pre_mount
 
   sysctl --system >/dev/null 2>&1 || true
   reapply_managed_sysctls
@@ -8126,7 +8164,10 @@ cmd_bbr() {
         fi
       fi
       if [ "${was_bbr_owned:-0}" -eq 0 ] && [ "$bbr_ok" -eq 1 ]; then
-        rm -f "$BBR_OWNED"
+        if ! rm -f "$BBR_OWNED"; then
+          warn "回滚清理归属标记 ${BBR_OWNED} 失败（保留原备份以便安全恢复）"
+          bbr_ok=0
+        fi
       fi
     fi
     if [ "$bbr_ok" -eq 1 ]; then
@@ -9131,7 +9172,7 @@ cmd_rollback() {
 
   if [ -f "$JOURNAL_BACKUP" ] || [ -L "$JOURNAL_BACKUP" ]; then
     if restore_file_atomic "$JOURNAL_BACKUP" "$JOURNAL_CONF" && rm -f "$JOURNAL_OWNED" && rm -f "$JOURNAL_BACKUP"; then
-      systemctl restart systemd-journald 9>&- 2>/dev/null || true
+      systemctl restart systemd-journald 9>&- 2>/dev/null || { warn "重启 systemd-journald 失败"; rb_warns=$(( rb_warns + 1 )); }
     else
       warn "恢复原 ${JOURNAL_CONF} 失败（保留原备份）"
       rb_warns=$(( rb_warns + 1 ))
@@ -9139,7 +9180,7 @@ cmd_rollback() {
   elif [ -f "$JOURNAL_OWNED" ]; then
     if rm -f "$JOURNAL_CONF"; then
       rm -f "$JOURNAL_OWNED" || { warn "清理归属标记 ${JOURNAL_OWNED} 失败"; rb_warns=$(( rb_warns + 1 )); }
-      systemctl restart systemd-journald 9>&- 2>/dev/null || true
+      systemctl restart systemd-journald 9>&- 2>/dev/null || { warn "重启 systemd-journald 失败"; rb_warns=$(( rb_warns + 1 )); }
     else
       warn "移除 ${JOURNAL_CONF} 失败（保留归属标记 ${JOURNAL_OWNED}）"
       rb_warns=$(( rb_warns + 1 ))
@@ -9177,14 +9218,23 @@ cmd_rollback() {
   if [ "$f2b_should_sync_svc" -eq 1 ]; then
     if [ "$snap_f2b_active" = "0" ] && [ "$snap_f2b_enabled" = "0" ]; then
       if systemctl is-active --quiet fail2ban 2>/dev/null || systemctl is-enabled --quiet fail2ban 2>/dev/null; then
-        systemctl stop fail2ban 9>&- 2>/dev/null || true
-        systemctl disable fail2ban 9>&- >/dev/null 2>&1 || true
-        info "已停止并禁用由 Foxvps 启用的 fail2ban"
+        local f2b_sd_ok=1
+        if systemctl is-active --quiet fail2ban 2>/dev/null; then
+          systemctl stop fail2ban 9>&- 2>/dev/null || { warn "停止 fail2ban 失败"; f2b_sd_ok=0; rb_warns=$(( rb_warns + 1 )); }
+        fi
+        if systemctl is-enabled --quiet fail2ban 2>/dev/null; then
+          systemctl disable fail2ban 9>&- >/dev/null 2>&1 || { warn "禁用 fail2ban 开机自启失败"; f2b_sd_ok=0; rb_warns=$(( rb_warns + 1 )); }
+        fi
+        [ "$f2b_sd_ok" -eq 1 ] && info "已停止并禁用由 Foxvps 启用的 fail2ban"
       fi
     elif [ "$snap_f2b_active" = "0" ] && [ "$snap_f2b_enabled" = "1" ]; then
       if systemctl is-active --quiet fail2ban 2>/dev/null; then
-        systemctl stop fail2ban 9>&- 2>/dev/null || true
-        info "已停止 fail2ban（按基线快照保留开机自启状态）"
+        if systemctl stop fail2ban 9>&- 2>/dev/null; then
+          info "已停止 fail2ban（按基线快照保留开机自启状态）"
+        else
+          warn "停止 fail2ban 失败"
+          rb_warns=$(( rb_warns + 1 ))
+        fi
       fi
     else
       local f2b_cfg_ok=0
@@ -9205,8 +9255,12 @@ cmd_rollback() {
           fi
         fi
         if [ "$snap_f2b_enabled" = "0" ] && systemctl is-enabled --quiet fail2ban 2>/dev/null; then
-          systemctl disable fail2ban 9>&- >/dev/null 2>&1 || true
-          info "已按基线快照取消 fail2ban 开机自启（保持当前运行状态）"
+          if systemctl disable fail2ban 9>&- >/dev/null 2>&1; then
+            info "已按基线快照取消 fail2ban 开机自启（保持当前运行状态）"
+          else
+            warn "取消 fail2ban 开机自启失败"
+            rb_warns=$(( rb_warns + 1 ))
+          fi
         fi
       elif systemctl is-active --quiet fail2ban 2>/dev/null || systemctl is-enabled --quiet fail2ban 2>/dev/null; then
         systemctl stop fail2ban 9>&- 2>/dev/null || true
@@ -9256,6 +9310,9 @@ cmd_rollback() {
 
   local rb_ports="" rb_p
   if [ "$include_ssh" -eq 1 ]; then
+    if [ ! -e "$SSH_SOCKET_BACKUP" ] && [ ! -L "$SSH_SOCKET_BACKUP" ] && { [ -e "${SSH_SOCKET_BACKUP}.legacy" ] || [ -L "${SSH_SOCKET_BACKUP}.legacy" ]; }; then
+      rm -f "${SSH_SOCKET_BACKUP}.legacy" || { warn "清理残留标记 ${SSH_SOCKET_BACKUP}.legacy 失败"; rb_warns=$(( rb_warns + 1 )); }
+    fi
     local has_ssh_bak=0
     if [ -e "$SSH_PORT_BACKUP" ] || [ -L "$SSH_PORT_BACKUP" ] || [ -e "${SSH_PORT_BACKUP}.absent" ] \
       || [ -e "$SSH_AUTH_BACKUP" ] || [ -L "$SSH_AUTH_BACKUP" ] || [ -e "${SSH_AUTH_BACKUP}.absent" ] \
@@ -9487,6 +9544,7 @@ cmd_rollback() {
               if [ "$rb_port_acted" -eq 2 ]; then rm -f "${SSH_PORT_BACKUP}.absent" || { warn "清理空标记 ${SSH_PORT_BACKUP}.absent 失败"; rb_warns=$(( rb_warns + 1 )); }; fi
               if [ "$rb_auth_acted" -eq 1 ]; then rm -f "$SSH_AUTH_BACKUP" || { warn "清理备份 ${SSH_AUTH_BACKUP} 失败"; rb_warns=$(( rb_warns + 1 )); }; fi
               if [ "$rb_auth_acted" -eq 2 ]; then rm -f "${SSH_AUTH_BACKUP}.absent" || { warn "清理空标记 ${SSH_AUTH_BACKUP}.absent 失败"; rb_warns=$(( rb_warns + 1 )); }; fi
+              # Unlink payload before .legacy so a failed unlink never strips .legacy and restores to the wrong drop-in path; orphaned .legacy is cleaned on retry or cmd_ssh_port.
               if [ "$rb_sock_acted" -eq 1 ]; then { rm -f "$SSH_SOCKET_BACKUP" && rm -f "${SSH_SOCKET_BACKUP}.legacy"; } || { warn "清理备份 ${SSH_SOCKET_BACKUP} 或 .legacy 标记失败"; rb_warns=$(( rb_warns + 1 )); }; fi
               if [ "$rb_sock_acted" -eq 2 ]; then rm -f "${SSH_SOCKET_BACKUP}.absent" || { warn "清理空标记 ${SSH_SOCKET_BACKUP}.absent 失败"; rb_warns=$(( rb_warns + 1 )); }; fi
               info "已还原 SSH 配置并重启（监听端口: ${final_ports}）"
@@ -9651,9 +9709,8 @@ cmd_rollback() {
       fi
     fi
   elif [ -f "$UFW_OWNED" ] || [ -f "$INIT_OWNED" ]; then
-    warn "未找到基线快照 ${SNAPSHOT}，无法自动恢复 UFW/时区/原 sysctl 参数"
+    warn "未找到基线快照 ${SNAPSHOT}，无法自动恢复 UFW/时区/原 sysctl 参数（保留托管标记以便恢复快照后重试）"
     rb_warns=$(( rb_warns + 1 ))
-    rm -f "$INIT_OWNED"
   fi
 
   reapply_managed_sysctls
