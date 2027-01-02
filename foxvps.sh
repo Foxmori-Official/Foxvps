@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.34 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.35 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.34"
+VERSION="2.5.35"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -419,7 +419,7 @@ except Exception:
 _ipv6_expand_words_awk() {
   local ip="${1:-}"
   [ -n "$ip" ] || return 1
-  LC_ALL=C awk -v ip="$ip" '
+  LC_ALL=C IP="$ip" awk '
     function hex2int(s,    i, c, v) {
       s = tolower(s)
       v = 0
@@ -443,6 +443,7 @@ _ipv6_expand_words_awk() {
       return 1
     }
     BEGIN {
+      ip = ENVIRON["IP"]
       if (ip !~ /^[0-9a-fA-F:.]+$/) exit 1
       if (ip ~ /:::/) exit 1
       if (ip == ":") exit 1
@@ -2054,7 +2055,7 @@ _is_local_script_file() {
 
 self_install_quiet() {
   [ "$(id -u)" -eq 0 ] || return 0
-  local src="${BASH_SOURCE[0]:-}" tmp="" bin_dir
+  local src="${BASH_SOURCE[0]:-}" bin_dir
   bin_dir="$(dirname "$INSTALL_BIN")"
   if _is_local_script_file "$src"; then
     if [ -f "$INSTALL_BIN" ] && { [ "$src" -ef "$INSTALL_BIN" ] || cmp -s "$src" "$INSTALL_BIN" 2>/dev/null; }; then
@@ -2069,11 +2070,16 @@ self_install_quiet() {
       fi
     fi
     mkdir -p "$bin_dir" 2>/dev/null || return 0
-    tmp="$(mktemp "${bin_dir}/.foxvps.XXXXXX")" || return 0
-    if cp -f "$src" "$tmp" 2>/dev/null && chmod 755 "$tmp" && mv -f "$tmp" "$INSTALL_BIN" 2>/dev/null; then
+    if (
+      tmp=""
+      trap 'rm -f "${tmp:-}"' EXIT
+      trap 'rm -f "${tmp:-}"; exit 130' INT
+      trap 'rm -f "${tmp:-}"; exit 143' TERM
+      tmp="$(mktemp "${bin_dir}/.foxvps.XXXXXX")" || exit 1
+      cp -f "$src" "$tmp" 2>/dev/null && chmod 755 "$tmp" && mv -f "$tmp" "$INSTALL_BIN" 2>/dev/null && { tmp=""; exit 0; }
+      exit 1
+    ); then
       ok "已安装全局命令 ${INSTALL_BIN}，以后直接输入 foxvps 即可打开"
-    else
-      rm -f "$tmp"
     fi
   elif [ ! -s "$INSTALL_BIN" ]; then
     info "当前以流式方式运行，未自动二次联网下载；如需安装全局命令 foxvps，可执行: curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 ${REPO_RAW_URL} -o ~/foxvps.sh && bash ~/foxvps.sh"
@@ -2957,7 +2963,7 @@ _ufw_emit_tuple_events() {
       if (s ~ /:/ && s != "::/0" && (s !~ /\// || s ~ /\/128$/)) return 1
       return 0
     }
-    BEGIN { count = 0 }
+    BEGIN { v4_dedup = 0; dedup_count = 0; raw_idx = 0; ev_n = 0 }
     {
       in_v6_file = (dual && ((ENVIRON["R4F"] != ENVIRON["R6F"] && FILENAME == ENVIRON["R6F"]) || NR != FNR)) ? 1 : 0
       raw = $0
@@ -2985,14 +2991,33 @@ _ufw_emit_tuple_events() {
       } else if (n == 9) {
         dapp = f[7]; sapp = f[8]; ifstr = f[9]
       }
-      if (dapp != "-" || sapp != "-") {
-        ak = in_v6_file " " (dapp != "-" ? dapp : tolower(dport)) " " tolower(dst) " " (sapp != "-" ? sapp : tolower(sport)) " " tolower(src) " " ifstr
-        if (ak in seen_ak) rnum = seen_ak[ak]
-        else { count++; seen_ak[ak] = count; rnum = count }
-      } else {
-        count++; rnum = count
+      ak = (dapp != "-" ? dapp : tolower(dport)) " " tolower(dst) " " (sapp != "-" ? sapp : tolower(sport)) " " tolower(src) " " ifstr
+      if (dual && !in_v6_file) {
+        if (dapp != "-" || sapp != "-") {
+          if (!(ak in seen_ak4)) { v4_dedup++; seen_ak4[ak] = v4_dedup }
+        } else {
+          v4_dedup++
+        }
+        next
       }
-      if (dual && !in_v6_file) next
+      raw_idx++
+      if (dapp != "-" || sapp != "-") {
+        if (ak in seen_ak) {
+          r_dedup = seen_ak[ak]
+          r_ins_raw = first_raw[ak]
+        } else {
+          dedup_count++
+          seen_ak[ak] = dedup_count
+          first_raw[ak] = raw_idx
+          r_dedup = dedup_count
+          r_ins_raw = raw_idx
+        }
+      } else {
+        dedup_count++
+        r_dedup = dedup_count
+        r_ins_raw = raw_idx
+      }
+      rnum = v4_dedup + r_dedup
       if (index(act_raw, ":") > 0) next
       if (tolower(ifstr) ~ /^(out|fwd)($|_)/ || index(ifstr, "!") > 0) next
       act = act_raw
@@ -3032,20 +3057,26 @@ _ufw_emit_tuple_events() {
         }
       } else if (mode == "blocking") {
         if (act == "allow") {
-          if (is_unrestricted) print rnum "\037ALLOW\037any"
-          else if (has_explicit_port || riface != "lo") print rnum "\037ALLOW_SCOPED\037" rsrc
-          else print rnum "\037ALLOW_BLANKET_LO\037" rsrc
+          if (is_unrestricted) ev_lines[++ev_n] = rnum "\037ALLOW\037any\037" raw_idx "\037" r_ins_raw
+          else if (has_explicit_port || riface != "lo") ev_lines[++ev_n] = rnum "\037ALLOW_SCOPED\037" rsrc "\037" raw_idx "\037" r_ins_raw
+          else ev_lines[++ev_n] = rnum "\037ALLOW_BLANKET_LO\037" rsrc "\037" raw_idx "\037" r_ins_raw
         } else if (act == "limit") {
-          if (is_unrestricted) print rnum "\037LIMIT_ANY\037any"
-          else if (has_explicit_port || riface != "lo") print rnum "\037LIMIT_RESTRICTED\037" rsrc
-          else print rnum "\037ALLOW_BLANKET_LO\037" rsrc
+          if (is_unrestricted) ev_lines[++ev_n] = rnum "\037LIMIT_ANY\037any\037" raw_idx "\037" r_ins_raw
+          else if (has_explicit_port || riface != "lo") ev_lines[++ev_n] = rnum "\037LIMIT_RESTRICTED\037" rsrc "\037" raw_idx "\037" r_ins_raw
+          else ev_lines[++ev_n] = rnum "\037ALLOW_BLANKET_LO\037" rsrc "\037" raw_idx "\037" r_ins_raw
         } else if (act == "deny" || act == "reject") {
           if (has_iface || !dst_is_any) dkind = "DENY_TARGET_SCOPED"
           else if (rhas_sp == "1") dkind = "DENY_SCOPED"
           else if (is_f2b) dkind = "F2B"
           else dkind = "DENY"
-          print rnum "\037" dkind "\037" rsrc
+          ev_lines[++ev_n] = rnum "\037" dkind "\037" rsrc "\037" raw_idx "\037" r_ins_raw
         }
+      }
+    }
+    END {
+      if (mode == "blocking") {
+        print "META\037" v4_dedup "\037" dedup_count
+        for (i = 1; i <= ev_n; i++) print ev_lines[i]
       }
     }
   ' "${files[@]}" 2>/dev/null || true
@@ -3842,8 +3873,15 @@ _ufw_first_blocking_num() {
   fi
   [ -n "$events" ] || return 1
   local blk_num="" seen_allow=0 seen_scoped_allow="" unsafe_after_blk=0 rarg1 rarg2 rarg3 _app_rc=0
+  local has_tuple_meta=0 v4_offset=0 total_dedup=0 pre_sens_raws="" blk_raw=0 blk_ins_raw=0 blk_dedup=0 actual_ins_raw=0 _sr=""
   while IFS=$'\037' read -r rnum ract rarg1 rarg2 rarg3; do
     [ -n "$rnum" ] || continue
+    if [ "$rnum" = "META" ]; then
+      has_tuple_meta=1
+      v4_offset="$ract"
+      total_dedup="$rarg1"
+      continue
+    fi
     rsrc="$rarg1"
     case "$ract" in
       ALLOW_APP)
@@ -3883,6 +3921,8 @@ _ufw_first_blocking_num() {
       fi
       if [ -n "$blk_num" ]; then
         unsafe_after_blk=1
+      elif [ "$has_tuple_meta" -eq 1 ]; then
+        pre_sens_raws+=" ${rarg2} "
       fi
     elif [ "$ract" = "ALLOW" ]; then
       seen_allow=1
@@ -3893,6 +3933,7 @@ _ufw_first_blocking_num() {
     elif [ "$ract" = "ALLOW_SCOPED" ] || [ "$ract" = "LIMIT_RESTRICTED" ]; then
       if [ -z "$blk_num" ]; then
         [ -z "$seen_scoped_allow" ] && seen_scoped_allow="$rnum"
+        [ "$has_tuple_meta" -eq 1 ] && pre_sens_raws+=" ${rarg2} "
       else
         unsafe_after_blk=1
       fi
@@ -3909,6 +3950,8 @@ _ufw_first_blocking_num() {
     elif [ "$ract" = "DENY_SCOPED" ]; then
       if [ -n "$blk_num" ]; then
         unsafe_after_blk=1
+      elif [ "$has_tuple_meta" -eq 1 ]; then
+        pre_sens_raws+=" ${rarg2} "
       fi
     elif [ "$ract" = "DENY_TARGET_SCOPED" ]; then
       if [ "$match_any_src" -eq 0 ]; then
@@ -3931,11 +3974,17 @@ _ufw_first_blocking_num() {
               printf 'SELF_DENY:%s\n' "$rnum"
               return 3
             fi
+            [ "$has_tuple_meta" -eq 1 ] && pre_sens_raws+=" ${rarg2} "
           elif [ -n "$seen_scoped_allow" ]; then
             printf 'UNSAFE_SCOPED_ALLOW:%s\n' "$seen_scoped_allow"
             return 2
           else
             blk_num="$rnum"
+            if [ "$has_tuple_meta" -eq 1 ]; then
+              blk_raw="$rarg2"
+              blk_ins_raw="$rarg3"
+              blk_dedup="$(( rnum - v4_offset ))"
+            fi
           fi
         elif [ "$rsrc" != "any" ]; then
           unsafe_after_blk=1
@@ -3947,6 +3996,18 @@ _ufw_first_blocking_num() {
     if [ "$unsafe_after_blk" -eq 1 ]; then
       printf 'UNSAFE_PRECEDING:%s\n' "$blk_num"
       return 2
+    fi
+    if [ "$has_tuple_meta" -eq 1 ]; then
+      actual_ins_raw="$blk_dedup"
+      [ "$blk_ins_raw" -le "$total_dedup" ] && actual_ins_raw="$blk_ins_raw"
+      for _sr in $pre_sens_raws; do
+        if [ "$_sr" -ge "$actual_ins_raw" ] && [ "$_sr" -lt "$blk_raw" ]; then
+          printf 'UNSAFE_PRECEDING:%s\n' "$blk_num"
+          return 2
+        fi
+      done
+      printf '%s\n' "$(( v4_offset + actual_ins_raw ))"
+      return 0
     fi
     printf '%s\n' "$blk_num"
     return 0
@@ -4309,8 +4370,15 @@ blk_idx = None
 seen_scoped_allow = None
 unsafe_after_blk = False
 seen_app_tuples = {}
+first_raw = {}
+pre_sens_raws = []
+blk_raw = None
+blk_ins_raw = None
+blk_dedup = None
+raw_idx = 0
 count = 0
 for tmp, comment_txt in target_rules:
+    raw_idx += 1
     action_raw = tmp[0].lower()
     proto = tmp[1].lower()
     dport = tmp[2].lower()
@@ -4330,13 +4398,17 @@ for tmp, comment_txt in target_rules:
         )
         if ak in seen_app_tuples:
             idx = seen_app_tuples[ak]
+            ins_raw = first_raw[ak]
         else:
             count += 1
             seen_app_tuples[ak] = count
+            first_raw[ak] = raw_idx
             idx = count
+            ins_raw = raw_idx
     else:
         count += 1
         idx = count
+        ins_raw = raw_idx
     if ":" in action_raw:
         continue
     action = re.sub(r"_log(-all)?$", "", action_raw)
@@ -4363,8 +4435,10 @@ for tmp, comment_txt in target_rules:
             break
         elif port_matches(dport, port):
             if blk_idx is None:
-                if (has_explicit_port or not is_lo_only) and seen_scoped_allow is None:
-                    seen_scoped_allow = offset + idx
+                if has_explicit_port or not is_lo_only:
+                    if seen_scoped_allow is None:
+                        seen_scoped_allow = offset + idx
+                    pre_sens_raws.append(raw_idx)
             else:
                 unsafe_after_blk = True
     elif action == "limit":
@@ -4374,8 +4448,10 @@ for tmp, comment_txt in target_rules:
             unsafe_after_blk = True
         elif port_matches(dport, port):
             if blk_idx is None:
-                if (has_explicit_port or not is_lo_only) and seen_scoped_allow is None:
-                    seen_scoped_allow = offset + idx
+                if has_explicit_port or not is_lo_only:
+                    if seen_scoped_allow is None:
+                        seen_scoped_allow = offset + idx
+                    pre_sens_raws.append(raw_idx)
             else:
                 unsafe_after_blk = True
     elif action in ("deny", "reject"):
@@ -4388,29 +4464,42 @@ for tmp, comment_txt in target_rules:
             elif sport != "any" or sapp != "-":
                 if blk_idx is not None:
                     unsafe_after_blk = True
+                else:
+                    pre_sens_raws.append(raw_idx)
             elif is_f2b_ban:
                 if blk_idx is None and cip and src_matches(cip, src):
                     print(f"SELF_F2B:{offset + idx}")
                     sys.exit(3)
                 if blk_idx is not None:
                     unsafe_after_blk = True
+                else:
+                    pre_sens_raws.append(raw_idx)
             elif not src_is_any:
                 if blk_idx is None and cip and src_matches(cip, src):
                     print(f"SELF_DENY:{offset + idx}")
                     sys.exit(3)
                 if blk_idx is not None:
                     unsafe_after_blk = True
+                else:
+                    pre_sens_raws.append(raw_idx)
             else:
                 if blk_idx is None:
                     if seen_scoped_allow is not None:
                         print(f"UNSAFE_SCOPED_ALLOW:{seen_scoped_allow}")
                         sys.exit(2)
                     blk_idx = offset + idx
+                    blk_raw = raw_idx
+                    blk_ins_raw = ins_raw
+                    blk_dedup = idx
 if blk_idx is not None:
     if unsafe_after_blk:
         print(f"UNSAFE_PRECEDING:{blk_idx}")
         sys.exit(2)
-    print(blk_idx)
+    actual_ins_raw = blk_ins_raw if blk_ins_raw <= count else blk_dedup
+    if any(actual_ins_raw <= sr < blk_raw for sr in pre_sens_raws):
+        print(f"UNSAFE_PRECEDING:{blk_idx}")
+        sys.exit(2)
+    print(offset + actual_ins_raw)
     sys.exit(0)
 sys.exit(1)
 PY
@@ -4925,14 +5014,17 @@ cmd_ufw() {
 }
 
 # ── 6. ssh-port（兼容 Ubuntu 24.04/26.04 ssh.socket 与 Debian ssh/sshd）─────
+_use_ssh_socket() {
+  systemctl is-active --quiet ssh.socket 2>/dev/null \
+    || { systemctl is-failed --quiet ssh.socket 2>/dev/null \
+         && ! systemctl is-active --quiet ssh.service 2>/dev/null \
+         && ! systemctl is-active --quiet sshd.service 2>/dev/null; }
+}
+
 restart_ssh_daemon() {
   local prefer_sock="${1:-0}"
   systemctl daemon-reload 9>&-
-  if [ "$prefer_sock" -eq 1 ] \
-    || systemctl is-active --quiet ssh.socket 2>/dev/null \
-    || { systemctl is-failed --quiet ssh.socket 2>/dev/null \
-         && ! systemctl is-active --quiet ssh.service 2>/dev/null \
-         && ! systemctl is-active --quiet sshd.service 2>/dev/null; }; then
+  if [ "$prefer_sock" -eq 1 ] || _use_ssh_socket; then
     systemctl reset-failed ssh.socket 9>&- 2>/dev/null || true
     systemctl stop ssh.service 9>&- 2>/dev/null || true
     systemctl restart ssh.socket 9>&-
@@ -5573,7 +5665,7 @@ cmd_ssh_port() {
   local old_ports had_conf=0 had_sock=0 had_leg_sock=0 port_tmp=""
   local other_ports="" need_sock_dropin=0 ufw_staged=0 ufw_mutated=0 need_v4=0
   local created_port_bak=0 created_sock_bak=0 ssh_mutated=0 sock_was_active=0
-  systemctl is-active --quiet ssh.socket 2>/dev/null && sock_was_active=1
+  _use_ssh_socket && sock_was_active=1
   old_ports="$(detect_ssh_ports)"
   port_tmp="$(mktemp -d)" || { cleanup_snapshot_if_idle; die "创建临时备份目录失败"; }
 
@@ -5739,7 +5831,7 @@ cmd_ssh_port() {
     fi
   fi
 
-  if systemctl is-active --quiet ssh.socket 2>/dev/null; then
+  if _use_ssh_socket; then
     if [ ! -x /usr/lib/systemd/system-generators/sshd-socket-generator ] \
       || [ -e /etc/systemd/system-generators/sshd-socket-generator ] || [ -L /etc/systemd/system-generators/sshd-socket-generator ] \
       || [ -e /run/systemd/system-generators/sshd-socket-generator ] || [ -L /run/systemd/system-generators/sshd-socket-generator ] \
@@ -6488,7 +6580,7 @@ cmd_ssh_key() {
     take_snapshot
 
     local had_auth=0 auth_tmp="" created_auth_bak=0 auth_mutated=0 auth_reloaded=0 auth_sock_was_active=0
-    systemctl is-active --quiet ssh.socket 2>/dev/null && auth_sock_was_active=1
+    _use_ssh_socket && auth_sock_was_active=1
     auth_tmp="$(mktemp -d)" || { cleanup_snapshot_if_idle; die "创建临时备份目录失败"; }
     if [ -f "$SSH_AUTH_CONF" ] || [ -L "$SSH_AUTH_CONF" ]; then
       had_auth=1
@@ -7728,8 +7820,12 @@ write_apt_sources() {
           rm -f "$wr_tmp"; _MIRROR_STAGE_TMP=""
           die "写入 ${extra_f} 暂存文件失败（可能磁盘空间不足）"
         fi
-        chmod --reference="$extra_f" "$wr_tmp" 2>/dev/null || chmod 644 "$wr_tmp" 2>/dev/null || true
-        chown --reference="$extra_f" "$wr_tmp" 2>/dev/null || true
+        if [ ! -L "$extra_f" ] && [ -f "$extra_f" ]; then
+          chmod --reference="$extra_f" "$wr_tmp" 2>/dev/null || chmod 644 "$wr_tmp" 2>/dev/null || true
+          chown --reference="$extra_f" "$wr_tmp" 2>/dev/null || true
+        else
+          chmod 644 "$wr_tmp" 2>/dev/null || true
+        fi
         mv -f "$wr_tmp" "$extra_f" || { rm -f "$wr_tmp"; _MIRROR_STAGE_TMP=""; die "写入 ${extra_f} 失败"; }
         _MIRROR_STAGE_TMP=""
         ;;
@@ -7790,7 +7886,7 @@ write_apt_sources() {
     if [ -n "$preserved_stanzas" ]; then
       warn "检测到 ${target_deb822} 包含非发行版或已禁用源段，已原样保留；如为旧自定义镜像请手动清理"
     fi
-    if [ -f "$target_deb822" ]; then
+    if [ ! -L "$target_deb822" ] && [ -f "$target_deb822" ]; then
       chmod --reference="$target_deb822" "$wr_tmp" 2>/dev/null || chmod 644 "$wr_tmp" 2>/dev/null || true
       chown --reference="$target_deb822" "$wr_tmp" 2>/dev/null || true
     else
@@ -7816,8 +7912,12 @@ write_apt_sources() {
         rm -f "$sl_tmp"; _MIRROR_STAGE_TMP=""
         die "写入 /etc/apt/sources.list 暂存文件失败（可能磁盘空间不足）"
       fi
-      chmod --reference=/etc/apt/sources.list "$sl_tmp" 2>/dev/null || chmod 644 "$sl_tmp" 2>/dev/null || true
-      chown --reference=/etc/apt/sources.list "$sl_tmp" 2>/dev/null || true
+      if [ ! -L /etc/apt/sources.list ] && [ -f /etc/apt/sources.list ]; then
+        chmod --reference=/etc/apt/sources.list "$sl_tmp" 2>/dev/null || chmod 644 "$sl_tmp" 2>/dev/null || true
+        chown --reference=/etc/apt/sources.list "$sl_tmp" 2>/dev/null || true
+      else
+        chmod 644 "$sl_tmp" 2>/dev/null || true
+      fi
       mv -f "$sl_tmp" /etc/apt/sources.list || { rm -f "$sl_tmp"; _MIRROR_STAGE_TMP=""; die "更新 /etc/apt/sources.list 失败"; }
       _MIRROR_STAGE_TMP=""
     fi
@@ -7875,7 +7975,7 @@ EOF
       fi
       warn "检测到 /etc/apt/sources.list 包含非标准发行版或第三方条目，已原样保留；如为多架构或旧自定义镜像请检查是否与新源重复"
     fi
-    if [ -f /etc/apt/sources.list ]; then
+    if [ ! -L /etc/apt/sources.list ] && [ -f /etc/apt/sources.list ]; then
       chmod --reference=/etc/apt/sources.list "$wr_tmp" 2>/dev/null || chmod 644 "$wr_tmp" 2>/dev/null || true
       chown --reference=/etc/apt/sources.list "$wr_tmp" 2>/dev/null || true
     else
@@ -8342,7 +8442,7 @@ cmd_rollback() {
           systemctl daemon-reload 9>&- 2>/dev/null || true
         }
         local rb_sock_was_active=0
-        systemctl is-active --quiet ssh.socket 2>/dev/null && rb_sock_was_active=1
+        _use_ssh_socket && rb_sock_was_active=1
         trap '_restore_rb_ssh_cur; [ "${ssh_restart_attempted:-0}" -eq 1 ] && { restart_ssh_daemon "${rb_sock_was_active:-0}" || true; }; unset -f _restore_rb_ssh_cur; rm -rf "${rb_ssh_tmp:-}"; trap - INT TERM; exit 130' INT
         trap '_restore_rb_ssh_cur; [ "${ssh_restart_attempted:-0}" -eq 1 ] && { restart_ssh_daemon "${rb_sock_was_active:-0}" || true; }; unset -f _restore_rb_ssh_cur; rm -rf "${rb_ssh_tmp:-}"; trap - INT TERM; exit 143' TERM
 
