@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.44 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.45 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.44"
+VERSION="2.5.45"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -2782,7 +2782,7 @@ cmd_journal() {
       ok "已恢复原 ${JOURNAL_CONF} 并重启 systemd-journald"
     elif [ -f "$JOURNAL_OWNED" ]; then
       if rm -f "$JOURNAL_CONF"; then
-        rm -f "$JOURNAL_OWNED"
+        rm -f "$JOURNAL_OWNED" || die "已移除 ${JOURNAL_CONF}，但清理归属标记 ${JOURNAL_OWNED} 失败"
         systemctl restart systemd-journald 9>&- 2>/dev/null || true
         ok "已移除 ${JOURNAL_CONF} 并重启 systemd-journald"
       else
@@ -2902,7 +2902,21 @@ ufw_src_matches_ip() {
   cip="$(normalize_client_ip "$1")"
   rsrc_l="$(ascii_lower "$rsrc")"
   case "$rsrc_l" in
-    ""|any|anywhere|0.0.0.0/0|::/0) return 0 ;;
+    ""|any|anywhere) return 0 ;;
+    0.0.0.0/0)
+      if [ -z "$cip" ]; then
+        [ "$mode" = "deny" ] && return 0 || return 1
+      fi
+      [[ "$cip" != *:* ]]
+      return $?
+      ;;
+    ::/0)
+      if [ -z "$cip" ]; then
+        [ "$mode" = "deny" ] && return 0 || return 1
+      fi
+      [[ "$cip" == *:* ]]
+      return $?
+      ;;
   esac
   [ -n "$cip" ] || return 1
   if [[ "$cip" == *%* ]]; then
@@ -2940,9 +2954,8 @@ try:
     net = ipaddress.ip_network(sys.argv[2], strict=False)
 except (ValueError, TypeError):
     sys.exit(2)
-hit = (addr.version == net.version and addr in net) or (raw_addr.version == net.version and raw_addr in net)
-if not hit and addr.version == 4 and net.version == 6 and net.prefixlen > 0 and net.overlaps(ipaddress.IPv6Network("::ffff:0:0/96")):
-    hit = (ipaddress.IPv6Address("::ffff:" + str(addr)) in net)
+# Linux iptables/ip6tables never match IPv4 packets against IPv6 CIDRs (including ::/1..::/96 and ::ffff:...)
+hit = (addr.version == net.version and addr in net)
 sys.exit(0 if hit else 1)
 ' "$ip_base" "$pat_base" >/dev/null 2>&1 || rc=$?
     case "$rc" in
@@ -2950,6 +2963,9 @@ sys.exit(0 if hit else 1)
       1) return 1 ;;
       *) [ "$mode" = "allow" ] && return 1 || return 0 ;;
     esac
+  fi
+  if { [[ "$ip_base" == *:* ]] && [[ "$pat_base" != *:* ]]; } || { [[ "$ip_base" != *:* ]] && [[ "$pat_base" == *:* ]]; }; then
+    return 1
   fi
   if [ "$mode" = "allow" ]; then
     return 1
@@ -4627,7 +4643,7 @@ def port_matches(spec, tp):
 
 def src_matches(client_ip, rsrc):
     sl = rsrc.lower()
-    if sl in ("", "any", "anywhere", "0.0.0.0/0", "::/0"):
+    if sl in ("", "any", "anywhere"):
         return True
     if not client_ip:
         return False
@@ -4653,10 +4669,8 @@ def src_matches(client_ip, rsrc):
         net = ipaddress.ip_network(pat_base, strict=False)
     except (ValueError, TypeError):
         return True
-    hit = (addr.version == net.version and addr in net) or (raw_addr.version == net.version and raw_addr in net)
-    if not hit and addr.version == 4 and net.version == 6 and net.prefixlen > 0 and net.overlaps(ipaddress.IPv6Network("::ffff:0:0/96")):
-        hit = (ipaddress.IPv6Address("::ffff:" + str(addr)) in net)
-    return hit
+    # Linux iptables/ip6tables never match IPv4 packets against IPv6 CIDRs
+    return (addr.version == net.version and addr in net)
 
 r4 = parse_tuples(r4_path)
 if fam == "v6":
@@ -6471,10 +6485,9 @@ try:
     net = ipaddress.ip_network(sys.argv[2], strict=False)
 except (ValueError, TypeError):
     sys.exit(2)
-hit = (addr.version == net.version and addr in net) or (raw_addr.version == net.version and raw_addr in net)
-# OpenSSH canohost.c:ipv64_normalise_mapped + addr.c:addr_netmatch: remapped IPv4 peers (AF_INET) do not match ::/0 (AF_INET6)
-if not hit and addr.version == 4 and net.version == 6 and net.prefixlen > 0 and net.overlaps(ipaddress.IPv6Network("::ffff:0:0/96")):
-    hit = (ipaddress.IPv6Address("::ffff:" + str(addr)) in net)
+# OpenSSH canohost.c:ipv64_normalise_mapped + addr.c:addr_netmatch:
+# IPv4-mapped IPv6 peers normalize to AF_INET and never match any AF_INET6 address/CIDR (::/0..::/96, ::ffff:...).
+hit = (addr.version == net.version and addr in net)
 sys.exit(0 if hit else 1)
 ' "$ip_base" "$pat_base" >/dev/null 2>&1 || rc=$?
       case "$rc" in
@@ -6483,6 +6496,12 @@ sys.exit(0 if hit else 1)
         *) [ "$mode" = "deny" ] && return 0 || return 1 ;;
       esac
     else
+      if [[ "$ip_base" != *:* ]] && [[ "$pat_base" == *:* ]]; then
+        return 1
+      fi
+      if [[ "$ip_base" == *:* ]] && [[ "$pat_base" != *:* ]] && [[ "$pat_base" =~ ^[0-9.]+/[0-9]+$ ]]; then
+        return 1
+      fi
       if [[ "$pat_base" != */* ]] && [[ "$pat_base" == *:* ]] && [[ "$ip_base" == *:* ]]; then
         local w_ip="" w_pat=""
         if w_ip="$(_ipv6_expand_words_awk "$ip_base")" && w_pat="$(_ipv6_expand_words_awk "$pat_base")"; then
@@ -6529,7 +6548,7 @@ ssh_host_matches_list() {
 }
 
 _split_ak_options() {
-  local s="$1" len i=0 ch in_q=0 esc=0 rest first_tok
+  local s="$1" len i=0 ch in_q=0 rest first_tok
   _AK_OPTS=""
   _AK_KEY=""
   s="${s#"${s%%[![:space:]]*}"}"
@@ -6543,10 +6562,10 @@ _split_ak_options() {
   len="${#s}"
   while [ "$i" -lt "$len" ]; do
     ch="${s:$i:1}"
-    if [ "$esc" -eq 1 ]; then
-      esc=0
-    elif [ "$ch" = "\\" ] && [ "$in_q" -eq 1 ]; then
-      esc=1
+    # Matches OpenSSH misc.c:opt_dequote(): only \" is escaped inside quotes; \\ is literal.
+    if [ "$in_q" -eq 1 ] && [ "$ch" = "\\" ] && [ $(( i + 1 )) -lt "$len" ] && [ "${s:$(( i + 1 )):1}" = '"' ]; then
+      i=$(( i + 2 ))
+      continue
     elif [ "$ch" = '"' ]; then
       in_q=$(( 1 - in_q ))
     elif [ "$in_q" -eq 0 ] && [[ "$ch" =~ [[:space:]] ]]; then
@@ -6562,25 +6581,28 @@ _split_ak_options() {
 }
 
 _ak_unquote_opt_val() {
-  local raw="$1" len i=1 ch esc=0 out=""
+  local raw="$1" len i=1 ch out="" closed=0
   _AK_UNQUOTED=""
   len="${#raw}"
   [ "$len" -ge 2 ] || return 1
-  [ "${raw:0:1}" = '"' ] && [ "${raw:$(( len - 1 )):1}" = '"' ] || return 1
-  while [ "$i" -lt $(( len - 1 )) ]; do
+  [ "${raw:0:1}" = '"' ] || return 1
+  # Matches OpenSSH misc.c:opt_dequote(): only \" is escaped inside quotes; \\ is literal.
+  while [ "$i" -lt "$len" ]; do
     ch="${raw:$i:1}"
-    if [ "$esc" -eq 1 ]; then
-      out+="$ch"; esc=0
-    elif [ "$ch" = "\\" ]; then
-      esc=1
+    if [ "$ch" = "\\" ] && [ $(( i + 1 )) -lt "$len" ] && [ "${raw:$(( i + 1 )):1}" = '"' ]; then
+      out+='"'
+      i=$(( i + 2 ))
+      continue
     elif [ "$ch" = '"' ]; then
-      return 1
+      [ "$i" -eq $(( len - 1 )) ] || return 1
+      closed=1
+      break
     else
       out+="$ch"
+      i=$(( i + 1 ))
     fi
-    i=$(( i + 1 ))
   done
-  [ "$esc" -eq 0 ] || return 1
+  [ "$closed" -eq 1 ] || return 1
   _AK_UNQUOTED="$out"
   return 0
 }
@@ -6589,9 +6611,13 @@ _ak_expiry_is_valid_future() {
   local raw="$1" ts now use_utc=0 _AK_UNQUOTED=""
   _ak_unquote_opt_val "$raw" || return 1
   raw="$_AK_UNQUOTED"
-  if [[ "$raw" =~ ([Zz])$ ]]; then
+  # Matches OpenSSH misc.c:parse_absolute_time(): accepts trailing Z or UTC (case-insensitive).
+  if [[ "$raw" =~ [Zz]$ ]]; then
     use_utc=1
-    raw="${raw%[Zz]}"
+    raw="${raw%?}"
+  elif [[ "$raw" =~ [Uu][Tt][Cc]$ ]]; then
+    use_utc=1
+    raw="${raw%???}"
   fi
   if [[ "$raw" =~ ^[0-9]{8}$ ]]; then
     ts="${raw}000000"
@@ -6677,8 +6703,11 @@ _ak_permit_is_valid() {
   if [ "$port" = "*" ]; then
     return 0
   fi
-  if [[ "$port" =~ ^[0-9]+$ ]]; then
-    p_nz="${port#${port%%[!0]*}}"
+  local port_s=""
+  port_s="${port#"${port%%[![:space:]]*}"}"
+  port_s="${port_s#+}"
+  if [[ "$port_s" =~ ^[0-9]+$ ]]; then
+    p_nz="${port_s#${port_s%%[!0]*}}"
     [ -n "$p_nz" ] || return 1
     [ "${#p_nz}" -le 5 ] && [ "$(( 10#$p_nz ))" -ge 1 ] && [ "$(( 10#$p_nz ))" -le 65535 ]
     return $?
@@ -6697,7 +6726,7 @@ _ak_permit_is_valid() {
 has_valid_authorized_key() {
   local ak="${1:-/root/.ssh/authorized_keys}" client_ip="${2:-}" use_shared_shadow="${3:-0}"
   local line blob shadowed=" " key_ok=0 _AK_OPTS="" _AK_KEY="" _AK_UNQUOTED=""
-  local i len ch in_q esc cur opt opt_l val is_restricted has_cmd allow_pty skip_line seen_from seen_cmd seen_principals from_mismatch
+  local i len ch in_q cur opt opt_l val is_restricted has_cmd allow_pty skip_line seen_from seen_cmd seen_principals from_mismatch
   [ "$use_shared_shadow" -eq 1 ] && shadowed="${_AK_SHADOWED:- }"
   [ -f "$ak" ] && [ ! -L "$ak" ] && [ -s "$ak" ] || return 1
   while IFS= read -r line || [ -n "$line" ]; do
@@ -6715,13 +6744,13 @@ has_valid_authorized_key() {
     is_restricted=0; has_cmd=0; allow_pty=1; skip_line=0; seen_from=0; seen_cmd=0; seen_principals=0; from_mismatch=0
     if [ -n "$_AK_OPTS" ]; then
       local -a _ak_opts=()
-      len="${#_AK_OPTS}"; i=0; in_q=0; esc=0; cur=""
+      len="${#_AK_OPTS}"; i=0; in_q=0; cur=""
       while [ "$i" -lt "$len" ]; do
         ch="${_AK_OPTS:$i:1}"
-        if [ "$esc" -eq 1 ]; then
-          cur+="$ch"; esc=0
-        elif [ "$ch" = "\\" ] && [ "$in_q" -eq 1 ]; then
-          cur+="$ch"; esc=1
+        if [ "$in_q" -eq 1 ] && [ "$ch" = "\\" ] && [ $(( i + 1 )) -lt "$len" ] && [ "${_AK_OPTS:$(( i + 1 )):1}" = '"' ]; then
+          cur+='\"'
+          i=$(( i + 2 ))
+          continue
         elif [ "$ch" = '"' ]; then
           cur+="$ch"; in_q=$(( 1 - in_q ))
         elif [ "$ch" = ',' ] && [ "$in_q" -eq 0 ]; then
@@ -6732,7 +6761,7 @@ has_valid_authorized_key() {
         i=$(( i + 1 ))
       done
       _ak_opts+=("$cur")
-      if [ "$in_q" -ne 0 ] || [ "$esc" -ne 0 ]; then
+      if [ "$in_q" -ne 0 ]; then
         skip_line=1
       else
         for opt in "${_ak_opts[@]}"; do
@@ -6794,7 +6823,8 @@ has_valid_authorized_key() {
               ;;
             environment=*)
               _AK_UNQUOTED=""
-              if ! _ak_unquote_opt_val "${opt#*=}" || [[ ! "$_AK_UNQUOTED" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+              # Matches OpenSSH misc.c:valid_env_name()
+              if ! _ak_unquote_opt_val "${opt#*=}" || [[ ! "$_AK_UNQUOTED" =~ ^[A-Za-z0-9_]+= ]]; then
                 skip_line=1; break
               fi
               ;;
@@ -6816,15 +6846,26 @@ has_valid_authorized_key() {
                 skip_line=1; break
               fi
               if [ "$(ascii_lower "$_AK_UNQUOTED")" != "any" ]; then
-                local _tun_nz=""
-                if [[ ! "$_AK_UNQUOTED" =~ ^[0-9]+$ ]]; then
-                  skip_line=1; break
-                fi
-                _tun_nz="${_AK_UNQUOTED#${_AK_UNQUOTED%%[!0]*}}"
-                [ -n "$_tun_nz" ] || _tun_nz="0"
-                # OpenSSH misc.h: SSH_TUNID_MAX = SSH_TUNID_ANY - 2 = 2147483645 (2147483646=ERR, 2147483647=ANY)
-                if [ "${#_tun_nz}" -gt 10 ] || [ "$(( 10#$_tun_nz ))" -gt 2147483645 ]; then
-                  skip_line=1; break
+                local _tun_s="" _tun_nz=""
+                # Matches OpenSSH misc.c:a2tun() via strtonum(0..SSH_TUNID_MAX) / strtoll():
+                # leading ASCII whitespace, optional '+', or '-0' (all-zero negative), range 0..2147483645.
+                _tun_s="${_AK_UNQUOTED#"${_AK_UNQUOTED%%[![:space:]]*}"}"
+                if [[ "$_tun_s" == -* ]]; then
+                  _tun_s="${_tun_s#-}"
+                  if [[ ! "$_tun_s" =~ ^0+$ ]]; then
+                    skip_line=1; break
+                  fi
+                else
+                  _tun_s="${_tun_s#+}"
+                  if [[ ! "$_tun_s" =~ ^[0-9]+$ ]]; then
+                    skip_line=1; break
+                  fi
+                  _tun_nz="${_tun_s#${_tun_s%%[!0]*}}"
+                  [ -n "$_tun_nz" ] || _tun_nz="0"
+                  # OpenSSH misc.h: SSH_TUNID_MAX = SSH_TUNID_ANY - 2 = 2147483645 (2147483646=ERR, 2147483647=ANY)
+                  if [ "${#_tun_nz}" -gt 10 ] || [ "$(( 10#$_tun_nz ))" -gt 2147483645 ]; then
+                    skip_line=1; break
+                  fi
                 fi
               fi
               ;;
@@ -7525,7 +7566,7 @@ cmd_zram() {
       swapoff /dev/zram0 || die "swapoff /dev/zram0 失败（可能物理内存不足无法收回），配置与托管标记未删除"
     fi
     [ -w /sys/block/zram0/reset ] && echo 1 > /sys/block/zram0/reset 2>/dev/null || true
-    local had_backup=0 mem_clean_ok=1
+    local had_backup=0 had_mem_backup=0 mem_clean_ok=1
     if [ -f "$ZRAM_BACKUP" ] || [ -L "$ZRAM_BACKUP" ]; then
       had_backup=1
       restore_file_atomic "$ZRAM_BACKUP" "$ZRAM_CONF" \
@@ -7534,7 +7575,8 @@ cmd_zram() {
       rm -f "$ZRAM_CONF" || die "移除 ${ZRAM_CONF} 失败（保留归属标记 ${ZRAM_OWNED}）"
     fi
     if [ -f "$SYSCTL_MEM_BACKUP" ] || [ -L "$SYSCTL_MEM_BACKUP" ]; then
-      if ! (restore_file_atomic "$SYSCTL_MEM_BACKUP" "$SYSCTL_MEM" && rm -f "$SYSCTL_MEM_BACKUP"); then
+      had_mem_backup=1
+      if ! restore_file_atomic "$SYSCTL_MEM_BACKUP" "$SYSCTL_MEM"; then
         warn "恢复原 ${SYSCTL_MEM} 失败（保留原备份 ${SYSCTL_MEM_BACKUP} 与归属标记 ${ZRAM_OWNED}）"
         mem_clean_ok=0
       fi
@@ -7553,11 +7595,19 @@ cmd_zram() {
     restore_vm_sysctl_from_snapshot
     if [ "$mem_clean_ok" -eq 1 ]; then
       if ! rm -f "$ZRAM_OWNED"; then
-        warn "清理归属标记 ${ZRAM_OWNED} 失败（保留原备份以便安全重试）"
+        if [ "$had_backup" -eq 1 ] || [ "$had_mem_backup" -eq 1 ]; then
+          warn "清理归属标记 ${ZRAM_OWNED} 失败（保留原备份以便安全重试）"
+        else
+          warn "清理归属标记 ${ZRAM_OWNED} 失败（请排查后重试）"
+        fi
         return 1
       fi
       if [ "$had_backup" -eq 1 ] && ! rm -f "$ZRAM_BACKUP"; then
         warn "清理原备份 ${ZRAM_BACKUP} 失败"
+        return 1
+      fi
+      if [ "$had_mem_backup" -eq 1 ] && ! rm -f "$SYSCTL_MEM_BACKUP"; then
+        warn "清理原备份 ${SYSCTL_MEM_BACKUP} 失败"
         return 1
       fi
       cleanup_snapshot_if_idle
@@ -7806,9 +7856,10 @@ cmd_swap() {
       fi
     fi
     rm -f "$SWAPFILE" || die "移除 ${SWAPFILE} 失败（保留归属标记 ${SWAP_OWNED}）"
-    local mem_clean_ok=1
+    local had_mem_backup=0 mem_clean_ok=1
     if [ -f "$SYSCTL_MEM_BACKUP" ] || [ -L "$SYSCTL_MEM_BACKUP" ]; then
-      if ! (restore_file_atomic "$SYSCTL_MEM_BACKUP" "$SYSCTL_MEM" && rm -f "$SYSCTL_MEM_BACKUP"); then
+      had_mem_backup=1
+      if ! restore_file_atomic "$SYSCTL_MEM_BACKUP" "$SYSCTL_MEM"; then
         warn "恢复原 ${SYSCTL_MEM} 失败（保留原备份 ${SYSCTL_MEM_BACKUP} 与归属标记 ${SWAP_OWNED}）"
         mem_clean_ok=0
       fi
@@ -7821,7 +7872,15 @@ cmd_swap() {
     restore_vm_sysctl_from_snapshot
     if [ "$mem_clean_ok" -eq 1 ]; then
       if ! rm -f "$SWAP_OWNED"; then
-        warn "清理归属标记 ${SWAP_OWNED} 失败"
+        if [ "$had_mem_backup" -eq 1 ]; then
+          warn "清理归属标记 ${SWAP_OWNED} 失败（保留原备份 ${SYSCTL_MEM_BACKUP} 以便安全重试）"
+        else
+          warn "清理归属标记 ${SWAP_OWNED} 失败"
+        fi
+        return 1
+      fi
+      if [ "$had_mem_backup" -eq 1 ] && ! rm -f "$SYSCTL_MEM_BACKUP"; then
+        warn "清理原备份 ${SYSCTL_MEM_BACKUP} 失败"
         return 1
       fi
       cleanup_snapshot_if_idle
@@ -7936,12 +7995,13 @@ cmd_swap() {
       || { trap "" INT TERM; rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "创建 swapfile 失败"; }
   fi
 
-  chmod 600 "$SWAPFILE" || { trap "" INT TERM; rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "设置 ${SWAPFILE} 权限 600 失败，已清理"; }
+  local _swap_rm_msg="已清理"
+  chmod 600 "$SWAPFILE" || { trap "" INT TERM; rm -f "$SWAPFILE" || _swap_rm_msg="清理 ${SWAPFILE} 失败，请手动删除"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "设置 ${SWAPFILE} 权限 600 失败（${_swap_rm_msg}）"; }
   if ! mkswap "$SWAPFILE" >/dev/null 2>&1; then
-    trap "" INT TERM; rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "mkswap 失败，已清理"
+    trap "" INT TERM; rm -f "$SWAPFILE" || _swap_rm_msg="清理 ${SWAPFILE} 失败，请手动删除"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "mkswap 失败（${_swap_rm_msg}）"
   fi
   if ! swapon "$SWAPFILE" 2>&1; then
-    trap "" INT TERM; rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "swapon 失败，已清理"
+    trap "" INT TERM; rm -f "$SWAPFILE" || _swap_rm_msg="清理 ${SWAPFILE} 失败，请手动删除"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "swapon 失败（${_swap_rm_msg}）"
   fi
   if ! grep -qE '^/swapfile[[:space:]]' /etc/fstab 2>/dev/null; then
     if append_line_safe /etc/fstab '/swapfile none swap sw 0 0' 2>/dev/null; then
@@ -9013,7 +9073,7 @@ cmd_rollback() {
     fi
   elif [ -f "$BBR_OWNED" ]; then
     if rm -f "$SYSCTL_BBR"; then
-      rm -f "$BBR_OWNED"
+      rm -f "$BBR_OWNED" || { warn "清理归属标记 ${BBR_OWNED} 失败"; rb_warns=$(( rb_warns + 1 )); }
       touched_bbr=1
     else
       warn "移除 ${SYSCTL_BBR} 失败（保留归属标记 ${BBR_OWNED}）"
@@ -9078,7 +9138,7 @@ cmd_rollback() {
     fi
   elif [ -f "$JOURNAL_OWNED" ]; then
     if rm -f "$JOURNAL_CONF"; then
-      rm -f "$JOURNAL_OWNED"
+      rm -f "$JOURNAL_OWNED" || { warn "清理归属标记 ${JOURNAL_OWNED} 失败"; rb_warns=$(( rb_warns + 1 )); }
       systemctl restart systemd-journald 9>&- 2>/dev/null || true
     else
       warn "移除 ${JOURNAL_CONF} 失败（保留归属标记 ${JOURNAL_OWNED}）"
@@ -9104,7 +9164,7 @@ cmd_rollback() {
     fi
   elif [ -f "$F2B_OWNED" ]; then
     if rm -f "$F2B_CONF"; then
-      rm -f "$F2B_OWNED"
+      rm -f "$F2B_OWNED" || { warn "清理归属标记 ${F2B_OWNED} 失败"; rb_warns=$(( rb_warns + 1 )); }
       f2b_removed_managed=1
       f2b_should_sync_svc=1
     else
@@ -9423,12 +9483,12 @@ cmd_rollback() {
             if [ "$rb_port_cnt" -gt 0 ] && [ "$rb_listen_ok" -eq 1 ] && { [ "$rb_need_v4" -eq 0 ] || [ "$rb_v4_ok" -eq 1 ]; }; then
               trap 'rm -rf "${rb_ssh_tmp:-}"; exit 130' INT
               trap 'rm -rf "${rb_ssh_tmp:-}"; exit 143' TERM
-              [ "$rb_port_acted" -eq 1 ] && rm -f "$SSH_PORT_BACKUP"
-              [ "$rb_port_acted" -eq 2 ] && rm -f "${SSH_PORT_BACKUP}.absent"
-              [ "$rb_auth_acted" -eq 1 ] && rm -f "$SSH_AUTH_BACKUP"
-              [ "$rb_auth_acted" -eq 2 ] && rm -f "${SSH_AUTH_BACKUP}.absent"
-              [ "$rb_sock_acted" -eq 1 ] && rm -f "$SSH_SOCKET_BACKUP" "${SSH_SOCKET_BACKUP}.legacy"
-              [ "$rb_sock_acted" -eq 2 ] && rm -f "${SSH_SOCKET_BACKUP}.absent"
+              if [ "$rb_port_acted" -eq 1 ]; then rm -f "$SSH_PORT_BACKUP" || { warn "清理备份 ${SSH_PORT_BACKUP} 失败"; rb_warns=$(( rb_warns + 1 )); }; fi
+              if [ "$rb_port_acted" -eq 2 ]; then rm -f "${SSH_PORT_BACKUP}.absent" || { warn "清理空标记 ${SSH_PORT_BACKUP}.absent 失败"; rb_warns=$(( rb_warns + 1 )); }; fi
+              if [ "$rb_auth_acted" -eq 1 ]; then rm -f "$SSH_AUTH_BACKUP" || { warn "清理备份 ${SSH_AUTH_BACKUP} 失败"; rb_warns=$(( rb_warns + 1 )); }; fi
+              if [ "$rb_auth_acted" -eq 2 ]; then rm -f "${SSH_AUTH_BACKUP}.absent" || { warn "清理空标记 ${SSH_AUTH_BACKUP}.absent 失败"; rb_warns=$(( rb_warns + 1 )); }; fi
+              if [ "$rb_sock_acted" -eq 1 ]; then { rm -f "$SSH_SOCKET_BACKUP" && rm -f "${SSH_SOCKET_BACKUP}.legacy"; } || { warn "清理备份 ${SSH_SOCKET_BACKUP} 或 .legacy 标记失败"; rb_warns=$(( rb_warns + 1 )); }; fi
+              if [ "$rb_sock_acted" -eq 2 ]; then rm -f "${SSH_SOCKET_BACKUP}.absent" || { warn "清理空标记 ${SSH_SOCKET_BACKUP}.absent 失败"; rb_warns=$(( rb_warns + 1 )); }; fi
               info "已还原 SSH 配置并重启（监听端口: ${final_ports}）"
               if [ "$f2b_restored_from_backup" -eq 0 ] && { systemctl is-active --quiet fail2ban 2>/dev/null || systemctl is-enabled --quiet fail2ban 2>/dev/null; }; then
                 if [ -f "$F2B_OWNED" ] && [ -f "$F2B_CONF" ]; then
@@ -9476,10 +9536,10 @@ cmd_rollback() {
     source "$SNAPSHOT"
     if [ "$ufw_will_disable" -eq 1 ]; then
       if ! command -v ufw >/dev/null 2>&1; then
-        rm -f "$UFW_OWNED"
-        warn "未检测到 ufw 命令（可能已被手动卸载），无法执行 ufw disable，已清理过期的托管标记"
+        rm -f "$UFW_OWNED" || { warn "清理归属标记 ${UFW_OWNED} 失败"; rb_warns=$(( rb_warns + 1 )); }
+        warn "未检测到 ufw 命令（可能已被手动卸载），无法执行 ufw disable，已尝试清理过期的托管标记"
       elif ufw --force disable >/dev/null 2>&1; then
-        rm -f "$UFW_OWNED"
+        rm -f "$UFW_OWNED" || { warn "清理归属标记 ${UFW_OWNED} 失败"; rb_warns=$(( rb_warns + 1 )); }
         info "已关闭由 Foxvps 开启的 UFW 防火墙"
       else
         warn "关闭 UFW 防火墙失败（保留标记 ${UFW_OWNED}），正在兜底放行当前 SSH 端口"
@@ -9495,8 +9555,8 @@ cmd_rollback() {
         done
       fi
     elif [ -f "$UFW_OWNED" ]; then
-      rm -f "$UFW_OWNED"
-      info "基线快照记录 UFW 原本已启用，保留 UFW 运行并已清理托管标记"
+      rm -f "$UFW_OWNED" || { warn "清理归属标记 ${UFW_OWNED} 失败"; rb_warns=$(( rb_warns + 1 )); }
+      info "基线快照记录 UFW 原本已启用，保留 UFW 运行并已尝试清理托管标记"
     fi
     local init_tz_done=1
     if [ "$touched_init" -eq 1 ] && [ -n "${TIMEZONE:-}" ]; then
@@ -9519,7 +9579,9 @@ cmd_rollback() {
         fi
       fi
     fi
-    [ "$init_tz_done" -eq 1 ] && rm -f "$INIT_OWNED"
+    if [ "$init_tz_done" -eq 1 ]; then
+      rm -f "$INIT_OWNED" || { warn "清理归属标记 ${INIT_OWNED} 失败"; rb_warns=$(( rb_warns + 1 )); }
+    fi
     local tcp_sets_cc=0 tcp_sets_qdisc=0
     if [ -f "$SYSCTL_TCP" ]; then
       LC_ALL=C awk '/^[[:space:]]*net\.ipv4\.tcp_congestion_control[[:space:]]*=/ {hit=1} END{exit !hit}' "$SYSCTL_TCP" 2>/dev/null && tcp_sets_cc=1
@@ -9656,7 +9718,11 @@ cmd_uninstall() {
   done
   if [ "$yes" -eq 0 ]; then
     require_confirm "确认卸载 ${INSTALL_BIN}？" n "$yes"
-    confirm "卸载前是否先执行回滚（还原配置与时区、关闭由 Foxvps 开启的 UFW；默认保留 SSH 和 Swap）？" n && (cmd_rollback --yes) || true
+    if confirm "卸载前是否先执行回滚（还原配置与时区、关闭由 Foxvps 开启的 UFW；默认保留 SSH 和 Swap）？" n; then
+      if ! (cmd_rollback --yes); then
+        die "回滚未完全成功，已中止卸载并保留 ${INSTALL_BIN}，请排查后重试 foxvps rollback 或 foxvps uninstall"
+      fi
+    fi
   fi
   rm -f "$INSTALL_BIN" || die "移除 ${INSTALL_BIN} 失败（可能位于只读文件系统或被锁定）"
   ok "已移除 ${INSTALL_BIN}（快照目录 ${STATE_DIR} 已保留，如需清理可手动删除）"
