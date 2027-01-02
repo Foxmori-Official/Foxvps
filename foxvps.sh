@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.24 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.25 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.24"
+VERSION="2.5.25"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -2671,19 +2671,15 @@ ufw_has_scoped_allow() {
         if (is_ipv6(s)) return 1
         return 0
       }
-      function port_matches_spec(to_s, tp,    tl, n, dt, spec, k, parts, rng) {
+      function port_matches_spec(to_s, tp,    tl, n, k, parts, rng) {
         tl = tolower(trim(to_s))
         if (tl == "" || tl == "anywhere" || tl == "any") return 1
+        if (tl ~ /[[:space:]]/) return 0
+        if (tl ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 0
+        sub(/\/tcp$/, "", tl)
+        if (tl == "" || tl == "anywhere" || tl == "any") return 1
         if (tp == 22 && (tl == "ssh" || tl == "openssh")) return 1
-        n = split(tl, dt, /[[:space:]]+/)
-        spec = (n >= 2) ? dt[n] : dt[1]
-        if (spec == "anywhere" || spec == "any") return 1
-        if (spec ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 0
-        if (n == 1 && is_ip_cidr(spec)) return 1
-        sub(/\/tcp$/, "", spec)
-        if (spec == "" || spec == "anywhere" || spec == "any") return 1
-        if (tp == 22 && (spec == "ssh" || spec == "openssh")) return 1
-        n = split(spec, parts, ",")
+        n = split(tl, parts, ",")
         for (k = 1; k <= n; k++) {
           if (parts[k] ~ /^[0-9]+$/ && (parts[k] + 0) == (tp + 0)) return 1
           if (tp == 22 && parts[k] == "ssh") return 1
@@ -2696,6 +2692,7 @@ ufw_has_scoped_allow() {
       }
       function is_unrestricted_allow_to(to_s, tp,    tl) {
         tl = tolower(trim(to_s))
+        if (tl == "") return 0
         if (tl == "anywhere" || tl == "anywhere/tcp") return 1
         if (tl ~ /[[:space:]]/) return 0
         if (tl ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 0
@@ -2754,7 +2751,7 @@ ufw_has_scoped_allow() {
         }
         ps_l = tolower(ps_orig)
         has_explicit_port = (ps_l != "" && ps_l != "anywhere" && ps_l != "any" && ps_l != "anywhere/tcp") ? 1 : 0
-        matched = port_matches_spec(to_part, p)
+        matched = port_matches_spec(ps_orig, p)
         is_unknown_app = (!matched && has_explicit_port && ps_l !~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/ && !is_port_spec(ps_l)) ? 1 : 0
         is_unrestricted = (!to_has_iface && !from_has_iface && !to_has_dst_ip && from_is_any_unrestricted && !from_has_src_port_or_app) ? 1 : 0
         if (act == "DENY" || act == "REJECT") {
@@ -3080,23 +3077,15 @@ _ufw_first_blocking_num() {
       if (is_ipv6(s)) return 1
       return 0
     }
-    function port_matches_spec(to_s, tp,    tl, n, dt, spec, k, parts, rng) {
+    function port_matches_spec(to_s, tp,    tl, n, k, parts, rng) {
       tl = tolower(trim(to_s))
       if (tl == "" || tl == "anywhere" || tl == "any") return 1
+      if (tl ~ /[[:space:]]/) return 0
+      if (tl ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 0
+      sub(/\/tcp$/, "", tl)
+      if (tl == "" || tl == "anywhere" || tl == "any") return 1
       if (tp == 22 && (tl == "ssh" || tl == "openssh")) return 1
-      n = split(tl, dt, /[[:space:]]+/)
-      if (n >= 2) {
-        spec = dt[n]
-      } else {
-        spec = dt[1]
-      }
-      if (spec == "anywhere" || spec == "any") return 1
-      if (spec ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 0
-      if (n == 1 && is_ip_cidr(spec)) return 1
-      sub(/\/tcp$/, "", spec)
-      if (spec == "" || spec == "anywhere" || spec == "any") return 1
-      if (tp == 22 && (spec == "ssh" || spec == "openssh")) return 1
-      n = split(spec, parts, ",")
+      n = split(tl, parts, ",")
       for (k = 1; k <= n; k++) {
         if (parts[k] ~ /^[0-9]+$/ && (parts[k] + 0) == (tp + 0)) return 1
         if (tp == 22 && parts[k] == "ssh") return 1
@@ -3109,6 +3098,7 @@ _ufw_first_blocking_num() {
     }
     function is_unrestricted_allow_to(to_s, tp,    tl) {
       tl = tolower(trim(to_s))
+      if (tl == "") return 0
       if (tl == "anywhere" || tl == "anywhere/tcp") return 1
       if (tl ~ /[[:space:]]/) return 0
       if (tl ~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) return 0
@@ -3195,7 +3185,7 @@ _ufw_first_blocking_num() {
       }
       ps_l = tolower(ps_orig)
       has_explicit_port = (ps_l != "" && ps_l != "anywhere" && ps_l != "any" && ps_l != "anywhere/tcp") ? 1 : 0
-      matched = port_matches_spec(to_part, p)
+      matched = port_matches_spec(ps_orig, p)
       is_unknown_app = (!matched && has_explicit_port \
         && ps_l !~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/ \
         && !is_port_spec(ps_l)) ? 1 : 0
@@ -4579,7 +4569,7 @@ ufw_has_anywhere_allow() {
 }
 
 _ssh_socket_is_v6_only() {
-  local sock_cur cur_bv6 sys_v6only="0" v6_is_only=0 sline stok seen_v6=0
+  local sock_cur cur_bv6 sys_v6only="0" v6_is_only=0 sline stok stok_l seen_v6=0
   local -a sock_toks=()
   sock_cur="$(LC_ALL=C systemctl show -p Listen --value ssh.socket 2>/dev/null || true)"
   cur_bv6="$(LC_ALL=C systemctl show -p BindIPv6Only --value ssh.socket 2>/dev/null || true)"
@@ -4592,6 +4582,10 @@ _ssh_socket_is_v6_only() {
     read -r -a sock_toks <<< "$sline"
     for stok in "${sock_toks[@]}"; do
       [[ "$stok" == "("* ]] && continue
+      stok_l="$(ascii_lower "$stok")"
+      if [[ "$stok_l" =~ ^127\. ]] || [[ "$stok_l" =~ ^\[?::1\]?: ]] || [[ "$stok_l" =~ ^\[?::ffff:127\. ]]; then
+        continue
+      fi
       if [[ "$stok" =~ ^[0-9]+$ ]] || [[ "$stok" =~ ^\*:[0-9]+$ ]] || [[ "$stok" =~ ^0\.0\.0\.0:[0-9]+$ ]] || [[ "$stok" =~ ^[^:\[]+:[0-9]+$ ]]; then
         return 1
       elif [[ "$stok" =~ ^\[::\]:[0-9]+$ ]]; then
@@ -4798,7 +4792,12 @@ cmd_ssh_port() {
   fi
 
   if systemctl is-active --quiet ssh.socket 2>/dev/null; then
-    if [ ! -x /usr/lib/systemd/system-generators/sshd-socket-generator ]; then
+    if [ ! -x /usr/lib/systemd/system-generators/sshd-socket-generator ] \
+      || [ -e /etc/systemd/system-generators/sshd-socket-generator ] || [ -L /etc/systemd/system-generators/sshd-socket-generator ] \
+      || [ -e /run/systemd/system-generators/sshd-socket-generator ] || [ -L /run/systemd/system-generators/sshd-socket-generator ] \
+      || [ -e /usr/local/lib/systemd/system-generators/sshd-socket-generator ] || [ -L /usr/local/lib/systemd/system-generators/sshd-socket-generator ] \
+      || [ -e /etc/systemd/system/ssh.socket ] || [ -L /etc/systemd/system/ssh.socket ] \
+      || [ -e /run/systemd/system/ssh.socket ] || [ -L /run/systemd/system/ssh.socket ]; then
       need_sock_dropin=1
     else
       local sd df
