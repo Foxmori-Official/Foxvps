@@ -13,6 +13,8 @@
 
 适用系统：`Debian 12 / 13`、`Ubuntu 24.04 / 26.04 LTS`。默认以 `root` 运行（普通用户先执行 `sudo -i`）。
 
+<sub>[狐森 Foxmori](https://foxmori.com) 开源工具系列：[`Foxvps`](https://github.com/Foxmori-Official/Foxvps) · [`Foxdown`](https://github.com/Foxmori-Official/Foxdown) · [`Foxmind`](https://github.com/Foxmori-Official/Foxmind) · [`Foxtranslate`](https://github.com/Foxmori-Official/Foxtranslate)</sub>
+
 ## 界面预览
 
 启动后顶部显示像素狐标志与本机摘要卡片，下方保留 6 项主菜单（自动随 GitHub 深色 / 浅色主题切换预览；终端内支持 `NO_COLOR=1` 与 `FOXVPS_ASCII=1` 降级）：
@@ -153,5 +155,3 @@ BBRv3 尚未进入 Linux 主线内核，安装需替换内核并改写引导，�
 ---
 
 使用问题与系统兼容反馈请提 [Issues](https://github.com/Foxmori-Official/Foxvps/issues)，更新记录见 [Releases](https://github.com/Foxmori-Official/Foxvps/releases)。本项目以 [AGPL-3.0-or-later](LICENSE) 许可证开源。
-
-<sub>[狐森 Foxmori](https://foxmori.com) 开源工具系列：[`Foxvps`](https://github.com/Foxmori-Official/Foxvps) · [`Foxdown`](https://github.com/Foxmori-Official/Foxdown) · [`Foxmind`](https://github.com/Foxmori-Official/Foxmind) · [`Foxtranslate`](https://github.com/Foxmori-Official/Foxtranslate)</sub>
