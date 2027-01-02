@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.41 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.42 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.41"
+VERSION="2.5.42"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -634,7 +634,7 @@ replace_file_atomic() (
         stage=""
         return 0
       fi
-    elif [ -z "$stage" ]; then
+    elif [ -z "$stage" ] && [ -f "$src_tmp" ] && [ -r "$src_tmp" ]; then
       if cat "$src_tmp" > "$target" 2>/dev/null; then
         return 0
       fi
@@ -715,7 +715,7 @@ restore_file_atomic() (
         tmp=""
         return 0
       fi
-    elif [ -z "$tmp" ] && [ -f "$src" ]; then
+    elif [ -z "$tmp" ] && [ -f "$src" ] && [ -r "$src" ]; then
       if cat "$src" > "$target" 2>/dev/null; then
         return 0
       fi
@@ -2603,7 +2603,7 @@ cmd_auto() {
   if [ "$is_ctr" -eq 1 ]; then
     (cmd_ufw --yes) || { warn "容器环境启用 UFW 失败（可能缺少 NET_ADMIN 权限），继续执行其余项"; auto_warns=$(( auto_warns + 1 )); }
   else
-    cmd_ufw --yes
+    (cmd_ufw --yes) || exit $?
   fi
   [ "$do_f2b" -eq 1 ] && { (cmd_fail2ban --port auto) || { warn "Fail2ban 未能即时就绪，请稍后运行 fail2ban-client status sshd 复核"; auto_warns=$(( auto_warns + 1 )); }; }
 
@@ -2781,9 +2781,13 @@ cmd_journal() {
       systemctl restart systemd-journald 9>&- 2>/dev/null || true
       ok "已恢复原 ${JOURNAL_CONF} 并重启 systemd-journald"
     elif [ -f "$JOURNAL_OWNED" ]; then
-      rm -f "$JOURNAL_CONF" "$JOURNAL_OWNED"
-      systemctl restart systemd-journald 9>&- 2>/dev/null || true
-      ok "已移除 ${JOURNAL_CONF} 并重启 systemd-journald"
+      if rm -f "$JOURNAL_CONF"; then
+        rm -f "$JOURNAL_OWNED"
+        systemctl restart systemd-journald 9>&- 2>/dev/null || true
+        ok "已移除 ${JOURNAL_CONF} 并重启 systemd-journald"
+      else
+        die "移除 ${JOURNAL_CONF} 失败（保留归属标记 ${JOURNAL_OWNED}）"
+      fi
     else
       info "未检测到 Foxvps 创建的日志上限配置，跳过"
     fi
@@ -2795,39 +2799,54 @@ cmd_journal() {
   [[ "$max_file" =~ ^[1-9][0-9]*[KMG]$ ]] || die "--file 格式示例: 50M（必须大于 0）"
   take_snapshot
 
-  local created_journal_bak=0 was_journal_owned=0
+  local created_journal_bak=0 was_journal_owned=0 journal_mutated=0 journal_committed=0
   [ -f "$JOURNAL_OWNED" ] && was_journal_owned=1
+  _rollback_journal_attempt() {
+    [ "${journal_committed:-0}" -eq 1 ] && return 0
+    if [ "${journal_mutated:-0}" -eq 1 ]; then
+      if [ "${created_journal_bak:-0}" -eq 1 ] && { [ -f "$JOURNAL_BACKUP" ] || [ -L "$JOURNAL_BACKUP" ]; }; then
+        restore_file_atomic "$JOURNAL_BACKUP" "$JOURNAL_CONF" && rm -f "$JOURNAL_BACKUP" || true
+      elif [ "${was_journal_owned:-0}" -eq 0 ]; then
+        rm -f "$JOURNAL_CONF" || true
+      fi
+    elif [ "${created_journal_bak:-0}" -eq 1 ]; then
+      rm -f "$JOURNAL_BACKUP"
+    fi
+    cleanup_snapshot_if_idle
+  }
+  trap 'trap "" INT TERM; _rollback_journal_attempt; unset -f _rollback_journal_attempt' EXIT
+  trap 'trap "" INT TERM; trap - EXIT; _rollback_journal_attempt; unset -f _rollback_journal_attempt; exit 130' INT
+  trap 'trap "" INT TERM; trap - EXIT; _rollback_journal_attempt; unset -f _rollback_journal_attempt; exit 143' TERM
+
   if { [ -f "$JOURNAL_CONF" ] || [ -L "$JOURNAL_CONF" ]; } && [ ! -f "$JOURNAL_BACKUP" ] && [ ! -L "$JOURNAL_BACKUP" ] && [ ! -f "$JOURNAL_OWNED" ]; then
     if ! backup_file_atomic "$JOURNAL_CONF" "$JOURNAL_BACKUP"; then
-      cleanup_snapshot_if_idle
+      trap "" INT TERM; _rollback_journal_attempt; trap - EXIT INT TERM; unset -f _rollback_journal_attempt
       die "备份原 ${JOURNAL_CONF} 失败，已中止修改"
     fi
     created_journal_bak=1
   fi
   if ! mkdir -p "$(dirname "$JOURNAL_CONF")" "$STATE_DIR"; then
-    [ "$created_journal_bak" -eq 1 ] && rm -f "$JOURNAL_BACKUP"
-    cleanup_snapshot_if_idle
+    trap "" INT TERM; _rollback_journal_attempt; trap - EXIT INT TERM; unset -f _rollback_journal_attempt
     die "创建日志配置或状态目录失败"
   fi
+  journal_mutated=1
   if ! write_file_atomic "$JOURNAL_CONF" 644 << EOF
 [Journal]
 SystemMaxUse=${max_use}
 SystemMaxFileSize=${max_file}
 EOF
   then
-    [ "$created_journal_bak" -eq 1 ] && rm -f "$JOURNAL_BACKUP"
-    cleanup_snapshot_if_idle
+    trap "" INT TERM; _rollback_journal_attempt; trap - EXIT INT TERM; unset -f _rollback_journal_attempt
     die "写入 ${JOURNAL_CONF} 失败"
   fi
   if ! { mkdir -p "$STATE_DIR" && : > "$JOURNAL_OWNED"; }; then
-    if [ "$created_journal_bak" -eq 1 ]; then
-      restore_file_atomic "$JOURNAL_BACKUP" "$JOURNAL_CONF" && rm -f "$JOURNAL_BACKUP" || true
-    elif [ "$was_journal_owned" -eq 0 ]; then
-      rm -f "$JOURNAL_CONF"
-    fi
-    cleanup_snapshot_if_idle
+    trap "" INT TERM; _rollback_journal_attempt; trap - EXIT INT TERM; unset -f _rollback_journal_attempt
     die "写入归属标记 ${JOURNAL_OWNED} 失败，已回滚日志配置"
   fi
+  trap "" INT TERM
+  journal_committed=1
+  trap - EXIT INT TERM
+  unset -f _rollback_journal_attempt
   journalctl --vacuum-size="$max_use" >/dev/null 2>&1 || true
   systemctl restart systemd-journald 9>&- || die "重启 systemd-journald 失败"
   ok "已限制系统日志: 总计 ${max_use} / 单文件 ${max_file}"
@@ -5225,7 +5244,7 @@ cmd_ufw() {
     fi
     _UFW_ALLOW_MUTATED=0
     [ -n "${ufw_stage_tmp:-}" ] && rm -rf "$ufw_stage_tmp"
-    [ "$was_active" -eq 0 ] && cleanup_snapshot_if_idle
+    cleanup_snapshot_if_idle
   }
   trap 'trap "" INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt; exit 130' INT
   trap 'trap "" INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt; exit 143' TERM
@@ -6331,7 +6350,34 @@ ak_has_cloudinit_stub() {
 
 extract_ssh_key_blob() {
   local line="$1"
-  printf '%s\n' "$line" | LC_ALL=C grep -oE '(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+[A-Za-z0-9+/=]+' | head -n1 | awk '{print $2}' || true
+  printf '%s\n' "$line" | LC_ALL=C awk '
+    NF >= 2 \
+      && $1 ~ /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)$/ \
+      && $2 ~ /^[A-Za-z0-9+\/]+(=|==)?$/ \
+      && substr($2, 1, 4) == "AAAA" \
+      && length($2) >= 32 \
+      && (length($2) % 4) == 0 {
+        print $2
+        exit
+      }
+  ' || true
+}
+
+_ssh_match_pattern() {
+  local str="$1" pat="$2" re="^" len i=0 ch
+  len="${#pat}"
+  while [ "$i" -lt "$len" ]; do
+    ch="${pat:$i:1}"
+    case "$ch" in
+      '*') re+=".*" ;;
+      '?') re+="." ;;
+      '['|']'|'('|')'|'{'|'}'|'.'|'+'|'^'|'$'|'|'|'\') re+="\\${ch}" ;;
+      *)   re+="$ch" ;;
+    esac
+    i=$(( i + 1 ))
+  done
+  re+="$"
+  [[ "$str" =~ $re ]]
 }
 
 ssh_host_matches_single() {
@@ -6404,7 +6450,7 @@ sys.exit(0 if hit else 1)
   if [[ "$pat_base" == *:* ]] && [[ "$ip_base" == *:* ]] && ! command -v python3 >/dev/null 2>&1; then
     [ "$mode" = "deny" ] && return 0 || return 1
   fi
-  [[ "$ip_base" == $pat_base ]]
+  _ssh_match_pattern "$(ascii_lower "$ip_base")" "$(ascii_lower "$pat_base")"
 }
 
 ssh_host_matches_list() {
@@ -6467,10 +6513,34 @@ _split_ak_options() {
   return 0
 }
 
+_ak_unquote_opt_val() {
+  local raw="$1" len i=1 ch esc=0 out=""
+  _AK_UNQUOTED=""
+  len="${#raw}"
+  [ "$len" -ge 2 ] || return 1
+  [ "${raw:0:1}" = '"' ] && [ "${raw:$(( len - 1 )):1}" = '"' ] || return 1
+  while [ "$i" -lt $(( len - 1 )) ]; do
+    ch="${raw:$i:1}"
+    if [ "$esc" -eq 1 ]; then
+      out+="$ch"; esc=0
+    elif [ "$ch" = "\\" ]; then
+      esc=1
+    elif [ "$ch" = '"' ]; then
+      return 1
+    else
+      out+="$ch"
+    fi
+    i=$(( i + 1 ))
+  done
+  [ "$esc" -eq 0 ] || return 1
+  _AK_UNQUOTED="$out"
+  return 0
+}
+
 _ak_expiry_is_valid_future() {
-  local raw="$1" ts now use_utc=0
-  raw="${raw#\"}"
-  raw="${raw%\"}"
+  local raw="$1" ts now use_utc=0 _AK_UNQUOTED=""
+  _ak_unquote_opt_val "$raw" || return 1
+  raw="$_AK_UNQUOTED"
   if [[ "$raw" =~ ([Zz])$ ]]; then
     use_utc=1
     raw="${raw%[Zz]}"
@@ -6591,9 +6661,10 @@ has_valid_authorized_key() {
             else
               seen_from=1
               val="${opt#*=}"
-              val="${val#\"}"
-              val="${val%\"}"
-              if ! ssh_host_matches_list "$client_ip" "$val" allow; then
+              local _AK_UNQUOTED=""
+              if ! _ak_unquote_opt_val "$val"; then
+                skip_line=1
+              elif ! ssh_host_matches_list "$client_ip" "$_AK_UNQUOTED" allow; then
                 from_mismatch=1
               fi
             fi
@@ -6731,11 +6802,11 @@ cmd_ssh_key() {
       if [[ "$pat" == *@* ]]; then
         upat="${pat%%@*}"
         hpat="${pat#*@}"
-        [[ "$user" == $upat ]] || return 1
+        _ssh_match_pattern "$user" "$upat" || return 1
         ssh_host_matches_list "$client_ip" "$hpat" "$mode"
         return $?
       else
-        [[ "$user" == $pat ]]
+        _ssh_match_pattern "$user" "$pat"
       fi
     }
     _expand_ssh_ak_path() {
@@ -6885,7 +6956,7 @@ cmd_ssh_key() {
         while IFS= read -r pat; do
           [ -n "$pat" ] || continue
           for grp in $target_groups; do
-            if [[ "$grp" == $pat ]]; then
+            if _ssh_match_pattern "$grp" "$pat"; then
               unset -f _ssh_user_host_matches _expand_ssh_ak_path _check_strict_modes_path _check_strict_modes_tree _verify_ssh_context
               die "[${ctx_label}] 检测到 DenyGroups 规则 (${pat}) 命中用户组 ${grp}，已拒绝关闭密码登录"
             fi
@@ -6898,10 +6969,10 @@ cmd_ssh_key() {
           [ -n "$pat" ] || continue
           for grp in $target_groups; do
             if [[ "$pat" == !* ]]; then
-              if [[ "$grp" == ${pat#!} ]]; then
+              if _ssh_match_pattern "$grp" "${pat#!}"; then
                 grp_neg=1
               fi
-            elif [[ "$grp" == $pat ]]; then
+            elif _ssh_match_pattern "$grp" "$pat"; then
               grp_pos=1
             fi
           done
@@ -7118,12 +7189,27 @@ cmd_fail2ban() {
     command -v nft >/dev/null 2>&1 || pkgs+=(nftables)
   fi
   take_snapshot
+  local created_f2b_bak=0 was_f2b_owned=0 f2b_mutated=0 f2b_committed=0
+  [ -f "$F2B_OWNED" ] && was_f2b_owned=1
+  _rollback_f2b_attempt() {
+    [ "${f2b_committed:-0}" -eq 1 ] && return 0
+    if [ "${f2b_mutated:-0}" -eq 1 ]; then
+      if [ "${created_f2b_bak:-0}" -eq 1 ] && { [ -f "$F2B_BACKUP" ] || [ -L "$F2B_BACKUP" ]; }; then
+        restore_file_atomic "$F2B_BACKUP" "$F2B_CONF" && rm -f "$F2B_BACKUP" || true
+      elif [ "${was_f2b_owned:-0}" -eq 0 ]; then
+        rm -f "$F2B_CONF" || true
+      fi
+    elif [ "${created_f2b_bak:-0}" -eq 1 ]; then
+      rm -f "$F2B_BACKUP"
+    fi
+    cleanup_snapshot_if_idle
+  }
+  trap 'trap "" INT TERM; _rollback_f2b_attempt; unset -f _rollback_f2b_attempt' EXIT
+  trap 'trap "" INT TERM; trap - EXIT; _rollback_f2b_attempt; unset -f _rollback_f2b_attempt; exit 130' INT
+  trap 'trap "" INT TERM; trap - EXIT; _rollback_f2b_attempt; unset -f _rollback_f2b_attempt; exit 143' TERM
+
   if [ "${#pkgs[@]}" -gt 0 ]; then
-    trap 'cleanup_snapshot_if_idle; trap - EXIT INT TERM' EXIT
-    trap 'trap "" INT TERM; cleanup_snapshot_if_idle; exit 130' INT
-    trap 'trap "" INT TERM; cleanup_snapshot_if_idle; exit 143' TERM
     apt_install "${pkgs[@]}"
-    trap - EXIT INT TERM
   fi
 
   local f2b_port
@@ -7134,20 +7220,18 @@ cmd_fail2ban() {
     f2b_port="$port_arg"
   fi
 
-  local created_f2b_bak=0 was_f2b_owned=0
-  [ -f "$F2B_OWNED" ] && was_f2b_owned=1
   if { [ -f "$F2B_CONF" ] || [ -L "$F2B_CONF" ]; } && [ ! -f "$F2B_BACKUP" ] && [ ! -L "$F2B_BACKUP" ] && [ ! -f "$F2B_OWNED" ]; then
     if ! backup_file_atomic "$F2B_CONF" "$F2B_BACKUP"; then
-      cleanup_snapshot_if_idle
+      trap "" INT TERM; _rollback_f2b_attempt; trap - EXIT INT TERM; unset -f _rollback_f2b_attempt
       die "备份原 ${F2B_CONF} 失败，已中止修改"
     fi
     created_f2b_bak=1
   fi
   if ! mkdir -p "$(dirname "$F2B_CONF")" "$STATE_DIR"; then
-    [ "$created_f2b_bak" -eq 1 ] && rm -f "$F2B_BACKUP"
-    cleanup_snapshot_if_idle
+    trap "" INT TERM; _rollback_f2b_attempt; trap - EXIT INT TERM; unset -f _rollback_f2b_attempt
     die "创建 Fail2ban 配置或状态目录失败"
   fi
+  f2b_mutated=1
   if ! write_file_atomic "$F2B_CONF" 644 << EOF
 [sshd]
 enabled = true
@@ -7160,19 +7244,17 @@ findtime = ${findtime}
 bantime = ${bantime}
 EOF
   then
-    [ "$created_f2b_bak" -eq 1 ] && rm -f "$F2B_BACKUP"
-    cleanup_snapshot_if_idle
+    trap "" INT TERM; _rollback_f2b_attempt; trap - EXIT INT TERM; unset -f _rollback_f2b_attempt
     die "写入 ${F2B_CONF} 失败"
   fi
   if ! { mkdir -p "$STATE_DIR" && : > "$F2B_OWNED"; }; then
-    if [ "$created_f2b_bak" -eq 1 ]; then
-      restore_file_atomic "$F2B_BACKUP" "$F2B_CONF" && rm -f "$F2B_BACKUP" || true
-    elif [ "$was_f2b_owned" -eq 0 ]; then
-      rm -f "$F2B_CONF"
-    fi
-    cleanup_snapshot_if_idle
+    trap "" INT TERM; _rollback_f2b_attempt; trap - EXIT INT TERM; unset -f _rollback_f2b_attempt
     die "写入归属标记 ${F2B_OWNED} 失败，已回滚 Fail2ban 配置"
   fi
+  trap "" INT TERM
+  f2b_committed=1
+  trap - EXIT INT TERM
+  unset -f _rollback_f2b_attempt
 
   systemctl enable fail2ban 9>&- >/dev/null 2>&1 || true
   systemctl restart fail2ban 9>&- || die "启动 fail2ban 失败，请运行 journalctl -u fail2ban -n 30 排查"
@@ -7504,7 +7586,11 @@ cmd_swap() {
         die "更新 /etc/fstab 失败，未删除 ${SWAPFILE}（避免残留失效挂载项）"
       fi
     fi
-    rm -f "$SWAPFILE" "$SWAP_OWNED"
+    if rm -f "$SWAPFILE"; then
+      rm -f "$SWAP_OWNED"
+    else
+      die "移除 ${SWAPFILE} 失败（保留归属标记 ${SWAP_OWNED}）"
+    fi
     if [ -f "$SYSCTL_MEM_BACKUP" ] || [ -L "$SYSCTL_MEM_BACKUP" ]; then
       if ! (restore_file_atomic "$SYSCTL_MEM_BACKUP" "$SYSCTL_MEM" && rm -f "$SYSCTL_MEM_BACKUP"); then
         warn "恢复原 ${SYSCTL_MEM} 失败（保留原备份 ${SYSCTL_MEM_BACKUP}）"
@@ -7558,7 +7644,7 @@ cmd_swap() {
       mkdir -p "$STATE_DIR" 2>/dev/null || true
       : > "$SWAP_OWNED" 2>/dev/null || true
     else
-      rm -f "$SWAPFILE" "$SWAP_OWNED"
+      rm -f "$SWAPFILE" && rm -f "$SWAP_OWNED" || true
       if [ "${mem_mutated:-0}" -eq 1 ]; then
         if [ -f "$SYSCTL_MEM_BACKUP" ] || [ -L "$SYSCTL_MEM_BACKUP" ]; then
           restore_file_atomic "$SYSCTL_MEM_BACKUP" "$SYSCTL_MEM" 2>/dev/null || true
@@ -8642,8 +8728,11 @@ cmd_rollback() {
       warn "恢复原 ${SYSCTL_BBR} 失败（保留原备份）"
     fi
   elif [ -f "$BBR_OWNED" ]; then
-    if rm -f "$SYSCTL_BBR" "$BBR_OWNED"; then
+    if rm -f "$SYSCTL_BBR"; then
+      rm -f "$BBR_OWNED"
       touched_bbr=1
+    else
+      warn "移除 ${SYSCTL_BBR} 失败（保留归属标记 ${BBR_OWNED}）"
     fi
   elif [ -f "$SYSCTL_BBR" ] || [ -L "$SYSCTL_BBR" ]; then
     info "检测到无托管标记的 ${SYSCTL_BBR}（可能为手动配置），未自动删除"
@@ -8699,8 +8788,12 @@ cmd_rollback() {
       warn "恢复原 ${JOURNAL_CONF} 失败（保留原备份）"
     fi
   elif [ -f "$JOURNAL_OWNED" ]; then
-    rm -f "$JOURNAL_CONF" "$JOURNAL_OWNED"
-    systemctl restart systemd-journald 9>&- 2>/dev/null || true
+    if rm -f "$JOURNAL_CONF"; then
+      rm -f "$JOURNAL_OWNED"
+      systemctl restart systemd-journald 9>&- 2>/dev/null || true
+    else
+      warn "移除 ${JOURNAL_CONF} 失败（保留归属标记 ${JOURNAL_OWNED}）"
+    fi
   elif [ -f "$JOURNAL_CONF" ] || [ -L "$JOURNAL_CONF" ]; then
     info "检测到无托管标记的 ${JOURNAL_CONF}（可能为手动配置），未自动删除"
   fi
@@ -8719,9 +8812,13 @@ cmd_rollback() {
       warn "恢复原 ${F2B_CONF} 失败（保留原备份）"
     fi
   elif [ -f "$F2B_OWNED" ]; then
-    rm -f "$F2B_CONF" "$F2B_OWNED"
-    f2b_removed_managed=1
-    f2b_should_sync_svc=1
+    if rm -f "$F2B_CONF"; then
+      rm -f "$F2B_OWNED"
+      f2b_removed_managed=1
+      f2b_should_sync_svc=1
+    else
+      warn "移除 ${F2B_CONF} 失败（保留归属标记 ${F2B_OWNED}）"
+    fi
   elif [ -f "$F2B_CONF" ] || [ -L "$F2B_CONF" ]; then
     info "检测到无托管标记的 ${F2B_CONF}（可能为手动配置），未自动删除"
   fi
