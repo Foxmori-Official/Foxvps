@@ -138,6 +138,18 @@ Foxvps 将托管标记与首次备份统一存放在 `/var/lib/foxvps/managed/`�
 **为什么不装 BBRv3？**
 BBRv3 尚未进入 Linux 主线内核，安装需替换内核并改写引导，存在重启失联风险。绝大多数机器用发行版自带的 BBRv1 + `fq` 更稳。
 
+## 狐森 AI 服务
+
+<p align="center">
+  <a href="https://foxmori.com/#models">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://foxmori.com/assets/promo/foxmori-ai-banner-zh-dark.webp">
+      <source media="(prefers-color-scheme: light)" srcset="https://foxmori.com/assets/promo/foxmori-ai-banner-zh-light.webp">
+      <img alt="狐森 Foxmori AI 服务：一份订阅，畅享 GPT 对话与 AI 绘图" src="https://foxmori.com/assets/promo/foxmori-ai-banner-zh-light.webp" width="840">
+    </picture>
+  </a>
+</p>
+
 ---
 
 使用问题与系统兼容反馈请提 [Issues](https://github.com/Foxmori-Official/Foxvps/issues)，更新记录见 [Releases](https://github.com/Foxmori-Official/Foxvps/releases)。本项目以 [AGPL-3.0-or-later](LICENSE) 许可证开源。
