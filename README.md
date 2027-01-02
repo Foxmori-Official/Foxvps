@@ -320,6 +320,7 @@ EOF
 mkdir -p /run/sshd && sshd -t && if systemctl is-active --quiet ssh.socket; then systemctl reload ssh 2>/dev/null || { systemctl stop ssh.service 2>/dev/null || true; systemctl restart ssh.socket; }; else systemctl reload ssh || systemctl reload sshd; fi
 
 # 使用非回环远端上下文核对最终生效值（避免 Match Address 127.0.0.1 遮蔽），必须看到 passwordauthentication no 和 kbdinteractiveauthentication no
+# 若配置里存在 Match User root，也再换一个非匹配用户（例如 user=nobody）复核一次，避免其他账号仍允许密码登录
 sshd -T -C user=root,host=remote.invalid,addr=203.0.113.1 | grep -E '^(passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication) '
 ```
 

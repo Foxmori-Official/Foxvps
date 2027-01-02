@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.35 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.36 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
 # 本机配置只调用系统自带工具，不依赖第三方脚本源。
-# 配置文件均写入 *.d/ 目录，首次改动前自动保存基线快照，支持 rollback 回滚。
+# 多数配置写入 *.d/ 独立文件（另涉及 zram-generator.conf、/swapfile、/etc/fstab、/etc/hosts、时区与 APT 源），首次改动前自动保存基线快照，支持 rollback 回滚。
 
 set -uo pipefail
 umask 022
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.35"
+VERSION="2.5.36"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -993,6 +993,46 @@ _sshd_has_match_password_yes() {
   ' <<< "$flat"
 }
 
+_sshd_global_password_enabled() {
+  local main_cfg="${1:-/etc/ssh/sshd_config}" dropin_dir="${2:-/etc/ssh/sshd_config.d}" ssh_base="${3:-/etc/ssh}"
+  local flat="" mf
+  if [ -f "$main_cfg" ]; then
+    flat="$(_sshd_flatten_config "$main_cfg" 0 "$ssh_base")"
+  elif [ -d "$dropin_dir" ]; then
+    for mf in "$dropin_dir"/*.conf; do
+      [ -f "$mf" ] && flat+="$(_sshd_flatten_config "$mf" 0 "$ssh_base")"$'\n'
+    done
+  fi
+  [ -n "$flat" ] || return 1
+  LC_ALL=C awk '
+    BEGIN { pw = ""; kbd = "" }
+    {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      if (line == "" || line ~ /^#/) next
+      ll = tolower(line)
+      if (ll ~ /^match([[:space:]]|$)/) exit
+      if (match(ll, /^(passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication)([[:space:]]*=[[:space:]]*|[[:space:]]+)/)) {
+        kw = substr(ll, 1, RLENGTH)
+        sub(/[[:space:]=]+$/, "", kw)
+        val = substr(line, RLENGTH + 1)
+        sub(/^[[:space:]]+/, "", val)
+        if (substr(val, 1, 1) == "\"") {
+          sub(/^"/, "", val)
+          q = index(val, "\"")
+          if (q > 0) val = substr(val, 1, q - 1)
+        } else {
+          sub(/[[:space:]#].*$/, "", val)
+        }
+        val = tolower(val)
+        if (kw == "passwordauthentication" && pw == "") pw = val
+        else if ((kw == "kbdinteractiveauthentication" || kw == "challengeresponseauthentication") && kbd == "") kbd = val
+      }
+    }
+    END { exit !((pw == "yes") || (kbd == "yes")) }
+  ' <<< "$flat"
+}
+
 ssh_password_auth_enabled() {
   local cfg cfg_ext pw kbd pw_ext kbd_ext
   cfg="$(sshd_dump_config)"
@@ -1008,6 +1048,10 @@ ssh_password_auth_enabled() {
         if [ "$pw_ext" != "no" ] || [ "$kbd_ext" = "yes" ]; then
           return 0
         fi
+      fi
+      # 检查展开 Include 后首个 Match 之前的全局配置是否已显式开启密码/键盘交互认证
+      if _sshd_global_password_enabled; then
+        return 0
       fi
       # 展开 Include 顺序后检查 Match 段是否单独开启密码/键盘交互认证（不跨文件重置 in_match）
       if _sshd_has_match_password_yes; then
@@ -1338,6 +1382,7 @@ is_distro_apt_line() {
   if [ -n "$codename" ]; then
     [[ "$suite" =~ ^${codename}(-(updates|backports|backports-sloppy|security|proposed|proposed-updates))?$ ]] || return 1
   fi
+  local comp_cnt=0
   for comp in "${toks[@]:2}"; do
     [[ "$comp" == \#* ]] && break
     case "$os_id" in
@@ -1345,8 +1390,9 @@ is_distro_apt_line() {
       ubuntu) [[ "$comp" =~ ^(main|restricted|universe|multiverse)$ ]] || return 1 ;;
       *)      [[ "$comp" =~ ^(main|contrib|non-free|non-free-firmware|restricted|universe|multiverse)$ ]] || return 1 ;;
     esac
+    comp_cnt=$(( comp_cnt + 1 ))
   done
-  return 0
+  [ "$comp_cnt" -ge 1 ]
 }
 
 _pgp_extract_fprs_py() {
@@ -2441,6 +2487,50 @@ cmd_auto() {
 }
 
 # ── 3. init（更新系统、基础包、时区、hosts）──────────────────────────────────
+_set_timezone_fallback() (
+  local tz="$1" lt_path="${2:-/etc/localtime}" tz_path="${3:-/etc/timezone}"
+  local zi="/usr/share/zoneinfo/${tz}"
+  local orig_kind="none" orig_link="" lt_bak="" tmp_restore=""
+  trap 'rm -f "${lt_bak:-}" "${tmp_restore:-}"' EXIT
+  trap 'rm -f "${lt_bak:-}" "${tmp_restore:-}"; exit 130' INT
+  trap 'rm -f "${lt_bak:-}" "${tmp_restore:-}"; exit 143' TERM
+  [ -f "$zi" ] || return 1
+  if [ -L "$lt_path" ]; then
+    orig_kind="symlink"
+    orig_link="$(readlink "$lt_path" 2>/dev/null)" || return 1
+  elif [ -f "$lt_path" ]; then
+    orig_kind="file"
+    lt_bak="$(mktemp "${TMPDIR:-/tmp}/foxvps-lt.XXXXXX" 2>/dev/null)" || return 1
+    cp -p "$lt_path" "$lt_bak" 2>/dev/null || return 1
+  fi
+  ln -sfn "$zi" "$lt_path" 2>/dev/null || return 1
+  if printf '%s\n' "$tz" | write_file_atomic "$tz_path" 644 2>/dev/null; then
+    return 0
+  fi
+  case "$orig_kind" in
+    symlink)
+      [ -n "$orig_link" ] && ln -sfn "$orig_link" "$lt_path" 2>/dev/null || true
+      ;;
+    file)
+      if [ -n "$lt_bak" ] && [ -f "$lt_bak" ]; then
+        if tmp_restore="$(mktemp "$(dirname "$lt_path")/.localtime.foxvps.XXXXXX" 2>/dev/null)" \
+          && cp -p "$lt_bak" "$tmp_restore" 2>/dev/null \
+          && mv -f "$tmp_restore" "$lt_path" 2>/dev/null; then
+          tmp_restore=""
+        else
+          rm -f "${tmp_restore:-}" 2>/dev/null || true
+          rm -f "$lt_path" 2>/dev/null || true
+          cp -p "$lt_bak" "$lt_path" 2>/dev/null || true
+        fi
+      fi
+      ;;
+    none)
+      rm -f "$lt_path" 2>/dev/null || true
+      ;;
+  esac
+  return 1
+)
+
 cmd_init() {
   need_root; need_apt; take_lock
   local profile="minimal" tz="Asia/Shanghai" skip_upgrade=0
@@ -2478,15 +2568,9 @@ cmd_init() {
 
   take_snapshot
   info "设置时区为 ${tz}..."
-  if (command -v timedatectl >/dev/null 2>&1 && timedatectl set-timezone -- "$tz" 2>/dev/null); then
+  if (command -v timedatectl >/dev/null 2>&1 && timedatectl set-timezone -- "$tz" 2>/dev/null) \
+    || _set_timezone_fallback "$tz"; then
     mkdir -p "$STATE_DIR" && : > "$INIT_OWNED" || die "写入归属标记 ${INIT_OWNED} 失败（时区已变更，保留基线快照）"
-  elif [ -f "/usr/share/zoneinfo/${tz}" ]; then
-    if ln -sf "/usr/share/zoneinfo/${tz}" /etc/localtime 2>/dev/null \
-      && printf '%s\n' "$tz" | write_file_atomic /etc/timezone 644 2>/dev/null; then
-      mkdir -p "$STATE_DIR" && : > "$INIT_OWNED" || die "写入归属标记 ${INIT_OWNED} 失败（时区已变更，保留基线快照）"
-    else
-      warn "设置时区失败: ${tz}"
-    fi
   else
     warn "设置时区失败: ${tz}"
   fi
@@ -2991,6 +3075,7 @@ _ufw_emit_tuple_events() {
       } else if (n == 9) {
         dapp = f[7]; sapp = f[8]; ifstr = f[9]
       }
+      # UFW 0.36.x UFWRule.get_app_tuple() omits action/proto/logtype; keep exact parity for frontend.py insert bounds/v6 offsets
       ak = (dapp != "-" ? dapp : tolower(dport)) " " tolower(dst) " " (sapp != "-" ? sapp : tolower(sport)) " " tolower(src) " " ifstr
       if (dual && !in_v6_file) {
         if (dapp != "-" || sapp != "-") {
@@ -3034,6 +3119,7 @@ _ufw_emit_tuple_events() {
       rhas_sp = ((sport != "" && tolower(sport) != "any") || (sapp != "" && sapp != "-")) ? "1" : "0"
       has_explicit_port = ((dport != "" && tolower(dport) != "any" && tolower(dport) != "anywhere") || (dapp != "" && dapp != "-")) ? 1 : 0
       is_unrestricted = (!has_iface && dst_is_any && src_is_any && rhas_sp == "0") ? 1 : 0
+      is_blanket_lo = (has_iface && riface == "lo" && !has_explicit_port && dst_is_any && src_is_any && rhas_sp == "0") ? 1 : 0
       matched = tuple_port_matches(dport, p)
       is_f2b = (comment_txt ~ /^by[[:space:]]+fail2ban([[:space:]]|$)/ && is_single_host_src(src_l)) ? 1 : 0
       if (mode == "anywhere") {
@@ -3058,12 +3144,11 @@ _ufw_emit_tuple_events() {
       } else if (mode == "blocking") {
         if (act == "allow") {
           if (is_unrestricted) ev_lines[++ev_n] = rnum "\037ALLOW\037any\037" raw_idx "\037" r_ins_raw
-          else if (has_explicit_port || riface != "lo") ev_lines[++ev_n] = rnum "\037ALLOW_SCOPED\037" rsrc "\037" raw_idx "\037" r_ins_raw
-          else ev_lines[++ev_n] = rnum "\037ALLOW_BLANKET_LO\037" rsrc "\037" raw_idx "\037" r_ins_raw
+          else if (is_blanket_lo) ev_lines[++ev_n] = rnum "\037ALLOW_BLANKET_LO\037" rsrc "\037" raw_idx "\037" r_ins_raw
+          else ev_lines[++ev_n] = rnum "\037ALLOW_SCOPED\037" rsrc "\037" raw_idx "\037" r_ins_raw
         } else if (act == "limit") {
           if (is_unrestricted) ev_lines[++ev_n] = rnum "\037LIMIT_ANY\037any\037" raw_idx "\037" r_ins_raw
-          else if (has_explicit_port || riface != "lo") ev_lines[++ev_n] = rnum "\037LIMIT_RESTRICTED\037" rsrc "\037" raw_idx "\037" r_ins_raw
-          else ev_lines[++ev_n] = rnum "\037ALLOW_BLANKET_LO\037" rsrc "\037" raw_idx "\037" r_ins_raw
+          else ev_lines[++ev_n] = rnum "\037LIMIT_RESTRICTED\037" rsrc "\037" raw_idx "\037" r_ins_raw
         } else if (act == "deny" || act == "reject") {
           if (has_iface || !dst_is_any) dkind = "DENY_TARGET_SCOPED"
           else if (rhas_sp == "1") dkind = "DENY_SCOPED"
@@ -3832,13 +3917,14 @@ _ufw_first_blocking_num() {
       is_unknown_app = (!matched && has_explicit_port \
         && ps_l !~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/ \
         && !is_port_spec(ps_l)) ? 1 : 0
+      is_blanket_lo = ((to_has_iface || from_has_iface) && riface == "lo" && !has_explicit_port && !to_has_dst_ip && from_is_any_unrestricted && !from_has_src_port_or_app) ? 1 : 0
       if (act == "ALLOW") {
         if (!to_has_iface && !from_has_iface && from_is_any_unrestricted && !to_has_dst_ip) {
           if (is_unrestricted_allow_to(to_part, p)) print rnum "\037ALLOW\037any"
           else if (is_unknown_app) print rnum "\037ALLOW_APP\037any\037\037" ps_orig
         } else if (matched) {
-          if (has_explicit_port || riface != "lo") print rnum "\037ALLOW_SCOPED\037" (from_is_any ? "any" : from_tok)
-          else print rnum "\037ALLOW_BLANKET_LO\037" (from_is_any ? "any" : from_tok)
+          if (is_blanket_lo) print rnum "\037ALLOW_BLANKET_LO\037" (from_is_any ? "any" : from_tok)
+          else print rnum "\037ALLOW_SCOPED\037" (from_is_any ? "any" : from_tok)
         } else if (is_unknown_app) {
           print rnum "\037ALLOW_SCOPED_APP\037" (from_is_any ? "any" : from_tok) "\037\037" ps_orig
         }
@@ -3847,8 +3933,7 @@ _ufw_first_blocking_num() {
           if (is_unrestricted_allow_to(to_part, p)) print rnum "\037LIMIT_ANY\037any"
           else if (is_unknown_app) print rnum "\037LIMIT_ANY_APP\037any\037\037" ps_orig
         } else if (matched) {
-          if (has_explicit_port || riface != "lo") print rnum "\037LIMIT_RESTRICTED\037" (from_is_any ? "any" : from_tok)
-          else print rnum "\037ALLOW_BLANKET_LO\037" (from_is_any ? "any" : from_tok)
+          print rnum "\037LIMIT_RESTRICTED\037" (from_is_any ? "any" : from_tok)
         } else if (is_unknown_app) {
           print rnum "\037LIMIT_SCOPED_APP\037" (from_is_any ? "any" : from_tok) "\037\037" ps_orig
         }
@@ -4340,6 +4425,7 @@ if fam == "v6":
         sapp = tmp[7] if len(tmp) >= 8 else "-"
         ifstr = tmp[8] if len(tmp) == 9 else (tmp[6] if len(tmp) == 7 else "in")
         if dapp != "-" or sapp != "-":
+            # UFW 0.36.x UFWRule.get_app_tuple() omits action/proto/logtype; keep exact parity for frontend.py insert bounds/v6 offsets
             ak = (
                 (dapp if dapp != "-" else tmp[2].lower()),
                 tmp[3].lower(),
@@ -4389,6 +4475,7 @@ for tmp, comment_txt in target_rules:
     sapp = tmp[7] if len(tmp) >= 8 else "-"
     ifstr = tmp[8] if len(tmp) == 9 else (tmp[6] if len(tmp) == 7 else "in")
     if dapp != "-" or sapp != "-":
+        # UFW 0.36.x UFWRule.get_app_tuple() omits action/proto/logtype; keep exact parity for frontend.py insert bounds/v6 offsets
         ak = (
             (dapp if dapp != "-" else dport),
             dst,
@@ -4427,7 +4514,8 @@ for tmp, comment_txt in target_rules:
     src_is_any = src.lower() in ("", "any", "anywhere", "0.0.0.0/0", "::/0")
     is_f2b_ban = bool(comment_txt and action in ("deny", "reject") and is_single_host_src(src) and re.match(r"^\s*by\s+fail2ban(?:\s|$)", comment_txt, re.I))
     dst_any = dst in ("", "any", "anywhere", "0.0.0.0/0", "::/0")
-    has_explicit_port = dport not in ("", "any", "anywhere", "any/tcp", "anywhere/tcp")
+    has_explicit_port = dport not in ("", "any", "anywhere", "any/tcp", "anywhere/tcp") or dapp != "-"
+    is_blanket_lo = (is_lo_only and not has_explicit_port and dst_any and src_is_any and sport in ("", "any") and sapp == "-")
     if action == "allow":
         if not has_iface and dst_any and src_is_any and sport == "any" and sapp == "-" and port_matches(dport, port):
             if blk_idx is None:
@@ -4435,7 +4523,7 @@ for tmp, comment_txt in target_rules:
             break
         elif port_matches(dport, port):
             if blk_idx is None:
-                if has_explicit_port or not is_lo_only:
+                if not is_blanket_lo:
                     if seen_scoped_allow is None:
                         seen_scoped_allow = offset + idx
                     pre_sens_raws.append(raw_idx)
@@ -4448,10 +4536,9 @@ for tmp, comment_txt in target_rules:
             unsafe_after_blk = True
         elif port_matches(dport, port):
             if blk_idx is None:
-                if has_explicit_port or not is_lo_only:
-                    if seen_scoped_allow is None:
-                        seen_scoped_allow = offset + idx
-                    pre_sens_raws.append(raw_idx)
+                if seen_scoped_allow is None:
+                    seen_scoped_allow = offset + idx
+                pre_sens_raws.append(raw_idx)
             else:
                 unsafe_after_blk = True
     elif action in ("deny", "reject"):
@@ -6185,7 +6272,7 @@ _user_can_read_file() {
 has_valid_authorized_key() {
   local ak="${1:-/root/.ssh/authorized_keys}" client_ip="${2:-}"
   local line blob shadowed=" " key_ok=0 _AK_OPTS="" _AK_KEY=""
-  local i len ch in_q esc cur opt opt_l val is_restricted has_restrict has_pty skip_line
+  local i len ch in_q esc cur opt opt_l val is_restricted has_cmd allow_pty skip_line
   [ -f "$ak" ] && [ ! -L "$ak" ] && [ -s "$ak" ] || return 1
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%$'\r'}"
@@ -6195,7 +6282,7 @@ has_valid_authorized_key() {
     [ -n "$_AK_KEY" ] || continue
     blob="$(extract_ssh_key_blob "$_AK_KEY")"
     [ -n "$blob" ] || continue
-    is_restricted=0; has_restrict=0; has_pty=0; skip_line=0
+    is_restricted=0; has_cmd=0; allow_pty=1; skip_line=0
     if [ -n "$_AK_OPTS" ]; then
       local -a _ak_opts=()
       len="${#_AK_OPTS}"; i=0; in_q=0; esc=0; cur=""
@@ -6218,14 +6305,14 @@ has_valid_authorized_key() {
       for opt in "${_ak_opts[@]}"; do
         opt_l="$(ascii_lower "$opt")"
         case "$opt_l" in
-          command=*|no-pty)
-            is_restricted=1
+          command=*)
+            has_cmd=1
             ;;
-          restrict)
-            has_restrict=1
+          no-pty|restrict)
+            allow_pty=0
             ;;
           pty)
-            has_pty=1
+            allow_pty=1
             ;;
           cert-authority)
             skip_line=1
@@ -6246,7 +6333,9 @@ has_valid_authorized_key() {
             ;;
         esac
       done
-      [ "$has_restrict" -eq 1 ] && [ "$has_pty" -eq 0 ] && is_restricted=1
+      if [ "$has_cmd" -eq 1 ] || [ "$allow_pty" -eq 0 ]; then
+        is_restricted=1
+      fi
     fi
     if [ "$skip_line" -eq 1 ]; then
       continue
@@ -6327,7 +6416,7 @@ cmd_ssh_key() {
         || die "创建或设置 ${ssh_dir} 权限失败（可能为只读文件系统或权限受限）"
       [ -f "$ak_file" ] || : > "$ak_file" || die "创建 ${ak_file} 失败（可能为只读文件系统或磁盘已满）"
       chmod 600 "$ak_file" || die "设置 ${ak_file} 权限失败"
-      if grep -qxF -- "$pubkey" "$ak_file" 2>/dev/null; then
+      if PK="$pubkey" LC_ALL=C awk '{sub(/\r$/, ""); if ($0 == ENVIRON["PK"]) hit=1} END{exit !hit}' "$ak_file" 2>/dev/null; then
         info "该公钥已存在于 ${ak_file}"
       else
         append_line_safe "$ak_file" "$pubkey" && chmod 600 "$ak_file" \
@@ -6346,7 +6435,7 @@ cmd_ssh_key() {
         [ ! -L "$f" ] || { echo "SYMLINK_FILE" >&2; exit 2; }
         [ -f "$f" ] || : > "$f"
         chmod 600 "$f"
-        if grep -qxF -- "$k" "$f"; then
+        if PK="$k" LC_ALL=C awk '\''{sub(/\r$/, ""); if ($0 == ENVIRON["PK"]) hit=1} END{exit !hit}'\'' "$f"; then
           exit 10
         fi
         if [ -s "$f" ] && [ "$(tail -c 1 "$f" | wc -l | tr -d " ")" -eq 0 ]; then
@@ -6651,6 +6740,20 @@ EOF
         eff_ok=0
         printf '%s\n' "$eff_remote"
       fi
+    fi
+    local neutral_user="nobody" neutral_addr="198.51.100.1" eff_neutral=""
+    [ "$target_user" = "nobody" ] && neutral_user="foxvps-probe"
+    [ "$probe_addr" = "198.51.100.1" ] && neutral_addr="203.0.113.1"
+    if [ "$eff_ok" -eq 1 ]; then
+      eff_neutral="$(LC_ALL=C sshd -T -C "user=${neutral_user},host=remote.invalid,addr=${neutral_addr}" 2>/dev/null | grep -E '^(passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication) ' || true)"
+      if ! printf '%s\n' "$eff_neutral" | grep -qx 'passwordauthentication no' \
+        || { printf '%s\n' "$eff_neutral" | grep -q '^kbdinteractiveauthentication ' && ! printf '%s\n' "$eff_neutral" | grep -qx 'kbdinteractiveauthentication no'; }; then
+        eff_ok=0
+        [ -n "$eff_neutral" ] && printf '%s\n' "$eff_neutral"
+      fi
+    fi
+    if [ "$eff_ok" -eq 1 ] && _sshd_global_password_enabled; then
+      eff_ok=0
     fi
     if [ "$eff_ok" -eq 1 ]; then
       trap 'rm -rf "${auth_tmp:-}"; exit 130' INT
@@ -8642,14 +8745,16 @@ cmd_rollback() {
     fi
     local init_tz_done=1
     if [ "$touched_init" -eq 1 ] && [ -n "${TIMEZONE:-}" ]; then
-      local cur_tz tz_ok=0
+      local cur_tz tz_file_val="" tz_ok=0
       cur_tz="$(detect_timezone)"
-      if [ "$cur_tz" != "$TIMEZONE" ]; then
+      [ -f /etc/timezone ] && tz_file_val="$(tr -d '[:space:]' < /etc/timezone 2>/dev/null || true)"
+      if [ "$cur_tz" != "$TIMEZONE" ] || { [ -f /etc/timezone ] && [ "$tz_file_val" != "$TIMEZONE" ]; }; then
         if command -v timedatectl >/dev/null 2>&1 && timedatectl set-timezone -- "$TIMEZONE" 2>/dev/null; then
           tz_ok=1
-        elif [ -f "/usr/share/zoneinfo/${TIMEZONE}" ] \
-          && ln -sf "/usr/share/zoneinfo/${TIMEZONE}" /etc/localtime 2>/dev/null \
-          && printf '%s\n' "$TIMEZONE" | write_file_atomic /etc/timezone 644 2>/dev/null; then
+          if [ -f /etc/timezone ] && [ "$(tr -d '[:space:]' < /etc/timezone 2>/dev/null || true)" != "$TIMEZONE" ]; then
+            printf '%s\n' "$TIMEZONE" | write_file_atomic /etc/timezone 644 2>/dev/null || tz_ok=0
+          fi
+        elif _set_timezone_fallback "$TIMEZONE"; then
           tz_ok=1
         fi
         if [ "$tz_ok" -eq 1 ]; then
