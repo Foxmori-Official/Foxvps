@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.27 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.28 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.27"
+VERSION="2.5.28"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -296,6 +296,7 @@ apt_update_once() {
       retry_opts+=(-o Acquire::Min-ValidTime=864000)
     fi
     warn "将拆分 -security 与非 security 仓库：仅对非 security 源启用有界时间戳窗口（Max-FutureTime=86400 / Min-ValidTime=864000），-security 始终保持严格新鲜度校验..."
+    local retry_rc=0
     (
       local tmp_apt_retry=""
       trap 'rm -rf "${tmp_apt_retry:-}"' EXIT
@@ -308,16 +309,21 @@ apt_update_once() {
           -o Dir::Etc::sourcelist=/dev/null \
           -o Dir::Etc::sourceparts="${tmp_apt_retry}/sec.d" \
           -o APT::Get::List-Cleanup=0 \
-          update -qq 9>&- || exit 1
+          update -qq 9>&- || exit $?
       fi
       if [ -n "$(compgen -G "${tmp_apt_retry}/nonsec.d/*" 2>/dev/null || true)" ]; then
         LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get "${APT_NET_OPTS[@]}" -o APT::Update::Error-Mode=any "${retry_opts[@]}" \
           -o Dir::Etc::sourcelist=/dev/null \
           -o Dir::Etc::sourceparts="${tmp_apt_retry}/nonsec.d" \
           -o APT::Get::List-Cleanup=0 \
-          update -qq 9>&- || exit 1
+          update -qq 9>&- || exit $?
       fi
-    ) || die "apt-get update 仍然失败（可能缺少 python3 无法隔离 -security 源，或安全更新源校验未通过），请核对系统时间（timedatectl set-ntp true）或运行 foxvps mirror 换源"
+    ) || retry_rc=$?
+    if [ "$retry_rc" -eq 130 ] || [ "$retry_rc" -eq 143 ]; then
+      exit "$retry_rc"
+    elif [ "$retry_rc" -ne 0 ]; then
+      die "apt-get update 仍然失败（可能缺少 python3 无法隔离 -security 源，或安全更新源校验未通过），请核对系统时间（timedatectl set-ntp true）或运行 foxvps mirror 换源"
+    fi
     APT_UPDATED=1
     return 0
   fi
@@ -2604,13 +2610,69 @@ _ufw_app_covers_port() {
 }
 
 _ufw_find_on_apps() {
-  local raw="$1" cand found=""
+  local raw="$1" cand found="" r4 r6 rule_apps=$'\n' rule_ifaces=$'\n' tuple_info="" tkind tval prefix iface
+  local -a rule_files=()
   command -v ufw >/dev/null 2>&1 || return 0
-  printf '%s\n' "$raw" | grep -q '[[:space:]]on[[:space:]]' || return 0
+  [[ "$raw" =~ [[:space:]]on[[:space:]] ]] || return 0
+  r4="${UFW_USER_RULES:-/etc/ufw/user.rules}"
+  r6="${UFW_USER6_RULES:-/etc/ufw/user6.rules}"
+  [ -r "$r4" ] && rule_files+=("$r4")
+  [ -r "$r6" ] && rule_files+=("$r6")
+  if [ "${#rule_files[@]}" -gt 0 ]; then
+    tuple_info="$(LC_ALL=C awk '
+      {
+        line = $0
+        sub(/[[:space:]]+comment=.*$/, "", line)
+        if (!match(line, /^### tuple ###[[:space:]]*/)) next
+        tupl = substr(line, RLENGTH + 1)
+        sub(/[[:space:]]+$/, "", tupl)
+        n = split(tupl, f, /[[:space:]]+/)
+        if (n < 6 || n > 9) next
+        if (n >= 8) {
+          for (j = 7; j <= 8; j++) {
+            app = f[j]
+            if (app == "" || app == "-") continue
+            gsub(/%20/, " ", app)
+            if (app ~ /[[:space:]]+on[[:space:]]+[^[:space:]]+$/ && !seen_a[app]++) print "APP|" app
+          }
+        }
+        if (n == 7 || n == 9) {
+          ifstr = f[n]
+          m = split(ifstr, iparts, "!")
+          for (j = 1; j <= m; j++) {
+            p = iparts[j]
+            if (p ~ /^(in|out|fwd)_[^[:space:]]+$/) {
+              sub(/^(in|out|fwd)_/, "", p)
+              if (p != "" && !seen_i[p]++) print "IF|" p
+            }
+          }
+        }
+      }
+    ' "${rule_files[@]}" 2>/dev/null || true)"
+    while IFS='|' read -r tkind tval; do
+      [ -n "$tval" ] || continue
+      if [ "$tkind" = "APP" ]; then
+        rule_apps+="${tval}"$'\n'
+      elif [ "$tkind" = "IF" ]; then
+        rule_ifaces+="${tval}"$'\n'
+      fi
+    done <<< "$tuple_info"
+  fi
   while IFS= read -r cand; do
     [ -n "$cand" ] || continue
     if LC_ALL=C ufw app info "$cand" >/dev/null 2>&1; then
       found+="${cand}"$'\n'
+    elif [[ "$rule_apps" == *$'\n'"${cand}"$'\n'* ]]; then
+      found+="${cand}"$'\n'
+    elif [[ "$cand" =~ ^(.+)[[:space:]]+on[[:space:]]+([^[:space:]]+)$ ]]; then
+      prefix="${BASH_REMATCH[1]}"
+      prefix="${prefix%"${prefix##*[![:space:]]}"}"
+      iface="${BASH_REMATCH[2]}"
+      if [[ "$rule_ifaces" != *$'\n'"${iface}"$'\n'* ]] \
+        && [ ! -e "/sys/class/net/${iface}" ] \
+        && [ -n "$prefix" ] && LC_ALL=C ufw app info "$prefix" >/dev/null 2>&1; then
+        found+="${cand}"$'\n'
+      fi
     fi
   done < <(printf '%s\n' "$raw" | LC_ALL=C awk '
     function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
@@ -2887,7 +2949,7 @@ ufw_has_scoped_allow() {
         nt = 0; len = length(s); pos = 1
         while (pos <= len) {
           while (pos <= len && substr(s, pos, 1) ~ /[[:space:]]/) pos++
-          if (pos > len) break
+          if (pos > len || substr(s, pos, 1) == "#") break
           tok = ""; q = ""
           while (pos <= len) {
             ch = substr(s, pos, 1)
@@ -2907,10 +2969,7 @@ ufw_has_scoped_allow() {
         return nt
       }
       {
-        orig = $0
-        sub(/[[:space:]]+[Cc][Oo][Mm][Mm][Ee][Nn][Tt][[:space:]]+.*$/, "", orig)
-        sub(/[[:space:]]*#.*$/, "", orig)
-        orig = trim(orig)
+        orig = trim($0)
         if (tolower(orig) !~ /^ufw[[:space:]]+(allow|limit|deny|reject)[[:space:]]+/) next
         n = tokenize(orig, ot)
         for (k = 1; k <= n; k++) t[k] = tolower(ot[k])
@@ -2921,6 +2980,7 @@ ufw_has_scoped_allow() {
         i = 3
         while (i <= n) {
           w = t[i]
+          if (w == "comment") { i += 2; continue }
           if (w == "out" || w == "route") { skip_rule = 1; break }
           if (w == "in" || w == "log" || w == "log-all") { i++; continue }
           if (w == "on") {
@@ -3344,7 +3404,7 @@ _ufw_first_blocking_num() {
     }
   ')"
   [ -n "$events" ] || return 1
-  local blk_num="" seen_allow=0 seen_scoped_allow="" unsafe_after_blk=0 rarg1 rarg2 rarg3
+  local blk_num="" seen_allow=0 seen_scoped_allow="" unsafe_after_blk=0 rarg1 rarg2 rarg3 _app_rc=0
   while IFS='|' read -r rnum ract rarg1 rarg2 rarg3; do
     [ -n "$rnum" ] || continue
     rsrc="$rarg1"
@@ -3358,8 +3418,16 @@ _ufw_first_blocking_num() {
         ract="ALLOW_SCOPED"
         ;;
       LIMIT_ANY_APP)
-        _ufw_app_covers_port "$rarg2" "$port" assume_no || continue
-        ract="LIMIT_ANY"
+        _app_rc=0
+        _ufw_app_covers_port "$rarg2" "$port" tristate || _app_rc=$?
+        if [ "$_app_rc" -eq 0 ]; then
+          ract="LIMIT_ANY"
+        elif [ "$_app_rc" -eq 2 ]; then
+          [ -n "$blk_num" ] && unsafe_after_blk=1
+          continue
+        else
+          continue
+        fi
         ;;
       LIMIT_SCOPED_APP)
         _ufw_app_covers_port "$rarg2" "$port" || continue
@@ -3509,7 +3577,7 @@ ufw_has_blocking_rule() {
         nt = 0; len = length(s); pos = 1
         while (pos <= len) {
           while (pos <= len && substr(s, pos, 1) ~ /[[:space:]]/) pos++
-          if (pos > len) break
+          if (pos > len || substr(s, pos, 1) == "#") break
           tok = ""; q = ""
           while (pos <= len) {
             ch = substr(s, pos, 1)
@@ -3554,28 +3622,21 @@ ufw_has_blocking_rule() {
         return 0
       }
       {
-        raw_l = tolower($0)
-        is_f2b_comment = 0
-        if (match(raw_l, /[[:space:]]+comment[[:space:]]+['\''"][^'\''"]*['\''"]/)) {
-          cseg = substr(raw_l, RSTART, RLENGTH)
-          sub(/^[[:space:]]+comment[[:space:]]+['\''"]/, "", cseg)
-          sub(/['\''"]$/, "", cseg)
-          if (cseg ~ /^[[:space:]]*by[[:space:]]+fail2ban([[:space:]]|$)/) is_f2b_comment = 1
-        }
-        orig = $0
-        sub(/[[:space:]]+[Cc][Oo][Mm][Mm][Ee][Nn][Tt][[:space:]]+.*$/, "", orig)
-        sub(/[[:space:]]*#.*$/, "", orig)
-        orig = trim(orig)
+        orig = trim($0)
         if (tolower(orig) !~ /^ufw[[:space:]]+(allow|limit|deny|reject)[[:space:]]+/) next
         n = tokenize(orig, ot)
         for (k = 1; k <= n; k++) t[k] = tolower(ot[k])
         act = t[2]
         src = ""; dst = ""; proto = ""; port_spec = ""; app_name = ""; app_orig = ""
         src_port_spec = ""; src_app = ""; sec = ""
-        has_iface = 0; skip_rule = 0; port_tok_cnt = 0; free_tok = ""; free_orig = ""
+        has_iface = 0; skip_rule = 0; port_tok_cnt = 0; free_tok = ""; free_orig = ""; is_f2b_comment = 0
         i = 3
         while (i <= n) {
           w = t[i]
+          if (w == "comment") {
+            if (i + 1 <= n && tolower(trim(ot[i + 1])) ~ /^by[[:space:]]+fail2ban([[:space:]]|$)/) is_f2b_comment = 1
+            i += 2; continue
+          }
           if (w == "out" || w == "route") { skip_rule = 1; break }
           if (w == "in" || w == "log" || w == "log-all") { i++; continue }
           if (w == "on") { has_iface = 1; i += 2; continue }
@@ -4620,7 +4681,7 @@ ufw_has_anywhere_allow() {
         nt = 0; len = length(s); pos = 1
         while (pos <= len) {
           while (pos <= len && substr(s, pos, 1) ~ /[[:space:]]/) pos++
-          if (pos > len) break
+          if (pos > len || substr(s, pos, 1) == "#") break
           tok = ""; q = ""
           while (pos <= len) {
             ch = substr(s, pos, 1)
@@ -4640,9 +4701,7 @@ ufw_has_anywhere_allow() {
         return nt
       }
       {
-        orig = $0
-        sub(/[[:space:]]*#.*$/, "", orig)
-        orig = trim(orig)
+        orig = trim($0)
         if (tolower(orig) !~ /^ufw[[:space:]]+(allow|limit)[[:space:]]+/) next
         n = tokenize(orig, ot)
         for (k = 1; k <= n; k++) t[k] = tolower(ot[k])
