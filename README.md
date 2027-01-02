@@ -131,7 +131,7 @@ timedatectl
 ```bash
 HN="$(hostname)"
 if [[ "$HN" =~ ^[A-Za-z0-9]([A-Za-z0-9_-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9_-]*[A-Za-z0-9])?)*$ ]] && [ "${#HN}" -le 253 ]; then
-  HN="$HN" awk '{sub(/#.*$/, ""); for(i=2;i<=NF;i++) if($i==ENVIRON["HN"]){found=1}} END{exit !found}' /etc/hosts || {
+  HN="$HN" awk '{sub(/\r$/, ""); sub(/#.*$/, ""); for(i=2;i<=NF;i++) if($i==ENVIRON["HN"]){found=1}} END{exit !found}' /etc/hosts || {
     [ -s /etc/hosts ] && [ "$(tail -c 1 /etc/hosts | wc -l | tr -d ' ')" -eq 0 ] && printf '\n' >> /etc/hosts
     printf '127.0.0.1 %s\n' "$HN" >> /etc/hosts
   }
@@ -189,7 +189,7 @@ ufw enable
 ufw status
 ```
 
-输入 `ufw enable` 后按提示输入 `y` 回车。阿里云、腾讯云、甲骨文、AWS 等商家的网页后台还有一层安全组或云防火墙，新开端口时两边都要放行。
+输入 `ufw enable` 后按提示输入 `y` 回车。阿里云、腾讯云、甲骨文、AWS 等商家的网页后台还有一层安全组或云防火墙，新开端口时两边都要放行。若机器通过内核参数（如 `ipv6.disable=1`）禁用了 IPv6，需先在 `/etc/default/ufw` 中将 `IPV6=yes` 改为 `IPV6=no`，否则 `ufw enable` 会因调用 `ip6tables` 失败。
 
 ### 2. 修改 SSH 端口（推荐，NAT 机跳过）
 
