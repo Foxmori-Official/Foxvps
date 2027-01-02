@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.29 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.30 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.29"
+VERSION="2.5.30"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -2684,21 +2684,27 @@ _ufw_find_on_apps() {
         if (rest ~ /[[:space:]]+on[[:space:]]+[^[:space:]]+$/ && !seen[rest]++) print rest
       }
     }
-    function split_status_rule(line, res,    rest, off, best_s, best_l, pat, p_idx, m_s, m_l, gap, from_raw, hp) {
-      for (p_idx = 1; p_idx <= 4; p_idx++) {
-        if (p_idx == 1) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+(IN|OUT|FWD)[[:space:]][[:space:]]+"
-        else if (p_idx == 2) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+(IN|OUT|FWD)[[:space:]]+"
-        else if (p_idx == 3) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]][[:space:]]+"
-        else pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+"
-        rest = line; off = 0; best_s = 0; best_l = 0
+    function split_status_rule(line, res,    rest, off, best_s, best_l, best_hd, pat, p_idx, m_s, m_l, gap, from_raw, hp, cf, chd) {
+      for (p_idx = 1; p_idx <= 2; p_idx++) {
+        if (p_idx == 1) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]][[:space:]]+"
+        else pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+"
+        rest = line; off = 0; best_s = 0; best_l = 0; best_hd = 0
         while (match(rest, pat)) {
           m_s = off + RSTART; m_l = RLENGTH
           if (best_s > 0 && m_s > best_s + best_l) {
             gap = substr(line, best_s + best_l, m_s - (best_s + best_l))
             if (index(gap, "#") > 0) break
           }
-          best_s = m_s; best_l = m_l
-          off = best_s + best_l - 2
+          cf = substr(line, m_s + m_l)
+          hp = index(cf, "#")
+          if (hp > 0) cf = substr(cf, 1, hp - 1)
+          gsub(/\((log|log-all)\)/, "", cf)
+          cf = trim(cf)
+          chd = (substr(line, m_s, m_l) ~ /[[:space:]]+(IN|OUT|FWD)[[:space:]]+$/) ? 1 : 0
+          if (cf != "" && !(best_s > 0 && best_hd == 1 && chd == 0)) {
+            best_s = m_s; best_l = m_l; best_hd = chd
+          }
+          off = m_s + m_l - 2
           rest = substr(line, off + 1)
         }
         if (best_s > 0) break
@@ -2868,21 +2874,27 @@ ufw_has_scoped_allow() {
         }
         return 0
       }
-      function split_status_rule(line, res,    rest, off, best_s, best_l, pat, p_idx, m_s, m_l, gap, from_raw, hp) {
-        for (p_idx = 1; p_idx <= 4; p_idx++) {
-          if (p_idx == 1) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+(IN|OUT|FWD)[[:space:]][[:space:]]+"
-          else if (p_idx == 2) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+(IN|OUT|FWD)[[:space:]]+"
-          else if (p_idx == 3) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]][[:space:]]+"
-          else pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+"
-          rest = line; off = 0; best_s = 0; best_l = 0
+      function split_status_rule(line, res,    rest, off, best_s, best_l, best_hd, pat, p_idx, m_s, m_l, gap, from_raw, hp, cf, chd) {
+        for (p_idx = 1; p_idx <= 2; p_idx++) {
+          if (p_idx == 1) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]][[:space:]]+"
+          else pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+"
+          rest = line; off = 0; best_s = 0; best_l = 0; best_hd = 0
           while (match(rest, pat)) {
             m_s = off + RSTART; m_l = RLENGTH
             if (best_s > 0 && m_s > best_s + best_l) {
               gap = substr(line, best_s + best_l, m_s - (best_s + best_l))
               if (index(gap, "#") > 0) break
             }
-            best_s = m_s; best_l = m_l
-            off = best_s + best_l - 2
+            cf = substr(line, m_s + m_l)
+            hp = index(cf, "#")
+            if (hp > 0) cf = substr(cf, 1, hp - 1)
+            gsub(/\((log|log-all)\)/, "", cf)
+            cf = trim(cf)
+            chd = (substr(line, m_s, m_l) ~ /[[:space:]]+(IN|OUT|FWD)[[:space:]]+$/) ? 1 : 0
+            if (cf != "" && !(best_s > 0 && best_hd == 1 && chd == 0)) {
+              best_s = m_s; best_l = m_l; best_hd = chd
+            }
+            off = m_s + m_l - 2
             rest = substr(line, off + 1)
           }
           if (best_s > 0) break
@@ -3346,21 +3358,27 @@ _ufw_first_blocking_num() {
       }
       return 0
     }
-    function split_status_rule(line, res,    rest, off, best_s, best_l, pat, p_idx, m_s, m_l, gap, from_raw, hp) {
-      for (p_idx = 1; p_idx <= 4; p_idx++) {
-        if (p_idx == 1) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+(IN|OUT|FWD)[[:space:]][[:space:]]+"
-        else if (p_idx == 2) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+(IN|OUT|FWD)[[:space:]]+"
-        else if (p_idx == 3) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]][[:space:]]+"
-        else pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+"
-        rest = line; off = 0; best_s = 0; best_l = 0
+    function split_status_rule(line, res,    rest, off, best_s, best_l, best_hd, pat, p_idx, m_s, m_l, gap, from_raw, hp, cf, chd) {
+      for (p_idx = 1; p_idx <= 2; p_idx++) {
+        if (p_idx == 1) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]][[:space:]]+"
+        else pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+"
+        rest = line; off = 0; best_s = 0; best_l = 0; best_hd = 0
         while (match(rest, pat)) {
           m_s = off + RSTART; m_l = RLENGTH
           if (best_s > 0 && m_s > best_s + best_l) {
             gap = substr(line, best_s + best_l, m_s - (best_s + best_l))
             if (index(gap, "#") > 0) break
           }
-          best_s = m_s; best_l = m_l
-          off = best_s + best_l - 2
+          cf = substr(line, m_s + m_l)
+          hp = index(cf, "#")
+          if (hp > 0) cf = substr(cf, 1, hp - 1)
+          gsub(/\((log|log-all)\)/, "", cf)
+          cf = trim(cf)
+          chd = (substr(line, m_s, m_l) ~ /[[:space:]]+(IN|OUT|FWD)[[:space:]]+$/) ? 1 : 0
+          if (cf != "" && !(best_s > 0 && best_hd == 1 && chd == 0)) {
+            best_s = m_s; best_l = m_l; best_hd = chd
+          }
+          off = m_s + m_l - 2
           rest = substr(line, off + 1)
         }
         if (best_s > 0) break
@@ -5000,21 +5018,27 @@ ufw_has_anywhere_allow() {
         }
         return 0
       }
-      function split_status_rule(line, res,    rest, off, best_s, best_l, pat, p_idx, m_s, m_l, gap, from_raw, hp) {
-        for (p_idx = 1; p_idx <= 4; p_idx++) {
-          if (p_idx == 1) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+(IN|OUT|FWD)[[:space:]][[:space:]]+"
-          else if (p_idx == 2) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+(IN|OUT|FWD)[[:space:]]+"
-          else if (p_idx == 3) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]][[:space:]]+"
-          else pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+"
-          rest = line; off = 0; best_s = 0; best_l = 0
+      function split_status_rule(line, res,    rest, off, best_s, best_l, best_hd, pat, p_idx, m_s, m_l, gap, from_raw, hp, cf, chd) {
+        for (p_idx = 1; p_idx <= 2; p_idx++) {
+          if (p_idx == 1) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]][[:space:]]+"
+          else pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+"
+          rest = line; off = 0; best_s = 0; best_l = 0; best_hd = 0
           while (match(rest, pat)) {
             m_s = off + RSTART; m_l = RLENGTH
             if (best_s > 0 && m_s > best_s + best_l) {
               gap = substr(line, best_s + best_l, m_s - (best_s + best_l))
               if (index(gap, "#") > 0) break
             }
-            best_s = m_s; best_l = m_l
-            off = best_s + best_l - 2
+            cf = substr(line, m_s + m_l)
+            hp = index(cf, "#")
+            if (hp > 0) cf = substr(cf, 1, hp - 1)
+            gsub(/\((log|log-all)\)/, "", cf)
+            cf = trim(cf)
+            chd = (substr(line, m_s, m_l) ~ /[[:space:]]+(IN|OUT|FWD)[[:space:]]+$/) ? 1 : 0
+            if (cf != "" && !(best_s > 0 && best_hd == 1 && chd == 0)) {
+              best_s = m_s; best_l = m_l; best_hd = chd
+            }
+            off = m_s + m_l - 2
             rest = substr(line, off + 1)
           }
           if (best_s > 0) break
