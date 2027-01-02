@@ -60,16 +60,6 @@ bash ~/foxvps.sh
 
 改 SSH 端口、配密钥、装 Docker 不会强制执行，需要时从主菜单单独进入。每一步涉及的配置文件和手敲命令见 [手动配置手册](docs/manual-guide.md)。
 
-### 双栈机 IPv4 优先如何验证与撤销
-
-开启后脚本会自动检查是否生效，没生效会自动撤销。也可以用下面几条命令自己确认（想恢复默认时运行 `foxvps ipv4-first --off`）：
-
-```bash
-getent ahosts deb.debian.org | head -n 3
-curl -sv -o /dev/null https://deb.debian.org 2>&1 | grep -m1 Trying
-curl -6 -I --connect-timeout 5 https://deb.debian.org | head -n 1
-```
-
 ## 常用子命令
 
 安装全局命令后可直接调用：
