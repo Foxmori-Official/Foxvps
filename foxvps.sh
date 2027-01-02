@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.40 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.41 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.40"
+VERSION="2.5.41"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -6389,6 +6389,12 @@ sys.exit(0 if hit else 1)
         *) [ "$mode" = "deny" ] && return 0 || return 1 ;;
       esac
     else
+      if [[ "$pat_base" != */* ]] && [[ "$pat_base" == *:* ]] && [[ "$ip_base" == *:* ]]; then
+        local w_ip="" w_pat=""
+        if w_ip="$(_ipv6_expand_words_awk "$ip_base")" && w_pat="$(_ipv6_expand_words_awk "$pat_base")"; then
+          [ "$w_ip" = "$w_pat" ] && return 0 || return 1
+        fi
+      fi
       [ "$mode" = "deny" ] && return 0 || return 1
     fi
   fi
