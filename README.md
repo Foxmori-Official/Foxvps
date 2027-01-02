@@ -46,31 +46,29 @@ bash ~/foxvps.sh
 
 ## 一键初始化做什么
 
-运行 `foxvps auto`（或菜单选 `1`）会先只读检测机器状态并列出本次计划，确认一次后按顺序执行，不适用的步骤自动跳过：
+运行 `foxvps auto`（或菜单选 `1`）会先检测机器情况并列出计划，确认一次后按顺序执行，不适用的步骤自动跳过：
 
-| 步骤 | 项目 | 触发条件 | 具体改动 |
+| 步骤 | 项目 | 什么时候执行 | 具体做什么 |
 | :-: | --- | --- | --- |
-| 1 | **网络优先级** | 双栈公网且 IPv4 连通（含 IPv6 有路由但不通） | 在 `/etc/gai.conf` 标记段写入 5 条标准 glibc `precedence` 表（将 `::ffff:0:0/96` 提至 `100`，整段 8 行），排在 `apt update` 之前；纯 IPv4、纯 IPv6 / NAT64 或已有自定义 `precedence` 规则时跳过 |
-| 2 | **基础环境** | 必做 | `apt update && apt upgrade`（可用 `--skip-upgrade` 跳过）、装常用工具（`sudo curl wget ca-certificates ufw nano htop tmux`）、设 `Asia/Shanghai` 时区、补齐 `/etc/hosts` 主机名 |
-| 3 | **系统日志** | 根分区 ≤ 10G | 写 `/etc/systemd/journald.conf.d/99-foxvps.conf` 限总量 `200M`、单文件 `50M`；大硬盘保留系统默认 |
-| 4 | **防火墙** | 必做（容器缺权限时告警跳过） | 先放行当前 SSH 端口（含当前连接与 `ssh.socket`），遇到针对 SSH 端口的拒绝或来源白名单规则则停手提示人工处理，否则启用 UFW |
-| 5 | **Fail2ban** | 密码登录处于开启状态 | 装 `fail2ban` + `python3-systemd`，走 `backend = systemd` 并联动 UFW / nftables；仅密钥登录时跳过 |
-| 6 | **内存优化** | 独立内核且尚无 Swap | 内存 ≤ 1200MB 开 ZRAM（`zstd`，`ram/2`；无 `zram` 模块且磁盘余量 ≥ 2.5G 改建 1G SWAP）；≤ 4500MB 且磁盘余量 ≥ 4G 建 2G SWAP（余量不足用 ZRAM）；更大内存或容器机跳过。内存 ≤ 1200MB 时会提前到 `apt upgrade` 之前执行防 OOM |
-| 7 | **原生 BBR** | 独立内核且未开启 `bbr + fq` | 写 `/etc/sysctl.d/99-zz-foxvps-bbr.conf` 并即时切换默认网卡队列，不替换内核 |
+| 1 | **网络优先级** | 同时有 IPv4 和 IPv6 | 设为 IPv4 优先使用（不关闭 IPv6，纯 IPv6 机自动跳过） |
+| 2 | **基础环境** | 必做 | 更新系统软件包、安装常用工具、设为上海时区、修复主机名解析 |
+| 3 | **系统日志** | 硬盘 ≤ 10G | 把系统日志限制在 200M 以内，防止小硬盘被日志占满 |
+| 4 | **防火墙** | 必做 | 先放行当前 SSH 端口再开启 UFW 防火墙，防断连；已有复杂规则时停手提示 |
+| 5 | **Fail2ban** | 开着密码登录 | 自动封禁反复猜 SSH 密码的 IP；只用密钥登录时跳过 |
+| 6 | **内存优化** | 约 4G 以下且无 Swap | 1G 左右小内存开 ZRAM 内存压缩，2G–4G 常规机建 2G 虚拟内存（SWAP），防止内存爆掉 |
+| 7 | **网络加速** | 尚未开启 BBR | 开启系统自带的原生 BBR + fq 加速，不换内核（容器机自动跳过） |
 
-改 SSH 端口、导入公钥关闭密码、安装 Docker 不会在 `auto` 中强制执行，需要时从主菜单或子命令单独操作。
+改 SSH 端口、配密钥、装 Docker 不会强制执行，需要时从主菜单单独进入。每一步涉及的配置文件和手敲命令见 [手动配置手册](docs/manual-guide.md)。
 
 ### 双栈机 IPv4 优先如何验证与撤销
 
-写完 `/etc/gai.conf` 后，脚本会用 `getent ahosts` 自检，若首条记录仍是 IPv6 会自动撤销。你也可以手动确认默认走 IPv4 且 IPv6 照常可用：
+开启后脚本会自动检查是否生效，没生效会自动撤销。也可以用下面几条命令自己确认（想恢复默认时运行 `foxvps ipv4-first --off`）：
 
 ```bash
 getent ahosts deb.debian.org | head -n 3
 curl -sv -o /dev/null https://deb.debian.org 2>&1 | grep -m1 Trying
 curl -6 -I --connect-timeout 5 https://deb.debian.org | head -n 1
 ```
-
-需要恢复系统默认排序时，运行 `foxvps ipv4-first --off`。
 
 ## 常用子命令
 
