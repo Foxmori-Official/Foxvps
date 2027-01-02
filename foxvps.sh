@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.28 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.29 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.28"
+VERSION="2.5.29"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -2633,7 +2633,7 @@ _ufw_find_on_apps() {
             app = f[j]
             if (app == "" || app == "-") continue
             gsub(/%20/, " ", app)
-            if (app ~ /[[:space:]]+on[[:space:]]+[^[:space:]]+$/ && !seen_a[app]++) print "APP|" app
+            if (app ~ /[[:space:]]+on[[:space:]]+[^[:space:]]+$/ && !seen_a[app]++) print "APP\037" app
           }
         }
         if (n == 7 || n == 9) {
@@ -2643,13 +2643,13 @@ _ufw_find_on_apps() {
             p = iparts[j]
             if (p ~ /^(in|out|fwd)_[^[:space:]]+$/) {
               sub(/^(in|out|fwd)_/, "", p)
-              if (p != "" && !seen_i[p]++) print "IF|" p
+              if (p != "" && !seen_i[p]++) print "IF\037" p
             }
           }
         }
       }
     ' "${rule_files[@]}" 2>/dev/null || true)"
-    while IFS='|' read -r tkind tval; do
+    while IFS=$'\037' read -r tkind tval; do
       [ -n "$tval" ] || continue
       if [ "$tkind" = "APP" ]; then
         rule_apps+="${tval}"$'\n'
@@ -2684,17 +2684,48 @@ _ufw_find_on_apps() {
         if (rest ~ /[[:space:]]+on[[:space:]]+[^[:space:]]+$/ && !seen[rest]++) print rest
       }
     }
+    function split_status_rule(line, res,    rest, off, best_s, best_l, pat, p_idx, m_s, m_l, gap, from_raw, hp) {
+      for (p_idx = 1; p_idx <= 4; p_idx++) {
+        if (p_idx == 1) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+(IN|OUT|FWD)[[:space:]][[:space:]]+"
+        else if (p_idx == 2) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+(IN|OUT|FWD)[[:space:]]+"
+        else if (p_idx == 3) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]][[:space:]]+"
+        else pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+"
+        rest = line; off = 0; best_s = 0; best_l = 0
+        while (match(rest, pat)) {
+          m_s = off + RSTART; m_l = RLENGTH
+          if (best_s > 0 && m_s > best_s + best_l) {
+            gap = substr(line, best_s + best_l, m_s - (best_s + best_l))
+            if (index(gap, "#") > 0) break
+          }
+          best_s = m_s; best_l = m_l
+          off = best_s + best_l - 2
+          rest = substr(line, off + 1)
+        }
+        if (best_s > 0) break
+      }
+      if (best_s == 0) return 0
+      res["to"] = substr(line, 1, best_s - 1)
+      res["act"] = trim(substr(line, best_s, best_l))
+      from_raw = substr(line, best_s + best_l)
+      res["comment"] = ""
+      hp = index(from_raw, "#")
+      if (hp > 0) {
+        res["comment"] = trim(tolower(substr(from_raw, hp + 1)))
+        from_raw = substr(from_raw, 1, hp - 1)
+      }
+      res["from"] = from_raw
+      return 1
+    }
     {
       s = $0
       sub(/^\[[[:space:]]*[0-9]+\]/, "", s)
-      sub(/[[:space:]]*#.*$/, "", s)
       s = trim(s)
-      if (!match(s, /[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+/)) next
-      tp = substr(s, 1, RSTART - 1)
+      if (!split_status_rule(s, sr)) next
+      tp = sr["to"]
       gsub(/\(v6\)/, "", tp)
       tp = trim(tp)
       emit_cands(tp)
-      fp = substr(s, RSTART + RLENGTH)
+      fp = sr["from"]
       gsub(/\(v6\)/, "", fp)
       gsub(/\((log|log-all)\)/, "", fp)
       fp = trim(fp)
@@ -2837,18 +2868,48 @@ ufw_has_scoped_allow() {
         }
         return 0
       }
+      function split_status_rule(line, res,    rest, off, best_s, best_l, pat, p_idx, m_s, m_l, gap, from_raw, hp) {
+        for (p_idx = 1; p_idx <= 4; p_idx++) {
+          if (p_idx == 1) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+(IN|OUT|FWD)[[:space:]][[:space:]]+"
+          else if (p_idx == 2) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+(IN|OUT|FWD)[[:space:]]+"
+          else if (p_idx == 3) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]][[:space:]]+"
+          else pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+"
+          rest = line; off = 0; best_s = 0; best_l = 0
+          while (match(rest, pat)) {
+            m_s = off + RSTART; m_l = RLENGTH
+            if (best_s > 0 && m_s > best_s + best_l) {
+              gap = substr(line, best_s + best_l, m_s - (best_s + best_l))
+              if (index(gap, "#") > 0) break
+            }
+            best_s = m_s; best_l = m_l
+            off = best_s + best_l - 2
+            rest = substr(line, off + 1)
+          }
+          if (best_s > 0) break
+        }
+        if (best_s == 0) return 0
+        res["to"] = substr(line, 1, best_s - 1)
+        res["act"] = trim(substr(line, best_s, best_l))
+        from_raw = substr(line, best_s + best_l)
+        res["comment"] = ""
+        hp = index(from_raw, "#")
+        if (hp > 0) {
+          res["comment"] = trim(tolower(substr(from_raw, hp + 1)))
+          from_raw = substr(from_raw, 1, hp - 1)
+        }
+        res["from"] = from_raw
+        return 1
+      }
       {
         if (!match($0, /^\[[[:space:]]*[0-9]+\]/)) next
-        line = substr($0, RLENGTH + 1)
-        sub(/[[:space:]]*#.*$/, "", line)
-        line = trim(line)
+        line = trim(substr($0, RLENGTH + 1))
         if (line == "") next
-        rfam = (line ~ /\(v6\)/) ? "v6" : "v4"
+        if (!split_status_rule(line, sr)) next
+        to_part = sr["to"]
+        act_str = sr["act"]
+        from_part = sr["from"]
+        rfam = (to_part ~ /\(v6\)/ || from_part ~ /\(v6\)/) ? "v6" : "v4"
         if (rfam != fam) next
-        if (!match(line, /[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+/)) next
-        to_part = substr(line, 1, RSTART - 1)
-        act_str = trim(substr(line, RSTART, RLENGTH))
-        from_part = substr(line, RSTART + RLENGTH)
         if (act_str ~ /(OUT|FWD)$/) next
         act = act_str; sub(/[[:space:]].*$/, "", act)
         gsub(/\(v6\)/, "", to_part); to_part = trim(to_part)
@@ -2897,20 +2958,20 @@ ufw_has_scoped_allow() {
         is_unrestricted = (!to_has_iface && !from_has_iface && !to_has_dst_ip && from_is_any_unrestricted && !from_has_src_port_or_app) ? 1 : 0
         if (act == "DENY" || act == "REJECT") {
           if (is_unrestricted) {
-            if (matched) print "BROAD_DENY|" rsrc "|" riface "|" rdst "|" rhas_sp "|"
-            else if (is_unknown_app) print "BROAD_DENY_APP|" rsrc "|" riface "|" rdst "|" rhas_sp "|" ps_orig
+            if (matched) print "BROAD_DENY\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037"
+            else if (is_unknown_app) print "BROAD_DENY_APP\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037" ps_orig
           } else {
-            if (matched) print "NARROW_DENY|" rsrc "|" riface "|" rdst "|" rhas_sp "|"
-            else if (is_unknown_app) print "NARROW_DENY_APP|" rsrc "|" riface "|" rdst "|" rhas_sp "|" ps_orig
+            if (matched) print "NARROW_DENY\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037"
+            else if (is_unknown_app) print "NARROW_DENY_APP\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037" ps_orig
           }
         } else if (act == "ALLOW" || act == "LIMIT") {
           if (matched) {
-            if (is_unrestricted && is_unrestricted_allow_to(to_part, p)) print "UNRESTRICTED_ALLOW|" rsrc "|" riface "|" rdst "|" rhas_sp "|"
-            else if (has_explicit_port) print "SCOPED_ALLOW|" rsrc "|" riface "|" rdst "|" rhas_sp "|"
-            else print "BLANKET_ALLOW|" rsrc "|" riface "|" rdst "|" rhas_sp "|"
+            if (is_unrestricted && is_unrestricted_allow_to(to_part, p)) print "UNRESTRICTED_ALLOW\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037"
+            else if (has_explicit_port) print "SCOPED_ALLOW\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037"
+            else print "BLANKET_ALLOW\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037"
           } else if (is_unknown_app) {
-            if (is_unrestricted) print "UNRESTRICTED_ALLOW_APP|" rsrc "|" riface "|" rdst "|" rhas_sp "|" ps_orig
-            else print "SCOPED_ALLOW_APP|" rsrc "|" riface "|" rdst "|" rhas_sp "|" ps_orig
+            if (is_unrestricted) print "UNRESTRICTED_ALLOW_APP\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037" ps_orig
+            else print "SCOPED_ALLOW_APP\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037" ps_orig
           }
         }
       }
@@ -3041,20 +3102,20 @@ ufw_has_scoped_allow() {
         is_unrestricted = (!has_iface && src_is_any && dst_is_any && src_port_spec == "" && src_app == "") ? 1 : 0
         if (act == "deny" || act == "reject") {
           if (is_unrestricted) {
-            if (port_hit) print "BROAD_DENY|" rsrc "|" riface "|" rdst "|" rhas_sp "|"
-            else if (is_unknown_app) print "BROAD_DENY_APP|" rsrc "|" riface "|" rdst "|" rhas_sp "|" unk_orig
+            if (port_hit) print "BROAD_DENY\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037"
+            else if (is_unknown_app) print "BROAD_DENY_APP\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037" unk_orig
           } else {
-            if (port_hit) print "NARROW_DENY|" rsrc "|" riface "|" rdst "|" rhas_sp "|"
-            else if (is_unknown_app) print "NARROW_DENY_APP|" rsrc "|" riface "|" rdst "|" rhas_sp "|" unk_orig
+            if (port_hit) print "NARROW_DENY\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037"
+            else if (is_unknown_app) print "NARROW_DENY_APP\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037" unk_orig
           }
         } else if (act == "allow" || act == "limit") {
           if (port_hit) {
-            if (is_unrestricted) print "UNRESTRICTED_ALLOW|" rsrc "|" riface "|" rdst "|" rhas_sp "|"
-            else if (has_explicit_port) print "SCOPED_ALLOW|" rsrc "|" riface "|" rdst "|" rhas_sp "|"
-            else print "BLANKET_ALLOW|" rsrc "|" riface "|" rdst "|" rhas_sp "|"
+            if (is_unrestricted) print "UNRESTRICTED_ALLOW\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037"
+            else if (has_explicit_port) print "SCOPED_ALLOW\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037"
+            else print "BLANKET_ALLOW\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037"
           } else if (is_unknown_app) {
-            if (is_unrestricted) print "UNRESTRICTED_ALLOW_APP|" rsrc "|" riface "|" rdst "|" rhas_sp "|" unk_orig
-            else print "SCOPED_ALLOW_APP|" rsrc "|" riface "|" rdst "|" rhas_sp "|" unk_orig
+            if (is_unrestricted) print "UNRESTRICTED_ALLOW_APP\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037" unk_orig
+            else print "SCOPED_ALLOW_APP\037" rsrc "\037" riface "\037" rdst "\037" rhas_sp "\037" unk_orig
           }
         }
       }
@@ -3062,7 +3123,7 @@ ufw_has_scoped_allow() {
   fi
   [ -n "$events" ] || return 1
   local seen_explicit_scoped=0 seen_unknown_scoped=0 seen_blanket_covering_cip=0 cip_covered=0 cip_denied=0 _m_ok=0 _app_rc=0
-  while IFS='|' read -r ev_kind ev_src ev_iface ev_dst ev_has_sp ev_app; do
+  while IFS=$'\037' read -r ev_kind ev_src ev_iface ev_dst ev_has_sp ev_app; do
     case "$ev_kind" in
       UNRESTRICTED_ALLOW_APP)
         _ufw_app_covers_port "$ev_app" "$port" assume_no || continue
@@ -3285,26 +3346,52 @@ _ufw_first_blocking_num() {
       }
       return 0
     }
+    function split_status_rule(line, res,    rest, off, best_s, best_l, pat, p_idx, m_s, m_l, gap, from_raw, hp) {
+      for (p_idx = 1; p_idx <= 4; p_idx++) {
+        if (p_idx == 1) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+(IN|OUT|FWD)[[:space:]][[:space:]]+"
+        else if (p_idx == 2) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+(IN|OUT|FWD)[[:space:]]+"
+        else if (p_idx == 3) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]][[:space:]]+"
+        else pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+"
+        rest = line; off = 0; best_s = 0; best_l = 0
+        while (match(rest, pat)) {
+          m_s = off + RSTART; m_l = RLENGTH
+          if (best_s > 0 && m_s > best_s + best_l) {
+            gap = substr(line, best_s + best_l, m_s - (best_s + best_l))
+            if (index(gap, "#") > 0) break
+          }
+          best_s = m_s; best_l = m_l
+          off = best_s + best_l - 2
+          rest = substr(line, off + 1)
+        }
+        if (best_s > 0) break
+      }
+      if (best_s == 0) return 0
+      res["to"] = substr(line, 1, best_s - 1)
+      res["act"] = trim(substr(line, best_s, best_l))
+      from_raw = substr(line, best_s + best_l)
+      res["comment"] = ""
+      hp = index(from_raw, "#")
+      if (hp > 0) {
+        res["comment"] = trim(tolower(substr(from_raw, hp + 1)))
+        from_raw = substr(from_raw, 1, hp - 1)
+      }
+      res["from"] = from_raw
+      return 1
+    }
     {
       if (!match($0, /^\[[[:space:]]*[0-9]+\]/)) next
       rnum = substr($0, 2, RLENGTH - 2)
       gsub(/[[:space:]]/, "", rnum)
-      line = substr($0, RLENGTH + 1)
-      comment_txt = ""
-      hash_pos = index(line, "#")
-      if (hash_pos > 0) {
-        comment_txt = trim(tolower(substr(line, hash_pos + 1)))
-        line = substr(line, 1, hash_pos - 1)
-      }
-      is_f2b_comment = (comment_txt ~ /^by[[:space:]]+fail2ban([[:space:]]|$)/) ? 1 : 0
-      line = trim(line)
+      line = trim(substr($0, RLENGTH + 1))
       if (line == "") next
-      rfam = (line ~ /\(v6\)/) ? "v6" : "v4"
+      if (!split_status_rule(line, sr)) next
+      to_part = sr["to"]
+      act_str = sr["act"]
+      from_part = sr["from"]
+      comment_txt = sr["comment"]
+      is_f2b_comment = (comment_txt ~ /^by[[:space:]]+fail2ban([[:space:]]|$)/) ? 1 : 0
+      rfam = (to_part ~ /\(v6\)/ || from_part ~ /\(v6\)/) ? "v6" : "v4"
       if (rfam != fam) next
-      if (!match(line, /[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+/)) next
-      to_part = substr(line, 1, RSTART - 1)
-      act_str = trim(substr(line, RSTART, RLENGTH))
-      from_part = substr(line, RSTART + RLENGTH)
       if (act_str ~ /(OUT|FWD)$/) next
       act = act_str
       sub(/[[:space:]].*$/, "", act)
@@ -3367,23 +3454,23 @@ _ufw_first_blocking_num() {
         && !is_port_spec(ps_l)) ? 1 : 0
       if (act == "ALLOW") {
         if (!to_has_iface && !from_has_iface && from_is_any_unrestricted && !to_has_dst_ip) {
-          if (is_unrestricted_allow_to(to_part, p)) print rnum "|ALLOW|any"
-          else if (is_unknown_app) print rnum "|ALLOW_APP|any|" ps_orig
+          if (is_unrestricted_allow_to(to_part, p)) print rnum "\037ALLOW\037any"
+          else if (is_unknown_app) print rnum "\037ALLOW_APP\037any\037\037" ps_orig
         } else if (matched) {
-          if (has_explicit_port || riface != "lo") print rnum "|ALLOW_SCOPED|" (from_is_any ? "any" : from_tok)
-          else print rnum "|ALLOW_BLANKET_LO|" (from_is_any ? "any" : from_tok)
+          if (has_explicit_port || riface != "lo") print rnum "\037ALLOW_SCOPED\037" (from_is_any ? "any" : from_tok)
+          else print rnum "\037ALLOW_BLANKET_LO\037" (from_is_any ? "any" : from_tok)
         } else if (is_unknown_app) {
-          print rnum "|ALLOW_SCOPED_APP|" (from_is_any ? "any" : from_tok) "|" ps_orig
+          print rnum "\037ALLOW_SCOPED_APP\037" (from_is_any ? "any" : from_tok) "\037\037" ps_orig
         }
       } else if (act == "LIMIT") {
         if (!to_has_iface && !from_has_iface && from_is_any_unrestricted && !to_has_dst_ip) {
-          if (is_unrestricted_allow_to(to_part, p)) print rnum "|LIMIT_ANY|any"
-          else if (is_unknown_app) print rnum "|LIMIT_ANY_APP|any|" ps_orig
+          if (is_unrestricted_allow_to(to_part, p)) print rnum "\037LIMIT_ANY\037any"
+          else if (is_unknown_app) print rnum "\037LIMIT_ANY_APP\037any\037\037" ps_orig
         } else if (matched) {
-          if (has_explicit_port || riface != "lo") print rnum "|LIMIT_RESTRICTED|" (from_is_any ? "any" : from_tok)
-          else print rnum "|ALLOW_BLANKET_LO|" (from_is_any ? "any" : from_tok)
+          if (has_explicit_port || riface != "lo") print rnum "\037LIMIT_RESTRICTED\037" (from_is_any ? "any" : from_tok)
+          else print rnum "\037ALLOW_BLANKET_LO\037" (from_is_any ? "any" : from_tok)
         } else if (is_unknown_app) {
-          print rnum "|LIMIT_SCOPED_APP|" (from_is_any ? "any" : from_tok) "|" ps_orig
+          print rnum "\037LIMIT_SCOPED_APP\037" (from_is_any ? "any" : from_tok) "\037\037" ps_orig
         }
       } else if (act == "DENY" || act == "REJECT") {
         if (to_has_iface || from_has_iface || to_has_dst_ip) {
@@ -3396,30 +3483,30 @@ _ufw_first_blocking_num() {
           dkind = "DENY"; dsrc = (from_is_any ? "any" : from_tok)
         }
         if (is_unknown_app) {
-          print rnum "|DENY_APP|" dkind "|" dsrc "|" ps_orig
+          print rnum "\037DENY_APP\037" dkind "\037" dsrc "\037" ps_orig
         } else if (matched) {
-          print rnum "|" dkind "|" dsrc
+          print rnum "\037" dkind "\037" dsrc
         }
       }
     }
   ')"
   [ -n "$events" ] || return 1
   local blk_num="" seen_allow=0 seen_scoped_allow="" unsafe_after_blk=0 rarg1 rarg2 rarg3 _app_rc=0
-  while IFS='|' read -r rnum ract rarg1 rarg2 rarg3; do
+  while IFS=$'\037' read -r rnum ract rarg1 rarg2 rarg3; do
     [ -n "$rnum" ] || continue
     rsrc="$rarg1"
     case "$ract" in
       ALLOW_APP)
-        _ufw_app_covers_port "$rarg2" "$port" assume_no || continue
+        _ufw_app_covers_port "$rarg3" "$port" assume_no || continue
         ract="ALLOW"
         ;;
       ALLOW_SCOPED_APP)
-        _ufw_app_covers_port "$rarg2" "$port" || continue
+        _ufw_app_covers_port "$rarg3" "$port" || continue
         ract="ALLOW_SCOPED"
         ;;
       LIMIT_ANY_APP)
         _app_rc=0
-        _ufw_app_covers_port "$rarg2" "$port" tristate || _app_rc=$?
+        _ufw_app_covers_port "$rarg3" "$port" tristate || _app_rc=$?
         if [ "$_app_rc" -eq 0 ]; then
           ract="LIMIT_ANY"
         elif [ "$_app_rc" -eq 2 ]; then
@@ -3430,7 +3517,7 @@ _ufw_first_blocking_num() {
         fi
         ;;
       LIMIT_SCOPED_APP)
-        _ufw_app_covers_port "$rarg2" "$port" || continue
+        _ufw_app_covers_port "$rarg3" "$port" || continue
         ract="LIMIT_RESTRICTED"
         ;;
       DENY_APP)
@@ -3600,19 +3687,19 @@ ufw_has_blocking_rule() {
         if (fam != "any" && rf != fam) return
         if (port_hit) {
           if (act == "allow" || act == "limit") {
-            if (allow_ok) print rf "|ALLOW|any"
+            if (allow_ok) print rf "\037ALLOW\037any"
           } else if (is_f2b_ban) {
-            print rf "|F2B|" src_out
+            print rf "\037F2B\037" src_out
           } else {
-            print rf "|DENY|" src_out
+            print rf "\037DENY\037" src_out
           }
         } else if (is_unk) {
           if (act == "allow" || act == "limit") {
-            if (allow_ok) print rf "|ALLOW_APP|any|" unk_orig
+            if (allow_ok) print rf "\037ALLOW_APP\037any\037" unk_orig
           } else if (is_f2b_ban) {
-            print rf "|F2B_APP|" src_out "|" unk_orig
+            print rf "\037F2B_APP\037" src_out "\037" unk_orig
           } else {
-            print rf "|DENY_APP|" src_out "|" unk_orig
+            print rf "\037DENY_APP\037" src_out "\037" unk_orig
           }
         }
       }
@@ -3705,7 +3792,7 @@ ufw_has_blocking_rule() {
 
   [ -n "$events" ] || return 1
   local rapp
-  while IFS='|' read -r rfam ract rsrc rapp; do
+  while IFS=$'\037' read -r rfam ract rsrc rapp; do
     [ -n "$rfam" ] || continue
     case "$ract" in
       ALLOW_APP)
@@ -4061,41 +4148,74 @@ _ufw_insert_or_update_allow() {
     return 0
   fi
 
-  if LC_ALL=C ufw show added 2>/dev/null | LC_ALL=C awk '
-    {
-      raw_l = tolower($0)
-      if (raw_l ~ /comment[[:space:]]+['\''"][[:space:]]*by[[:space:]]+fail2ban([[:space:]]|['\''"]|$)/) { hit = 1; exit 0 }
-      line = raw_l
-      sub(/[[:space:]]+comment[[:space:]]+.*$/, "", line)
-      sub(/[[:space:]]*#.*$/, "", line)
-      sub(/^[[:space:]]+/, "", line)
-      sub(/[[:space:]]+$/, "", line)
-      if (line ~ /^ufw[[:space:]]+(route[[:space:]]+)?limit[[:space:]]/) { hit = 1; exit 0 }
-      if (line ~ /^ufw[[:space:]]+(route[[:space:]]+)?(allow|deny|reject)[[:space:]]/) {
-        n = split(line, t, /[[:space:]]+/)
-        i = 3
-        if (t[2] == "route") i = 4
-        sec = ""; src = ""; dst = ""; has_iface = 0; src_restricted = 0
-        while (i <= n) {
-          w = t[i]
-          if (w == "on") { has_iface = 1; i += 2; continue }
-          if (w == "from") { sec = "from"; src = (i + 1 <= n ? t[i + 1] : ""); i += 2; continue }
-          if (w == "to") { sec = "to"; dst = (i + 1 <= n ? t[i + 1] : ""); i += 2; continue }
-          if (w == "port" || w == "app") {
-            if (sec == "from") src_restricted = 1
-            i += 2; continue
+  local ufw_added=""
+  ufw_added="$(LC_ALL=C ufw show added 2>/dev/null || true)"
+  if LC_ALL=C awk '
+    function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+    function tokenize(s, arr,    nt, len, pos, ch, q, tok) {
+      nt = 0; len = length(s); pos = 1
+      while (pos <= len) {
+        while (pos <= len && substr(s, pos, 1) ~ /[[:space:]]/) pos++
+        if (pos > len || substr(s, pos, 1) == "#") break
+        tok = ""; q = ""
+        while (pos <= len) {
+          ch = substr(s, pos, 1)
+          if (q != "") {
+            if (ch == q) { q = ""; pos++; continue }
+            tok = tok ch; pos++
+          } else if (ch == "'"'"'" || ch == "\"") {
+            q = ch; pos++
+          } else if (ch ~ /[[:space:]]/) {
+            break
+          } else {
+            tok = tok ch; pos++
           }
-          i++
         }
-        src_non_any = (src != "" && src != "any" && src != "anywhere" && src != "0.0.0.0/0" && src != "::/0") ? 1 : 0
-        dst_non_any = (dst != "" && dst != "any" && dst != "anywhere" && dst != "0.0.0.0/0" && dst != "::/0") ? 1 : 0
-        if (has_iface || src_restricted || src_non_any || dst_non_any) {
-          hit = 1; exit 0
+        nt++; arr[nt] = tok
+      }
+      return nt
+    }
+    BEGIN { hit = 0 }
+    {
+      orig = trim($0)
+      if (tolower(orig) !~ /^ufw[[:space:]]+/) next
+      n = tokenize(orig, ot)
+      if (n < 2) next
+      for (k = 1; k <= n; k++) t[k] = tolower(ot[k])
+      act = t[2]
+      i = 3
+      if (act == "route" && n >= 3) { act = t[3]; i = 4 }
+      if (act == "limit") { hit = 1; next }
+      if (act != "allow" && act != "deny" && act != "reject") next
+      sec = ""; src = ""; dst = ""; has_iface = 0; src_restricted = 0
+      while (i <= n) {
+        w = t[i]
+        if (w == "comment") {
+          if (i + 1 <= n && tolower(trim(ot[i + 1])) ~ /^by[[:space:]]+fail2ban([[:space:]]|$)/) {
+            hit = 1
+            break
+          }
+          i += 2; continue
         }
+        if (w == "in" || w == "out" || w == "log" || w == "log-all") { i++; continue }
+        if (w == "proto") { i += 2; continue }
+        if (w == "on") { has_iface = 1; i += 2; continue }
+        if (w == "from") { sec = "from"; src = (i + 1 <= n ? t[i + 1] : ""); i += 2; continue }
+        if (w == "to") { sec = "to"; dst = (i + 1 <= n ? t[i + 1] : ""); i += 2; continue }
+        if (w == "port" || w == "app") {
+          if (sec == "from") src_restricted = 1
+          i += 2; continue
+        }
+        i++
+      }
+      src_non_any = (src != "" && src != "any" && src != "anywhere" && src != "0.0.0.0/0" && src != "::/0") ? 1 : 0
+      dst_non_any = (dst != "" && dst != "any" && dst != "anywhere" && dst != "0.0.0.0/0" && dst != "::/0") ? 1 : 0
+      if (has_iface || src_restricted || src_non_any || dst_non_any) {
+        hit = 1
       }
     }
     END { exit !hit }
-  '; then
+  ' <<< "$ufw_added"; then
     warn "未能解析 UFW 离线规则编号，且检测到既有 Fail2ban 封禁、来源/网卡/目标限制规则、作用域放行或 LIMIT 限速规则；为防 prepend 置顶放行绕过或扩宽既有规则，已中止操作（请检查 ufw show added 或手动放行后重试）"
     return 1
   fi
@@ -4758,13 +4878,13 @@ ufw_has_anywhere_allow() {
             if (port_matches_spec(port_spec, p)) print "MATCH"
           } else if (app_name != "") {
             if (p == 22 && (app_name == "openssh" || app_name == "ssh")) print "MATCH"
-            else print "APP|" app_orig
+            else print "APP\037" app_orig
           } else if (port_tok_cnt == 0) {
             print "MATCH"
           } else if (port_matches_spec(free_orig, p)) {
             print "MATCH"
           } else if (free_tok !~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/ && !is_port_spec(free_tok)) {
-            print "APP|" free_orig
+            print "APP\037" free_orig
           }
         }
       }
@@ -4880,23 +5000,52 @@ ufw_has_anywhere_allow() {
         }
         return 0
       }
+      function split_status_rule(line, res,    rest, off, best_s, best_l, pat, p_idx, m_s, m_l, gap, from_raw, hp) {
+        for (p_idx = 1; p_idx <= 4; p_idx++) {
+          if (p_idx == 1) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+(IN|OUT|FWD)[[:space:]][[:space:]]+"
+          else if (p_idx == 2) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+(IN|OUT|FWD)[[:space:]]+"
+          else if (p_idx == 3) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]][[:space:]]+"
+          else pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+"
+          rest = line; off = 0; best_s = 0; best_l = 0
+          while (match(rest, pat)) {
+            m_s = off + RSTART; m_l = RLENGTH
+            if (best_s > 0 && m_s > best_s + best_l) {
+              gap = substr(line, best_s + best_l, m_s - (best_s + best_l))
+              if (index(gap, "#") > 0) break
+            }
+            best_s = m_s; best_l = m_l
+            off = best_s + best_l - 2
+            rest = substr(line, off + 1)
+          }
+          if (best_s > 0) break
+        }
+        if (best_s == 0) return 0
+        res["to"] = substr(line, 1, best_s - 1)
+        res["act"] = trim(substr(line, best_s, best_l))
+        from_raw = substr(line, best_s + best_l)
+        res["comment"] = ""
+        hp = index(from_raw, "#")
+        if (hp > 0) {
+          res["comment"] = trim(tolower(substr(from_raw, hp + 1)))
+          from_raw = substr(from_raw, 1, hp - 1)
+        }
+        res["from"] = from_raw
+        return 1
+      }
       /^--/ { in_rules = 1; next }
       !in_rules { next }
       {
-        line = $0
-        sub(/[[:space:]]*#.*$/, "", line)
-        if (trim(line) == "") next
-        rfam = (line ~ /\(v6\)/) ? "v6" : "v4"
+        line = trim($0)
+        if (line == "") next
+        if (!split_status_rule(line, sr)) next
+        to_part = sr["to"]
+        act_str = sr["act"]
+        from_part = sr["from"]
+        rfam = (to_part ~ /\(v6\)/ || from_part ~ /\(v6\)/) ? "v6" : "v4"
         if (rfam != fam) next
-        if (exact == 1) {
-          if (!match(line, /[[:space:]]+ALLOW([[:space:]]+(IN|OUT|FWD))?[[:space:]]+/)) next
-        } else {
-          if (!match(line, /[[:space:]]+(ALLOW|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+/)) next
-        }
-        to_part = substr(line, 1, RSTART - 1)
-        act_str = trim(substr(line, RSTART, RLENGTH))
-        from_part = substr(line, RSTART + RLENGTH)
         if (act_str ~ /(OUT|FWD)$/) next
+        act = act_str; sub(/[[:space:]].*$/, "", act)
+        if (exact == 1 ? (act != "ALLOW") : (act != "ALLOW" && act != "LIMIT")) next
         gsub(/\(v6\)/, "", to_part); to_part = trim(to_part); to_l = tolower(to_part)
         gsub(/\(v6\)/, "", from_part); gsub(/\((log|log-all)\)/, "", from_part); from_part = trim(from_part); from_l = tolower(from_part)
         if (from_part ~ /[[:space:]]+on[[:space:]]+[^[:space:]]+$/ && !is_known_on_app(from_part)) next
@@ -4913,13 +5062,13 @@ ufw_has_anywhere_allow() {
           sub(/\/[Tt][Cc][Pp]$/, "", dst_tok)
           if (n_dt >= 1 && is_ip_cidr(dst_tok)) next
           if (port_matches_spec(to_part, p)) print "MATCH"
-          else if (to_l !~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/ && !is_port_spec(to_l)) print "APP|" to_part
+          else if (to_l !~ /(^|\/)(udp|icmp|icmpv6|esp|ah|gre|igmp)$/ && !is_port_spec(to_l)) print "APP\037" to_part
         }
       }
     ')"
   fi
   [ -n "$matches" ] || return 1
-  while IFS='|' read -r kind val; do
+  while IFS=$'\037' read -r kind val; do
     [ -n "$kind" ] || continue
     if [ "$kind" = "MATCH" ]; then
       return 0
