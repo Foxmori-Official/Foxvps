@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.43 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.44 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.43"
+VERSION="2.5.44"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -2776,8 +2776,8 @@ cmd_journal() {
 
   if [ "$off" -eq 1 ]; then
     if [ -f "$JOURNAL_BACKUP" ] || [ -L "$JOURNAL_BACKUP" ]; then
-      restore_file_atomic "$JOURNAL_BACKUP" "$JOURNAL_CONF" && rm -f "$JOURNAL_BACKUP" "$JOURNAL_OWNED" \
-        || die "恢复原 ${JOURNAL_CONF} 失败（保留原备份）"
+      restore_file_atomic "$JOURNAL_BACKUP" "$JOURNAL_CONF" && rm -f "$JOURNAL_OWNED" && rm -f "$JOURNAL_BACKUP" \
+        || die "恢复原 ${JOURNAL_CONF} 或清理备份标记失败（保留原备份）"
       systemctl restart systemd-journald 9>&- 2>/dev/null || true
       ok "已恢复原 ${JOURNAL_CONF} 并重启 systemd-journald"
     elif [ -f "$JOURNAL_OWNED" ]; then
@@ -6640,6 +6640,60 @@ _user_can_read_file() {
   fi
 }
 
+_ak_permit_is_valid() {
+  local spec="$1" allow_bare="${2:-0}" host="" port="" rest="" p_nz=""
+  [ -n "$spec" ] || return 1
+  # Matches OpenSSH auth-options.c:handle_permit() + misc.c:hpdelim2() + a2port()
+  if [ "$allow_bare" -eq 1 ] && [[ "$spec" != *:* ]]; then
+    spec="*:${spec}"
+  fi
+  if [[ "$spec" == \[* ]]; then
+    [[ "$spec" == *\]* ]] || return 1
+    host="${spec%%\]*}]"
+    rest="${spec#"$host"}"
+    case "$rest" in
+      :*|/*) port="${rest:1}" ;;
+      *) return 1 ;;
+    esac
+  else
+    case "$spec" in
+      *:*|*/*)
+        local idx_c=-1 idx_s=-1 _pc _ps
+        if [[ "$spec" == *:* ]]; then _pc="${spec%%:*}"; idx_c="${#_pc}"; fi
+        if [[ "$spec" == */* ]]; then _ps="${spec%%/*}"; idx_s="${#_ps}"; fi
+        if [ "$idx_c" -ge 0 ] && { [ "$idx_s" -lt 0 ] || [ "$idx_c" -lt "$idx_s" ]; }; then
+          host="${spec:0:$idx_c}"
+          port="${spec:$(( idx_c + 1 ))}"
+        else
+          host="${spec:0:$idx_s}"
+          port="${spec:$(( idx_s + 1 ))}"
+        fi
+        ;;
+      *) return 1 ;;
+    esac
+  fi
+  [ "${#host}" -lt 1025 ] || return 1
+  [ -n "$port" ] || return 1
+  if [ "$port" = "*" ]; then
+    return 0
+  fi
+  if [[ "$port" =~ ^[0-9]+$ ]]; then
+    p_nz="${port#${port%%[!0]*}}"
+    [ -n "$p_nz" ] || return 1
+    [ "${#p_nz}" -le 5 ] && [ "$(( 10#$p_nz ))" -ge 1 ] && [ "$(( 10#$p_nz ))" -le 65535 ]
+    return $?
+  fi
+  if [[ "$port" =~ ^[A-Za-z0-9._+-]+$ ]] && command -v getent >/dev/null 2>&1; then
+    local svc_line svc_port
+    svc_line="$(LC_ALL=C getent services "${port}/tcp" 2>/dev/null || true)"
+    svc_port="$(printf '%s\n' "$svc_line" | awk 'NR==1 { split($2, a, "/"); print a[1] }')"
+    if [[ "$svc_port" =~ ^[0-9]+$ ]] && [ "${#svc_port}" -le 5 ] && [ "$(( 10#$svc_port ))" -ge 1 ] && [ "$(( 10#$svc_port ))" -le 65535 ]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
 has_valid_authorized_key() {
   local ak="${1:-/root/.ssh/authorized_keys}" client_ip="${2:-}" use_shared_shadow="${3:-0}"
   local line blob shadowed=" " key_ok=0 _AK_OPTS="" _AK_KEY="" _AK_UNQUOTED=""
@@ -6744,17 +6798,34 @@ has_valid_authorized_key() {
                 skip_line=1; break
               fi
               ;;
-            permitopen=*|permitlisten=*)
+            permitopen=*)
               _AK_UNQUOTED=""
-              if ! _ak_unquote_opt_val "${opt#*=}" || [ -z "$_AK_UNQUOTED" ]; then
+              if ! _ak_unquote_opt_val "${opt#*=}" || ! _ak_permit_is_valid "$_AK_UNQUOTED" 0; then
+                skip_line=1; break
+              fi
+              ;;
+            permitlisten=*)
+              _AK_UNQUOTED=""
+              if ! _ak_unquote_opt_val "${opt#*=}" || ! _ak_permit_is_valid "$_AK_UNQUOTED" 1; then
                 skip_line=1; break
               fi
               ;;
             tunnel=*)
               _AK_UNQUOTED=""
-              if ! _ak_unquote_opt_val "${opt#*=}" \
-                || ! { [ "$_AK_UNQUOTED" = "any" ] || { [[ "$_AK_UNQUOTED" =~ ^[0-9]+$ ]] && [ "${#_AK_UNQUOTED}" -le 10 ] && [ "$(( 10#$_AK_UNQUOTED ))" -le 2147483647 ]; }; }; then
+              if ! _ak_unquote_opt_val "${opt#*=}"; then
                 skip_line=1; break
+              fi
+              if [ "$(ascii_lower "$_AK_UNQUOTED")" != "any" ]; then
+                local _tun_nz=""
+                if [[ ! "$_AK_UNQUOTED" =~ ^[0-9]+$ ]]; then
+                  skip_line=1; break
+                fi
+                _tun_nz="${_AK_UNQUOTED#${_AK_UNQUOTED%%[!0]*}}"
+                [ -n "$_tun_nz" ] || _tun_nz="0"
+                # OpenSSH misc.h: SSH_TUNID_MAX = SSH_TUNID_ANY - 2 = 2147483645 (2147483646=ERR, 2147483647=ANY)
+                if [ "${#_tun_nz}" -gt 10 ] || [ "$(( 10#$_tun_nz ))" -gt 2147483645 ]; then
+                  skip_line=1; break
+                fi
               fi
               ;;
             *)
@@ -7457,7 +7528,7 @@ cmd_zram() {
     local had_backup=0 mem_clean_ok=1
     if [ -f "$ZRAM_BACKUP" ] || [ -L "$ZRAM_BACKUP" ]; then
       had_backup=1
-      restore_file_atomic "$ZRAM_BACKUP" "$ZRAM_CONF" && rm -f "$ZRAM_BACKUP" \
+      restore_file_atomic "$ZRAM_BACKUP" "$ZRAM_CONF" \
         || die "恢复原 ${ZRAM_CONF} 失败（保留原备份与标记）"
     else
       rm -f "$ZRAM_CONF" || die "移除 ${ZRAM_CONF} 失败（保留归属标记 ${ZRAM_OWNED}）"
@@ -7473,9 +7544,6 @@ cmd_zram() {
         mem_clean_ok=0
       fi
     fi
-    if [ "$mem_clean_ok" -eq 1 ]; then
-      rm -f "$ZRAM_OWNED"
-    fi
     systemctl daemon-reload 9>&-
     if [ "$had_backup" -eq 1 ]; then
       restart_zram_units
@@ -7484,11 +7552,19 @@ cmd_zram() {
     fi
     restore_vm_sysctl_from_snapshot
     if [ "$mem_clean_ok" -eq 1 ]; then
+      if ! rm -f "$ZRAM_OWNED"; then
+        warn "清理归属标记 ${ZRAM_OWNED} 失败（保留原备份以便安全重试）"
+        return 1
+      fi
+      if [ "$had_backup" -eq 1 ] && ! rm -f "$ZRAM_BACKUP"; then
+        warn "清理原备份 ${ZRAM_BACKUP} 失败"
+        return 1
+      fi
       cleanup_snapshot_if_idle
       ok "ZRAM 已关闭并恢复内存参数（按系统默认/快照）"
       return 0
     fi
-    warn "ZRAM 设备已停用，但内存参数文件 ${SYSCTL_MEM} 未完全清理，已保留归属标记以便重试"
+    warn "ZRAM 设备已停用，但内存参数文件 ${SYSCTL_MEM} 未完全清理，已保留归属标记与备份以便重试"
     return 1
   fi
 
@@ -7742,11 +7818,12 @@ cmd_swap() {
         mem_clean_ok=0
       fi
     fi
-    if [ "$mem_clean_ok" -eq 1 ]; then
-      rm -f "$SWAP_OWNED"
-    fi
     restore_vm_sysctl_from_snapshot
     if [ "$mem_clean_ok" -eq 1 ]; then
+      if ! rm -f "$SWAP_OWNED"; then
+        warn "清理归属标记 ${SWAP_OWNED} 失败"
+        return 1
+      fi
       cleanup_snapshot_if_idle
       ok "已关闭并移除 Foxvps 创建的 ${SWAPFILE}，恢复内存参数"
       return 0
@@ -7903,10 +7980,10 @@ EOF
 apply_fq_to_default_iface() {
   local iface cur
   iface="$(detect_default_iface)"
-  [ -n "$iface" ] || { warn "未检测到默认出口网卡，未能即时切换 qdisc（重启后按 default_qdisc=fq 生效）"; return 0; }
+  [ -n "$iface" ] || { warn "未检测到默认出口网卡，未能即时切换 qdisc（重启后按 default_qdisc=fq 生效）"; return 1; }
   if ! command -v tc >/dev/null 2>&1; then
     warn "未安装 iproute2 (tc)，未能即时切换网卡 ${iface} 队列为 fq（重启后按 default_qdisc=fq 生效）"
-    return 0
+    return 1
   fi
   if iface_uses_fq "$iface"; then
     return 0
@@ -7914,7 +7991,7 @@ apply_fq_to_default_iface() {
   cur="$(detect_root_qdisc "$iface")"
   if iface_has_custom_shaper "$iface"; then
     warn "检测到网卡 ${iface} 已配置自定义流控/限速队列（根队列: ${cur}，可能位于根或 mq 子队列），已跳过即时覆盖为 fq 以免破坏现有规则（仅写入 default_qdisc=fq）"
-    return 0
+    return 1
   fi
   if [ "$cur" = "mq" ]; then
     tc qdisc replace dev "$iface" root mq 2>/dev/null || true
@@ -7932,16 +8009,17 @@ apply_fq_to_default_iface() {
     ')
     if iface_uses_fq "$iface"; then
       ok "已在保留 mq 多队列的前提下将网卡 ${iface} 子队列切换为 fq"
-    else
-      warn "检测到多队列 mq 网卡 ${iface}，未能即时将全部子队列切为 fq（重启后按 default_qdisc=fq 生效）"
+      return 0
     fi
-    return 0
+    warn "检测到多队列 mq 网卡 ${iface}，未能即时将全部子队列切为 fq（重启后按 default_qdisc=fq 生效）"
+    return 1
   fi
   if tc qdisc replace dev "$iface" root fq 2>/dev/null; then
     ok "已将网卡 ${iface} 队列从 ${cur:-unknown} 切换为 fq"
-  else
-    warn "未能即时切换网卡 ${iface} 队列为 fq（重启后或容器环境限制）"
+    return 0
   fi
+  warn "未能即时切换网卡 ${iface} 队列为 fq（重启后或容器环境限制）"
+  return 1
 }
 
 cmd_bbr() {
@@ -8043,12 +8121,25 @@ EOF
   unset -f _rollback_bbr_attempt
   [ -n "$bbr_prev_tmp" ] && rm -rf "$bbr_prev_tmp"
   trap - INT TERM
+  local fq_default_ok=1 fq_iface_ok=0
   if [ "$(sysctl -n net.core.default_qdisc 2>/dev/null)" != "fq" ]; then
+    fq_default_ok=0
     warn "net.core.default_qdisc 未生效为 fq（可能缺少 sch_fq 模块），请检查内核模块"
   fi
   warn_sysctl_conf_conflicts net.core.default_qdisc net.ipv4.tcp_congestion_control
-  apply_fq_to_default_iface
-  ok "原生 BBR + fq 已启用"
+  if [ "$fq_default_ok" -eq 1 ]; then
+    apply_fq_to_default_iface && fq_iface_ok=1 || fq_iface_ok=0
+  else
+    warn "已跳过即时切换网卡队列为 fq（net.core.default_qdisc 未生效为 fq）"
+  fi
+  if [ "$fq_default_ok" -eq 1 ] && [ "$fq_iface_ok" -eq 1 ]; then
+    ok "原生 BBR + fq 已启用"
+  elif [ "$fq_default_ok" -eq 1 ]; then
+    ok "原生 BBR 已启用（default_qdisc=fq 已写入生效，但当前出口网卡未能即时切换为 fq，详见上方提示）"
+  else
+    warn "原生 BBR 已启用，但 default_qdisc 未生效为 fq（当前: $(sysctl -n net.core.default_qdisc 2>/dev/null || echo unknown)），请检查内核是否包含 sch_fq 模块"
+    return 1
+  fi
 }
 
 validate_downloaded_script() {
@@ -8729,7 +8820,9 @@ cmd_mirror() {
   if [ "$target" = "restore" ]; then
     [ -f "$APT_OWNED" ] && [ -d "$APT_BACKUP_DIR" ] || die "未检测到 Foxvps 切换前的软件源备份"
     restore_apt_from_dir "$APT_BACKUP_DIR" || die "还原软件源备份失败（备份清单缺失或异常，保留备份目录）"
-    rm -rf "$APT_BACKUP_DIR" "$APT_OWNED"
+    if ! (rm -f "$APT_OWNED" && rm -rf "$APT_BACKUP_DIR"); then
+      die "已还原原始软件源，但清理备份标记或目录（${APT_OWNED}、${APT_BACKUP_DIR}）失败"
+    fi
     APT_UPDATED=0
     (apt_update_once) || warn "已还原原始软件源，但 apt-get update 失败（可能原镜像源本身异常）"
     cleanup_snapshot_if_idle
@@ -8785,8 +8878,10 @@ cmd_mirror() {
         fi
       fi
       if [ "$restore_ok" -eq 1 ]; then
-        [ "${was_owned:-0}" -eq 0 ] && rm -rf "$APT_BACKUP_DIR" "$APT_OWNED"
-        cleanup_snapshot_if_idle
+        if [ "${was_owned:-0}" -eq 0 ]; then
+          rm -f "$APT_OWNED" && rm -rf "$APT_BACKUP_DIR" || restore_ok=0
+        fi
+        [ "$restore_ok" -eq 1 ] && cleanup_snapshot_if_idle
       fi
     fi
     if [ "$restore_ok" -eq 1 ] && [ -n "${tmp_prev:-}" ]; then
@@ -8863,7 +8958,12 @@ cmd_mirror() {
     fi
     if [ "$restore_ok" -eq 1 ]; then
       if [ "$was_owned" -eq 0 ]; then
-        rm -rf "$APT_BACKUP_DIR" "$APT_OWNED"
+        if rm -f "$APT_OWNED" && rm -rf "$APT_BACKUP_DIR"; then
+          cleanup_snapshot_if_idle
+        else
+          warn "清理原始软件源备份标记或目录失败"
+        fi
+      else
         cleanup_snapshot_if_idle
       fi
       mirror_committed=1
@@ -8899,16 +8999,17 @@ cmd_rollback() {
     confirm "确认执行回滚？" n || die "已取消"
   fi
 
-  local keep_swap_sysctl=0 touched_bbr=0 touched_mem=0 touched_init=0
+  local keep_swap_sysctl=0 touched_bbr=0 touched_mem=0 touched_init=0 rb_warns=0
   if [ "$purge_swap" -eq 0 ] && [ -f "$SWAP_OWNED" ] && [ -f "$SYSCTL_MEM" ] && grep -q 'foxvps-swap' "$SYSCTL_MEM" 2>/dev/null; then
     keep_swap_sysctl=1
   fi
   if [ -f "$SYSCTL_BBR_BACKUP" ] || [ -L "$SYSCTL_BBR_BACKUP" ]; then
-    if restore_file_atomic "$SYSCTL_BBR_BACKUP" "$SYSCTL_BBR" && rm -f "$SYSCTL_BBR_BACKUP" "$BBR_OWNED"; then
+    if restore_file_atomic "$SYSCTL_BBR_BACKUP" "$SYSCTL_BBR" && rm -f "$BBR_OWNED" && rm -f "$SYSCTL_BBR_BACKUP"; then
       touched_bbr=1
       info "已恢复原 ${SYSCTL_BBR}"
     else
       warn "恢复原 ${SYSCTL_BBR} 失败（保留原备份）"
+      rb_warns=$(( rb_warns + 1 ))
     fi
   elif [ -f "$BBR_OWNED" ]; then
     if rm -f "$SYSCTL_BBR"; then
@@ -8916,6 +9017,7 @@ cmd_rollback() {
       touched_bbr=1
     else
       warn "移除 ${SYSCTL_BBR} 失败（保留归属标记 ${BBR_OWNED}）"
+      rb_warns=$(( rb_warns + 1 ))
     fi
   elif [ -f "$SYSCTL_BBR" ] || [ -L "$SYSCTL_BBR" ]; then
     info "检测到无托管标记的 ${SYSCTL_BBR}（可能为手动配置），未自动删除"
@@ -8934,6 +9036,7 @@ cmd_rollback() {
       touched_mem=1
     else
       warn "关闭 ZRAM 时出现警告，继续回滚其余项"
+      rb_warns=$(( rb_warns + 1 ))
     fi
   else
     { [ -f "$ZRAM_CONF" ] || [ -L "$ZRAM_CONF" ]; } && info "检测到无托管标记的 ${ZRAM_CONF}（可能为手动配置），未自动删除"
@@ -8947,6 +9050,7 @@ cmd_rollback() {
       touched_mem=1
     else
       warn "关闭 Swap 时出现警告，继续回滚其余项"
+      rb_warns=$(( rb_warns + 1 ))
     fi
   elif [ -f "$SWAP_OWNED" ]; then
     info "已保留 Foxvps 创建的 /swapfile（如需一并删除请加 --purge-swap）"
@@ -8961,14 +9065,16 @@ cmd_rollback() {
       info "已恢复原 ${SYSCTL_MEM}"
     else
       warn "恢复原 ${SYSCTL_MEM} 失败（保留原备份）"
+      rb_warns=$(( rb_warns + 1 ))
     fi
   fi
 
   if [ -f "$JOURNAL_BACKUP" ] || [ -L "$JOURNAL_BACKUP" ]; then
-    if restore_file_atomic "$JOURNAL_BACKUP" "$JOURNAL_CONF" && rm -f "$JOURNAL_BACKUP" "$JOURNAL_OWNED"; then
+    if restore_file_atomic "$JOURNAL_BACKUP" "$JOURNAL_CONF" && rm -f "$JOURNAL_OWNED" && rm -f "$JOURNAL_BACKUP"; then
       systemctl restart systemd-journald 9>&- 2>/dev/null || true
     else
       warn "恢复原 ${JOURNAL_CONF} 失败（保留原备份）"
+      rb_warns=$(( rb_warns + 1 ))
     fi
   elif [ -f "$JOURNAL_OWNED" ]; then
     if rm -f "$JOURNAL_CONF"; then
@@ -8976,6 +9082,7 @@ cmd_rollback() {
       systemctl restart systemd-journald 9>&- 2>/dev/null || true
     else
       warn "移除 ${JOURNAL_CONF} 失败（保留归属标记 ${JOURNAL_OWNED}）"
+      rb_warns=$(( rb_warns + 1 ))
     fi
   elif [ -f "$JOURNAL_CONF" ] || [ -L "$JOURNAL_CONF" ]; then
     info "检测到无托管标记的 ${JOURNAL_CONF}（可能为手动配置），未自动删除"
@@ -8988,11 +9095,12 @@ cmd_rollback() {
     snap_f2b_enabled="$( (source "$SNAPSHOT"; printf '%s' "${F2B_WAS_ENABLED:-}") 2>/dev/null || true )"
   fi
   if [ -f "$F2B_BACKUP" ] || [ -L "$F2B_BACKUP" ]; then
-    if restore_file_atomic "$F2B_BACKUP" "$F2B_CONF" && rm -f "$F2B_BACKUP" "$F2B_OWNED"; then
+    if restore_file_atomic "$F2B_BACKUP" "$F2B_CONF" && rm -f "$F2B_OWNED" && rm -f "$F2B_BACKUP"; then
       f2b_restored_from_backup=1
       f2b_should_sync_svc=1
     else
       warn "恢复原 ${F2B_CONF} 失败（保留原备份）"
+      rb_warns=$(( rb_warns + 1 ))
     fi
   elif [ -f "$F2B_OWNED" ]; then
     if rm -f "$F2B_CONF"; then
@@ -9001,6 +9109,7 @@ cmd_rollback() {
       f2b_should_sync_svc=1
     else
       warn "移除 ${F2B_CONF} 失败（保留归属标记 ${F2B_OWNED}）"
+      rb_warns=$(( rb_warns + 1 ))
     fi
   elif [ -f "$F2B_CONF" ] || [ -L "$F2B_CONF" ]; then
     info "检测到无托管标记的 ${F2B_CONF}（可能为手动配置），未自动删除"
@@ -9032,6 +9141,7 @@ cmd_rollback() {
             systemctl stop fail2ban 9>&- 2>/dev/null || true
             systemctl disable fail2ban 9>&- >/dev/null 2>&1 || true
             warn "恢复 ${F2B_CONF} 状态后 fail2ban 配置校验/重启失败，已停止并禁用 fail2ban"
+            rb_warns=$(( rb_warns + 1 ))
           fi
         fi
         if [ "$snap_f2b_enabled" = "0" ] && systemctl is-enabled --quiet fail2ban 2>/dev/null; then
@@ -9042,16 +9152,22 @@ cmd_rollback() {
         systemctl stop fail2ban 9>&- 2>/dev/null || true
         systemctl disable fail2ban 9>&- >/dev/null 2>&1 || true
         warn "恢复 ${F2B_CONF} 状态后 fail2ban 配置校验/重启失败，已停止并禁用 fail2ban"
+        rb_warns=$(( rb_warns + 1 ))
       fi
     fi
   fi
 
   if [ -f "$APT_OWNED" ] && [ -d "$APT_BACKUP_DIR" ]; then
     if restore_apt_from_dir "$APT_BACKUP_DIR"; then
-      rm -rf "$APT_BACKUP_DIR" "$APT_OWNED"
-      info "已还原原始系统软件源"
+      if rm -f "$APT_OWNED" && rm -rf "$APT_BACKUP_DIR"; then
+        info "已还原原始系统软件源"
+      else
+        warn "已还原原始系统软件源，但清理备份标记或目录（${APT_OWNED}、${APT_BACKUP_DIR}）失败"
+        rb_warns=$(( rb_warns + 1 ))
+      fi
     else
       warn "还原原始系统软件源失败（保留备份目录 ${APT_BACKUP_DIR}）"
+      rb_warns=$(( rb_warns + 1 ))
     fi
   fi
 
@@ -9067,6 +9183,7 @@ cmd_rollback() {
       info "已清理 Foxvps 追加的 /etc/hosts 条目"
     else
       warn "清理 /etc/hosts 中 Foxvps 条目失败（可能是只读或受限挂载）"
+      rb_warns=$(( rb_warns + 1 ))
     fi
   fi
 
@@ -9110,6 +9227,7 @@ cmd_rollback() {
       fi
 
       if [ "$rb_stage_ok" -eq 0 ]; then
+        rb_warns=$(( rb_warns + 1 ))
         [ -n "$rb_ssh_tmp" ] && rm -rf "$rb_ssh_tmp"
       else
         _UFW_ALLOW_MUTATED=0
@@ -9182,33 +9300,35 @@ cmd_rollback() {
         trap 'trap "" INT TERM; _restore_rb_ssh_cur; [ "${ssh_restart_attempted:-0}" -eq 1 ] && { restart_ssh_daemon "${rb_sock_was_active:-0}" || true; }; [ "${_rb_ssh_tmp_keep:-0}" -eq 0 ] && rm -rf "${rb_ssh_tmp:-}"; unset -f _restore_rb_ssh_cur; exit 143' TERM
 
         if [ -f "$SSH_PORT_BACKUP" ] || [ -L "$SSH_PORT_BACKUP" ]; then
-          restore_file_atomic "$SSH_PORT_BACKUP" "$SSH_PORT_CONF" && rb_port_acted=1 || warn "恢复 ${SSH_PORT_CONF} 失败（保留备份）"
+          restore_file_atomic "$SSH_PORT_BACKUP" "$SSH_PORT_CONF" && rb_port_acted=1 || { warn "恢复 ${SSH_PORT_CONF} 失败（保留备份）"; rb_warns=$(( rb_warns + 1 )); }
         elif [ -f "${SSH_PORT_BACKUP}.absent" ]; then
-          if rm -f "$SSH_PORT_CONF"; then rb_port_acted=2; else warn "删除 ${SSH_PORT_CONF} 失败（保留空标记）"; fi
+          if rm -f "$SSH_PORT_CONF"; then rb_port_acted=2; else warn "删除 ${SSH_PORT_CONF} 失败（保留空标记）"; rb_warns=$(( rb_warns + 1 )); fi
         fi
         if [ -f "$SSH_AUTH_BACKUP" ] || [ -L "$SSH_AUTH_BACKUP" ]; then
-          restore_file_atomic "$SSH_AUTH_BACKUP" "$SSH_AUTH_CONF" && rb_auth_acted=1 || warn "恢复 ${SSH_AUTH_CONF} 失败（保留备份）"
+          restore_file_atomic "$SSH_AUTH_BACKUP" "$SSH_AUTH_CONF" && rb_auth_acted=1 || { warn "恢复 ${SSH_AUTH_CONF} 失败（保留备份）"; rb_warns=$(( rb_warns + 1 )); }
         elif [ -f "${SSH_AUTH_BACKUP}.absent" ]; then
-          if rm -f "$SSH_AUTH_CONF"; then rb_auth_acted=2; else warn "删除 ${SSH_AUTH_CONF} 失败（保留空标记）"; fi
+          if rm -f "$SSH_AUTH_CONF"; then rb_auth_acted=2; else warn "删除 ${SSH_AUTH_CONF} 失败（保留空标记）"; rb_warns=$(( rb_warns + 1 )); fi
         fi
         if [ -f "$SSH_SOCKET_BACKUP" ] || [ -L "$SSH_SOCKET_BACKUP" ]; then
           if [ -f "${SSH_SOCKET_BACKUP}.legacy" ]; then
             if restore_file_atomic "$SSH_SOCKET_BACKUP" "$SSH_SOCKET_DROPIN_LEGACY"; then
               rb_leg_wrote=1
-              if rm -f "$SSH_SOCKET_DROPIN"; then rb_sock_acted=1; else warn "删除 ${SSH_SOCKET_DROPIN} 失败（保留备份）"; fi
+              if rm -f "$SSH_SOCKET_DROPIN"; then rb_sock_acted=1; else warn "删除 ${SSH_SOCKET_DROPIN} 失败（保留备份）"; rb_warns=$(( rb_warns + 1 )); fi
             else
               warn "恢复 ${SSH_SOCKET_DROPIN_LEGACY} 失败（保留备份）"
+              rb_warns=$(( rb_warns + 1 ))
             fi
           else
             if restore_file_atomic "$SSH_SOCKET_BACKUP" "$SSH_SOCKET_DROPIN"; then
               rb_sock_wrote=1
-              if rm -f "$SSH_SOCKET_DROPIN_LEGACY"; then rb_sock_acted=1; else warn "删除 ${SSH_SOCKET_DROPIN_LEGACY} 失败（保留备份）"; fi
+              if rm -f "$SSH_SOCKET_DROPIN_LEGACY"; then rb_sock_acted=1; else warn "删除 ${SSH_SOCKET_DROPIN_LEGACY} 失败（保留备份）"; rb_warns=$(( rb_warns + 1 )); fi
             else
               warn "恢复 ${SSH_SOCKET_DROPIN} 失败（保留备份）"
+              rb_warns=$(( rb_warns + 1 ))
             fi
           fi
         elif [ -f "${SSH_SOCKET_BACKUP}.absent" ]; then
-          if rm -f "$SSH_SOCKET_DROPIN" "$SSH_SOCKET_DROPIN_LEGACY"; then rb_sock_acted=2; else warn "删除 ${SSH_SOCKET_DROPIN} 失败（保留空标记）"; fi
+          if rm -f "$SSH_SOCKET_DROPIN" "$SSH_SOCKET_DROPIN_LEGACY"; then rb_sock_acted=2; else warn "删除 ${SSH_SOCKET_DROPIN} 失败（保留空标记）"; rb_warns=$(( rb_warns + 1 )); fi
         fi
 
         systemctl daemon-reload 9>&- 2>/dev/null || true
@@ -9242,9 +9362,11 @@ cmd_rollback() {
         fi
         mkdir -p /run/sshd 2>/dev/null || true
         if [ "$rb_ufw_ok" -ne 1 ]; then
+          rb_warns=$(( rb_warns + 1 ))
           trap "" INT TERM
           _restore_rb_ssh_cur
         elif ! sshd -t 2>/dev/null; then
+          rb_warns=$(( rb_warns + 1 ))
           trap "" INT TERM
           _restore_rb_ssh_cur
           warn "还原 SSH 后语法校验失败，已恢复原现场并保留 SSH 备份，请检查 sshd -t 与端口配置"
@@ -9314,6 +9436,7 @@ cmd_rollback() {
                     info "已同步 Fail2ban [sshd] 端口为 $(printf '%s' "$final_ports" | tr ' ' ',')"
                   else
                     warn "同步 Fail2ban [sshd] 端口为 $(printf '%s' "$final_ports" | tr ' ' ',') 失败"
+                    rb_warns=$(( rb_warns + 1 ))
                   fi
                 elif [ "$f2b_removed_managed" -eq 1 ]; then
                   info "已移除 Foxvps 托管的 ${F2B_CONF}；如 SSH 端口已变化请按需手动核对既有 Fail2ban [sshd] port (${final_ports// /,})"
@@ -9324,12 +9447,14 @@ cmd_rollback() {
                 fi
               fi
             else
+              rb_warns=$(( rb_warns + 1 ))
               trap "" INT TERM
               _restore_rb_ssh_cur
               restart_ssh_daemon "$rb_sock_was_active" || warn "恢复原现场后重启 SSH 失败，请立即在控制台检查 ssh/ssh.socket 状态"
               warn "还原 SSH 后未检测到端口监听（预期: ${final_ports}），已恢复原现场并尝试重启原 SSH 服务（保留 SSH 备份）"
             fi
           else
+            rb_warns=$(( rb_warns + 1 ))
             trap "" INT TERM
             _restore_rb_ssh_cur
             restart_ssh_daemon "$rb_sock_was_active" || warn "恢复原现场后重启 SSH 失败，请立即在控制台检查 ssh/ssh.socket 状态"
@@ -9358,6 +9483,7 @@ cmd_rollback() {
         info "已关闭由 Foxvps 开启的 UFW 防火墙"
       else
         warn "关闭 UFW 防火墙失败（保留标记 ${UFW_OWNED}），正在兜底放行当前 SSH 端口"
+        rb_warns=$(( rb_warns + 1 ))
         local fb_ports fb_p fb_scope
         fb_ports="$(detect_ssh_ports)"
         for fb_p in $fb_ports; do
@@ -9389,6 +9515,7 @@ cmd_rollback() {
         else
           init_tz_done=0
           warn "恢复时区为 ${TIMEZONE} 失败（保留标记 ${INIT_OWNED} 与快照以便重试）"
+          rb_warns=$(( rb_warns + 1 ))
         fi
       fi
     fi
@@ -9463,12 +9590,17 @@ cmd_rollback() {
     fi
   elif [ -f "$UFW_OWNED" ] || [ -f "$INIT_OWNED" ]; then
     warn "未找到基线快照 ${SNAPSHOT}，无法自动恢复 UFW/时区/原 sysctl 参数"
+    rb_warns=$(( rb_warns + 1 ))
     rm -f "$INIT_OWNED"
   fi
 
   reapply_managed_sysctls
 
   cleanup_snapshot_if_idle
+  if [ "$rb_warns" -gt 0 ]; then
+    warn "回滚已执行，但有 ${rb_warns} 项失败或告警，相关备份/标记已保留，请根据上方提示排查后重试"
+    return 1
+  fi
   ok "回滚完成"
 }
 
@@ -9526,7 +9658,7 @@ cmd_uninstall() {
     require_confirm "确认卸载 ${INSTALL_BIN}？" n "$yes"
     confirm "卸载前是否先执行回滚（还原配置与时区、关闭由 Foxvps 开启的 UFW；默认保留 SSH 和 Swap）？" n && (cmd_rollback --yes) || true
   fi
-  rm -f "$INSTALL_BIN"
+  rm -f "$INSTALL_BIN" || die "移除 ${INSTALL_BIN} 失败（可能位于只读文件系统或被锁定）"
   ok "已移除 ${INSTALL_BIN}（快照目录 ${STATE_DIR} 已保留，如需清理可手动删除）"
 }
 
