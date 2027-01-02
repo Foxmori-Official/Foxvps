@@ -13,25 +13,6 @@
 
 适用系统：`Debian 12 / 13`、`Ubuntu 24.04 / 26.04 LTS`。默认以 `root` 运行（普通用户先执行 `sudo -i`）。
 
-## 快速开始
-
-直接启动交互菜单（下载到本地以 `root` 运行时，会自动安装全局命令 `foxvps`）：
-
-```bash
-bash <(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh)
-```
-
-想先看代码再运行，可以先下载到本地审阅：
-
-```bash
-curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh -o ~/foxvps.sh
-less ~/foxvps.sh
-bash ~/foxvps.sh
-```
-
-> [!TIP]
-> 改动防火墙或 SSH 端口时，不要关闭当前终端窗口，另开一个新窗口确认能连上再退出旧连接。脚本首次改动前会自动保存基线快照，随时可运行 `foxvps rollback` 还原。
-
 ## 界面预览
 
 启动后顶部显示像素狐标志与本机摘要卡片，下方保留 6 项主菜单（自动随 GitHub 深色 / 浅色主题切换预览；终端内支持 `NO_COLOR=1` 与 `FOXVPS_ASCII=1` 降级）：
@@ -55,6 +36,25 @@ bash ~/foxvps.sh
     </picture>
   </a>
 </p>
+
+## 快速开始
+
+直接启动交互菜单（下载到本地以 `root` 运行时，会自动安装全局命令 `foxvps`）：
+
+```bash
+bash <(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh)
+```
+
+想先看代码再运行，可以先下载到本地审阅：
+
+```bash
+curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh -o ~/foxvps.sh
+less ~/foxvps.sh
+bash ~/foxvps.sh
+```
+
+> [!TIP]
+> 改动防火墙或 SSH 端口时，不要关闭当前终端窗口，另开一个新窗口确认能连上再退出旧连接。脚本首次改动前会自动保存基线快照，随时可运行 `foxvps rollback` 还原。
 
 ## 一键初始化做什么
 
