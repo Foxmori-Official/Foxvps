@@ -46,10 +46,6 @@
   </table>
 </div>
 
-## 界面预览
-
-启动后顶部显示像素狐标志与本机摘要卡片，下方保留 6 项主菜单（自动随 GitHub 深色 / 浅色主题切换预览；终端内支持 `NO_COLOR=1` 与 `FOXVPS_ASCII=1` 降级）：
-
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/preview-dark.png">
