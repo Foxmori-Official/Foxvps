@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.26 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.27 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.26"
+VERSION="2.5.27"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -2541,7 +2541,11 @@ sys.exit(0 if hit else 1)
 
 _ufw_app_covers_port() {
   local app_name="$1" port="$2" fail_mode="${3:-assume_yes}" fail_rc=0 info_out=""
-  [ "$fail_mode" = "assume_no" ] && fail_rc=1
+  case "$fail_mode" in
+    assume_no) fail_rc=1 ;;
+    tristate)  fail_rc=2 ;;
+    *)         fail_rc=0 ;;
+  esac
   [ -n "$app_name" ] || return "$fail_rc"
   command -v ufw >/dev/null 2>&1 || return "$fail_rc"
   info_out="$(LC_ALL=C ufw app info "$app_name" 2>/dev/null)" || return "$fail_rc"
@@ -2567,12 +2571,12 @@ _ufw_app_covers_port() {
             split(tok, rng, ":")
             if ((rng[1] + 0) <= (tp + 0) && (tp + 0) <= (rng[2] + 0)) hit = 1
           } else {
-            if (fail_rc == 0) hit = 1
+            unk = 1
           }
         }
       }
     }
-    BEGIN { in_ports = 0; port_cnt = 0; hit = 0 }
+    BEGIN { in_ports = 0; port_cnt = 0; hit = 0; unk = 0 }
     {
       raw = $0
       l = tolower(trim(raw))
@@ -2591,7 +2595,11 @@ _ufw_app_covers_port() {
         in_ports = 0
       }
     }
-    END { if (port_cnt == 0) exit fail_rc; exit !hit }
+    END {
+      if (hit) exit 0
+      if (port_cnt == 0 || unk) exit fail_rc
+      exit 1
+    }
   ' <<< "$info_out"
 }
 
@@ -2606,6 +2614,14 @@ _ufw_find_on_apps() {
     fi
   done < <(printf '%s\n' "$raw" | LC_ALL=C awk '
     function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+    function emit_cands(col,    rest) {
+      if (col !~ /[[:space:]]+on[[:space:]]+[^[:space:]]+$/) return
+      if (!seen[col]++) print col
+      if (match(col, /[[:space:]]+/)) {
+        rest = trim(substr(col, RSTART + RLENGTH))
+        if (rest ~ /[[:space:]]+on[[:space:]]+[^[:space:]]+$/ && !seen[rest]++) print rest
+      }
+    }
     {
       s = $0
       sub(/^\[[[:space:]]*[0-9]+\]/, "", s)
@@ -2615,12 +2631,12 @@ _ufw_find_on_apps() {
       tp = substr(s, 1, RSTART - 1)
       gsub(/\(v6\)/, "", tp)
       tp = trim(tp)
-      if (tp !~ /[[:space:]]+on[[:space:]]+[^[:space:]]+$/) next
-      if (!seen[tp]++) print tp
-      if (match(tp, /[[:space:]]+/)) {
-        rest = trim(substr(tp, RSTART + RLENGTH))
-        if (rest ~ /[[:space:]]+on[[:space:]]+[^[:space:]]+$/ && !seen[rest]++) print rest
-      }
+      emit_cands(tp)
+      fp = substr(s, RSTART + RLENGTH)
+      gsub(/\(v6\)/, "", fp)
+      gsub(/\((log|log-all)\)/, "", fp)
+      fp = trim(fp)
+      emit_cands(fp)
     }
   ')
   printf '%s' "$found"
@@ -2747,14 +2763,15 @@ ufw_has_scoped_allow() {
         if (is_ip_cidr(tl)) return 0
         return port_matches_spec(tl, tp)
       }
-      function is_known_on_app(tp,    sp, first, rest) {
+      function is_known_on_app(tp,    sp, first, first_l, rest) {
         if (tp != "" && (tp in known_on_app) && known_on_app[tp] == 1) return 1
         sp = match(tp, /[[:space:]]+/)
         if (sp > 0) {
           first = substr(tp, 1, RSTART - 1)
           sub(/\/[Tt][Cc][Pp]$/, "", first)
+          first_l = tolower(first)
           rest = trim(substr(tp, RSTART + RLENGTH))
-          if (is_ip_cidr(first) && rest != "" && (rest in known_on_app) && known_on_app[rest] == 1) return 1
+          if ((is_ip_cidr(first) || first_l == "anywhere" || first_l == "any" || first == "0.0.0.0/0" || first == "::/0") && rest != "" && (rest in known_on_app) && known_on_app[rest] == 1) return 1
         }
         return 0
       }
@@ -2782,7 +2799,7 @@ ufw_has_scoped_allow() {
           riface = _if_s
           to_part = trim(substr(to_part, 1, RSTART - 1))
         }
-        if (match(from_part, /[[:space:]]+on[[:space:]]+[^[:space:]]+$/)) {
+        if (!is_known_on_app(from_part) && match(from_part, /[[:space:]]+on[[:space:]]+[^[:space:]]+$/)) {
           from_has_iface = 1
           _if_s = substr(from_part, RSTART, RLENGTH)
           sub(/^[[:space:]]+on[[:space:]]+/, "", _if_s)
@@ -2984,14 +3001,27 @@ ufw_has_scoped_allow() {
     ')"
   fi
   [ -n "$events" ] || return 1
-  local seen_explicit_scoped=0 seen_blanket_covering_cip=0 cip_covered=0 cip_denied=0 _m_ok=0
+  local seen_explicit_scoped=0 seen_unknown_scoped=0 seen_blanket_covering_cip=0 cip_covered=0 cip_denied=0 _m_ok=0 _app_rc=0
   while IFS='|' read -r ev_kind ev_src ev_iface ev_dst ev_has_sp ev_app; do
     case "$ev_kind" in
       UNRESTRICTED_ALLOW_APP)
         _ufw_app_covers_port "$ev_app" "$port" assume_no || continue
         ev_kind="UNRESTRICTED_ALLOW"
         ;;
-      BROAD_DENY_APP|NARROW_DENY_APP|SCOPED_ALLOW_APP)
+      SCOPED_ALLOW_APP)
+        _app_rc=0
+        _ufw_app_covers_port "$ev_app" "$port" tristate || _app_rc=$?
+        if [ "$_app_rc" -eq 0 ]; then
+          ev_kind="SCOPED_ALLOW"
+        elif [ "$_app_rc" -eq 2 ]; then
+          seen_explicit_scoped=1
+          seen_unknown_scoped=1
+          continue
+        else
+          continue
+        fi
+        ;;
+      BROAD_DENY_APP|NARROW_DENY_APP)
         _ufw_app_covers_port "$ev_app" "$port" || continue
         ev_kind="${ev_kind%_APP}"
         ;;
@@ -3057,7 +3087,7 @@ ufw_has_scoped_allow() {
     esac
   done <<< "$events"
   if [ "$seen_explicit_scoped" -eq 1 ]; then
-    if [ "$cip_same_fam" -eq 1 ] && [ "$cip_covered" -eq 0 ]; then
+    if { [ "$cip_same_fam" -eq 1 ] || [ "$seen_unknown_scoped" -eq 1 ]; } && [ "$cip_covered" -eq 0 ]; then
       return 2
     fi
     return 0
@@ -3183,14 +3213,15 @@ _ufw_first_blocking_num() {
       if (s ~ /:/ && s != "::/0" && (s !~ /\// || s ~ /\/128$/)) return 1
       return 0
     }
-    function is_known_on_app(tp,    sp, first, rest) {
+    function is_known_on_app(tp,    sp, first, first_l, rest) {
       if (tp != "" && (tp in known_on_app) && known_on_app[tp] == 1) return 1
       sp = match(tp, /[[:space:]]+/)
       if (sp > 0) {
         first = substr(tp, 1, RSTART - 1)
         sub(/\/[Tt][Cc][Pp]$/, "", first)
+        first_l = tolower(first)
         rest = trim(substr(tp, RSTART + RLENGTH))
-        if (is_ip_cidr(first) && rest != "" && (rest in known_on_app) && known_on_app[rest] == 1) return 1
+        if ((is_ip_cidr(first) || first_l == "anywhere" || first_l == "any" || first == "0.0.0.0/0" || first == "::/0") && rest != "" && (rest in known_on_app) && known_on_app[rest] == 1) return 1
       }
       return 0
     }
@@ -3230,7 +3261,7 @@ _ufw_first_blocking_num() {
         riface = _if_s
         to_part = trim(substr(to_part, 1, RSTART - 1))
       }
-      if (match(from_part, /[[:space:]]+on[[:space:]]+[^[:space:]]+$/)) {
+      if (!is_known_on_app(from_part) && match(from_part, /[[:space:]]+on[[:space:]]+[^[:space:]]+$/)) {
         from_has_iface = 1
         _if_s = substr(from_part, RSTART, RLENGTH)
         sub(/^[[:space:]]+on[[:space:]]+/, "", _if_s)
@@ -3616,7 +3647,11 @@ ufw_has_blocking_rule() {
   while IFS='|' read -r rfam ract rsrc rapp; do
     [ -n "$rfam" ] || continue
     case "$ract" in
-      ALLOW_APP|F2B_APP|DENY_APP)
+      ALLOW_APP)
+        _ufw_app_covers_port "$rapp" "$port" assume_no || continue
+        ract="ALLOW"
+        ;;
+      F2B_APP|DENY_APP)
         _ufw_app_covers_port "$rapp" "$port" || continue
         ract="${ract%_APP}"
         ;;
@@ -4755,14 +4790,15 @@ ufw_has_anywhere_allow() {
         if (is_ipv6(s)) return 1
         return 0
       }
-      function is_known_on_app(tp,    sp, first, rest) {
+      function is_known_on_app(tp,    sp, first, first_l, rest) {
         if (tp != "" && (tp in known_on_app) && known_on_app[tp] == 1) return 1
         sp = match(tp, /[[:space:]]+/)
         if (sp > 0) {
           first = substr(tp, 1, RSTART - 1)
           sub(/\/[Tt][Cc][Pp]$/, "", first)
+          first_l = tolower(first)
           rest = trim(substr(tp, RSTART + RLENGTH))
-          if (is_ip_cidr(first) && rest != "" && (rest in known_on_app) && known_on_app[rest] == 1) return 1
+          if ((is_ip_cidr(first) || first_l == "anywhere" || first_l == "any" || first == "0.0.0.0/0" || first == "::/0") && rest != "" && (rest in known_on_app) && known_on_app[rest] == 1) return 1
         }
         return 0
       }
@@ -4804,7 +4840,7 @@ ufw_has_anywhere_allow() {
         if (act_str ~ /(OUT|FWD)$/) next
         gsub(/\(v6\)/, "", to_part); to_part = trim(to_part); to_l = tolower(to_part)
         gsub(/\(v6\)/, "", from_part); gsub(/\((log|log-all)\)/, "", from_part); from_part = trim(from_part); from_l = tolower(from_part)
-        if (from_part ~ /[[:space:]]+on[[:space:]]+[^[:space:]]+$/) next
+        if (from_part ~ /[[:space:]]+on[[:space:]]+[^[:space:]]+$/ && !is_known_on_app(from_part)) next
         if (to_part ~ /[[:space:]]+on[[:space:]]+[^[:space:]]+$/ && !is_known_on_app(to_part)) next
         if (from_l ~ /\/(udp|icmp|icmpv6|esp|ah|gre|igmp)$/) next
         if (from_l == "anywhere/tcp") from_l = "anywhere"
@@ -5071,7 +5107,7 @@ cmd_ssh_port() {
       for sd in /etc/systemd/system/ssh.socket.d /run/systemd/system/ssh.socket.d /usr/lib/systemd/system/ssh.socket.d; do
         [ -d "$sd" ] || continue
         for df in "$sd"/*.conf; do
-          [ -f "$df" ] || continue
+          [ -e "$df" ] || [ -L "$df" ] || continue
           if [ "$df" != "$SSH_SOCKET_DROPIN" ] && [ "$df" != "$SSH_SOCKET_DROPIN_LEGACY" ]; then
             need_sock_dropin=1
           fi
