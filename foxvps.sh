@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.23 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.24 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.23"
+VERSION="2.5.24"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -2612,12 +2612,63 @@ ufw_has_scoped_allow() {
         for (k = 1; k <= n; k++) if (arr[k] !~ /^[0-9]+(:[0-9]+)?$/) return 0
         return 1
       }
-      function is_ip_cidr(s) {
+      function is_ipv4(a,    n, oct, k) {
+        n = split(a, oct, ".")
+        if (n != 4) return 0
+        for (k = 1; k <= 4; k++) {
+          if (oct[k] !~ /^[0-9]+$/ || length(oct[k]) > 3) return 0
+          if ((oct[k] + 0) > 255) return 0
+        }
+        return 1
+      }
+      function is_ipv6(a,    dc, parts, lgroups, rgroups, nl, nr, k, has_v4, g) {
+        if (a == "" || index(a, ":::") > 0) return 0
+        if (a ~ /^:[^:]/ || a ~ /[^:]:$/) return 0
+        dc = index(a, "::")
+        if (dc > 0) {
+          if (index(substr(a, dc + 2), "::") > 0) return 0
+          parts[1] = substr(a, 1, dc - 1)
+          parts[2] = substr(a, dc + 2)
+          nl = (parts[1] == "") ? 0 : split(parts[1], lgroups, ":")
+          nr = (parts[2] == "") ? 0 : split(parts[2], rgroups, ":")
+        } else {
+          nl = split(a, lgroups, ":")
+          nr = 0
+        }
+        has_v4 = 0
+        if (nr > 0 && index(rgroups[nr], ".") > 0) {
+          if (!is_ipv4(rgroups[nr])) return 0
+          has_v4 = 1; nr--
+        } else if (dc == 0 && nl > 0 && index(lgroups[nl], ".") > 0) {
+          if (!is_ipv4(lgroups[nl])) return 0
+          has_v4 = 1; nl--
+        }
+        for (k = 1; k <= nl; k++) {
+          g = lgroups[k]
+          if (g !~ /^[0-9a-f]+$/ || length(g) > 4) return 0
+        }
+        for (k = 1; k <= nr; k++) {
+          g = rgroups[k]
+          if (g !~ /^[0-9a-f]+$/ || length(g) > 4) return 0
+        }
+        if (dc > 0) return ((nl + nr + (has_v4 ? 2 : 0)) < 8)
+        return ((nl + (has_v4 ? 2 : 0)) == 8)
+      }
+      function is_ip_cidr(s,    sl, addr, pfx) {
         s = tolower(trim(s))
         sub(/\/tcp$/, "", s)
         if (s == "0.0.0.0/0" || s == "::/0" || s == "anywhere" || s == "any") return 0
-        if (s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) return 1
-        if (s ~ /:.*:/ && s ~ /^[0-9a-f:.]+(\/[0-9]+)?$/ && !is_port_spec(s)) return 1
+        sl = index(s, "/")
+        if (sl > 0) {
+          addr = substr(s, 1, sl - 1)
+          pfx = substr(s, sl + 1)
+          if (pfx !~ /^[0-9]+$/ || length(pfx) > 3) return 0
+          if (is_ipv4(addr)) return ((pfx + 0) <= 32)
+          if (is_ipv6(addr)) return ((pfx + 0) <= 128)
+          return 0
+        }
+        if (is_ipv4(s)) return 1
+        if (is_ipv6(s)) return 1
         return 0
       }
       function port_matches_spec(to_s, tp,    tl, n, dt, spec, k, parts, rng) {
@@ -2970,12 +3021,63 @@ _ufw_first_blocking_num() {
       }
       return 1
     }
-    function is_ip_cidr(s) {
+    function is_ipv4(a,    n, oct, k) {
+      n = split(a, oct, ".")
+      if (n != 4) return 0
+      for (k = 1; k <= 4; k++) {
+        if (oct[k] !~ /^[0-9]+$/ || length(oct[k]) > 3) return 0
+        if ((oct[k] + 0) > 255) return 0
+      }
+      return 1
+    }
+    function is_ipv6(a,    dc, parts, lgroups, rgroups, nl, nr, k, has_v4, g) {
+      if (a == "" || index(a, ":::") > 0) return 0
+      if (a ~ /^:[^:]/ || a ~ /[^:]:$/) return 0
+      dc = index(a, "::")
+      if (dc > 0) {
+        if (index(substr(a, dc + 2), "::") > 0) return 0
+        parts[1] = substr(a, 1, dc - 1)
+        parts[2] = substr(a, dc + 2)
+        nl = (parts[1] == "") ? 0 : split(parts[1], lgroups, ":")
+        nr = (parts[2] == "") ? 0 : split(parts[2], rgroups, ":")
+      } else {
+        nl = split(a, lgroups, ":")
+        nr = 0
+      }
+      has_v4 = 0
+      if (nr > 0 && index(rgroups[nr], ".") > 0) {
+        if (!is_ipv4(rgroups[nr])) return 0
+        has_v4 = 1; nr--
+      } else if (dc == 0 && nl > 0 && index(lgroups[nl], ".") > 0) {
+        if (!is_ipv4(lgroups[nl])) return 0
+        has_v4 = 1; nl--
+      }
+      for (k = 1; k <= nl; k++) {
+        g = lgroups[k]
+        if (g !~ /^[0-9a-f]+$/ || length(g) > 4) return 0
+      }
+      for (k = 1; k <= nr; k++) {
+        g = rgroups[k]
+        if (g !~ /^[0-9a-f]+$/ || length(g) > 4) return 0
+      }
+      if (dc > 0) return ((nl + nr + (has_v4 ? 2 : 0)) < 8)
+      return ((nl + (has_v4 ? 2 : 0)) == 8)
+    }
+    function is_ip_cidr(s,    sl, addr, pfx) {
       s = tolower(trim(s))
       sub(/\/tcp$/, "", s)
       if (s == "0.0.0.0/0" || s == "::/0" || s == "anywhere" || s == "any") return 0
-      if (s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) return 1
-      if (s ~ /:.*:/ && s ~ /^[0-9a-f:.]+(\/[0-9]+)?$/ && !is_port_spec(s)) return 1
+      sl = index(s, "/")
+      if (sl > 0) {
+        addr = substr(s, 1, sl - 1)
+        pfx = substr(s, sl + 1)
+        if (pfx !~ /^[0-9]+$/ || length(pfx) > 3) return 0
+        if (is_ipv4(addr)) return ((pfx + 0) <= 32)
+        if (is_ipv6(addr)) return ((pfx + 0) <= 128)
+        return 0
+      }
+      if (is_ipv4(s)) return 1
+      if (is_ipv6(s)) return 1
       return 0
     }
     function port_matches_spec(to_s, tp,    tl, n, dt, spec, k, parts, rng) {
@@ -4583,7 +4685,9 @@ cmd_ssh_port() {
   if command -v ss >/dev/null 2>&1 && LC_ALL=C ss -tlnp 2>/dev/null | awk -v ps=" ${old_ports} " -v tpids="$trusted_pids_nv4" -v sock_act="$sock_was_active" -v sv4p="$sock_v4_ports" '
     {
       addr = $4
-      if (addr ~ /^127\./ || addr ~ /^\[/) next
+      if (tolower(addr) ~ /^(127\.|\[?::1\]?:|\[?::ffff:127\.)/) next
+      is_v6_wild = (addr ~ /^\[::\]:/) ? 1 : 0
+      if (addr ~ /^\[/ && !is_v6_wild) next
       n = split(addr, a, ":"); p = a[n] + 0
       if (index(ps, " " p " ") == 0) next
       rest = $0
@@ -4594,7 +4698,8 @@ cmd_ssh_port() {
         q2 = index(substr(tok, 2), "\"")
         comm = substr(tok, 2, q2 - 1)
         pid = substr(tok, q2 + 7)
-        if ((sock_act == 1 && pid == "1" && (comm == "systemd" || comm == "init") && index(sv4p, " " p " ") > 0) || (comm == "sshd" && index(tpids, " " pid " ") > 0)) ok = 1
+        if (sock_act == 1 && pid == "1" && (comm == "systemd" || comm == "init") && index(sv4p, " " p " ") > 0) ok = 1
+        if (!is_v6_wild && comm == "sshd" && index(tpids, " " pid " ") > 0) ok = 1
       }
       if (ok) found = 1
     }
@@ -6525,6 +6630,30 @@ mirror_label() {
   esac
 }
 
+_detect_target_deb822() {
+  local os_id="$1" default_f="" f=""
+  if [ "$os_id" = "debian" ]; then
+    default_f="/etc/apt/sources.list.d/debian.sources"
+  elif [ "$os_id" = "ubuntu" ]; then
+    default_f="/etc/apt/sources.list.d/ubuntu.sources"
+  fi
+  if [ -n "$default_f" ] && [ -f "$default_f" ] && [ -n "$(extract_deb822_uris "$default_f")" ]; then
+    printf '%s\n' "$default_f"
+    return 0
+  fi
+  while IFS= read -r f; do
+    case "$f" in
+      *.sources)
+        if [ -f "$f" ] && [ -n "$(extract_deb822_uris "$f")" ]; then
+          printf '%s\n' "$f"
+          return 0
+        fi
+        ;;
+    esac
+  done < <(list_distro_apt_files)
+  return 1
+}
+
 write_apt_sources() {
   local os_id="$1" codename="$2" arch="$3" mirror_key="$4" scheme="$5" check_dir="${6:-}"
   local main_uri="" sec_uri="" comps="" signed_by="" target_deb822=""
@@ -6547,9 +6676,6 @@ write_apt_sources() {
       signed_by="/usr/share/keyrings/debian-archive-keyring.pgp"
     elif [ -f /usr/share/keyrings/debian-archive-keyring.gpg ]; then
       signed_by="/usr/share/keyrings/debian-archive-keyring.gpg"
-    fi
-    if [ -f /etc/apt/sources.list.d/debian.sources ] && [ -n "$(extract_deb822_uris /etc/apt/sources.list.d/debian.sources)" ]; then
-      target_deb822="/etc/apt/sources.list.d/debian.sources"
     fi
   elif [ "$os_id" = "ubuntu" ]; then
     case "$arch" in
@@ -6578,17 +6704,16 @@ write_apt_sources() {
     fi
     comps="main restricted universe multiverse"
     [ -f /usr/share/keyrings/ubuntu-archive-keyring.gpg ] && signed_by="/usr/share/keyrings/ubuntu-archive-keyring.gpg"
-    if [ -f /etc/apt/sources.list.d/ubuntu.sources ] && [ -n "$(extract_deb822_uris /etc/apt/sources.list.d/ubuntu.sources)" ]; then
-      target_deb822="/etc/apt/sources.list.d/ubuntu.sources"
-    fi
   else
     die "仅支持 Debian / Ubuntu 切换软件源（当前: ${os_id}）"
   fi
+  target_deb822="$(_detect_target_deb822 "$os_id" || true)"
 
   # 禁用额外重复的系统源文件（如 cloud-init 生成的 debian.list），不影响第三方源；使用 mktemp+mv 避免跟随符号链接
   local wr_tmp extra_has_deb_src=0 ex_line
   while IFS= read -r extra_f; do
     [ -n "$extra_f" ] && [ -f "$extra_f" ] || continue
+    [ -n "$target_deb822" ] && [ "$extra_f" = "$target_deb822" ] && continue
     case "$extra_f" in
       /etc/apt/sources.list|/etc/apt/sources.list.d/debian.sources|/etc/apt/sources.list.d/ubuntu.sources) continue ;;
       *)
@@ -6754,10 +6879,10 @@ cmd_mirror() {
   os_id="$(. /etc/os-release 2>/dev/null && printf '%s' "${ID:-}" || true)"
   codename="$(. /etc/os-release 2>/dev/null && printf '%s' "${VERSION_CODENAME:-}" || true)"
   arch="$(dpkg --print-architecture 2>/dev/null || uname -m)"
-  if [ "$os_id" = "debian" ] && [ -f /etc/apt/sources.list.d/debian.sources ] && [ -n "$(extract_deb822_uris /etc/apt/sources.list.d/debian.sources)" ]; then
-    fmt="DEB822 (/etc/apt/sources.list.d/debian.sources)"
-  elif [ "$os_id" = "ubuntu" ] && [ -f /etc/apt/sources.list.d/ubuntu.sources ] && [ -n "$(extract_deb822_uris /etc/apt/sources.list.d/ubuntu.sources)" ]; then
-    fmt="DEB822 (/etc/apt/sources.list.d/ubuntu.sources)"
+  local detected_deb822=""
+  detected_deb822="$(_detect_target_deb822 "$os_id" || true)"
+  if [ -n "$detected_deb822" ]; then
+    fmt="DEB822 (${detected_deb822})"
   fi
 
   if [ -z "$target" ]; then
