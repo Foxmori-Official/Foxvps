@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.36 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.37 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.36"
+VERSION="2.5.37"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -942,6 +942,41 @@ detect_ssh_ports() {
   [ -n "$ports" ] && echo "$ports" || echo "22"
 }
 
+_sshd_split_include_pats() {
+  local s="$1" len i=0 ch in_q=0 cur="" has_tok=0
+  _SSHD_INC_PATS=()
+  len="${#s}"
+  while [ "$i" -lt "$len" ]; do
+    ch="${s:$i:1}"
+    if [ "$in_q" -eq 1 ]; then
+      if [ "$ch" = '"' ]; then
+        in_q=0
+      else
+        cur+="$ch"
+      fi
+    else
+      if [ "$ch" = '#' ] && [ "$has_tok" -eq 0 ]; then
+        break
+      elif [ "$ch" = '"' ]; then
+        in_q=1
+        has_tok=1
+      elif [ "$ch" = ' ' ] || [ "$ch" = $'\t' ]; then
+        if [ "$has_tok" -eq 1 ]; then
+          [ -n "$cur" ] && _SSHD_INC_PATS+=("$cur")
+          cur=""; has_tok=0
+        fi
+      else
+        cur+="$ch"
+        has_tok=1
+      fi
+    fi
+    i=$(( i + 1 ))
+  done
+  if [ "$has_tok" -eq 1 ] && [ -n "$cur" ]; then
+    _SSHD_INC_PATS+=("$cur")
+  fi
+}
+
 _sshd_flatten_config() {
   local file="$1" depth="${2:-0}" ssh_base="${3:-/etc/ssh}"
   [ "$depth" -le 5 ] && [ -f "$file" ] && [ -r "$file" ] || return 0
@@ -951,13 +986,9 @@ _sshd_flatten_config() {
     line="${line%$'\r'}"
     if [[ "$line" =~ ^[[:space:]]*[Ii][Nn][Cc][Ll][Uu][Dd][Ee]([[:space:]]*=[[:space:]]*|[[:space:]]+)(.+)$ ]]; then
       rest="${BASH_REMATCH[2]}"
-      read -r -a pats <<< "$rest"
+      _sshd_split_include_pats "$rest"
+      pats=("${_SSHD_INC_PATS[@]}")
       for pat in "${pats[@]}"; do
-        [[ "$pat" == \#* ]] && break
-        pat="${pat#\"}"
-        pat="${pat%\"}"
-        pat="${pat#\'}"
-        pat="${pat%\'}"
         [ -n "$pat" ] || continue
         [[ "$pat" == /* ]] || pat="${ssh_base}/${pat}"
         while IFS= read -r m; do
@@ -968,6 +999,43 @@ _sshd_flatten_config() {
       printf '%s\n' "$line"
     fi
   done < "$file"
+}
+
+_sshd_list_config_files_walk() {
+  local file="$1" depth="${2:-0}" ssh_base="${3:-/etc/ssh}"
+  [ "$depth" -le 5 ] && [ -f "$file" ] && [ -r "$file" ] || return 0
+  printf '%s\n' "$file"
+  local line rest pat m
+  local -a pats=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    if [[ "$line" =~ ^[[:space:]]*[Ii][Nn][Cc][Ll][Uu][Dd][Ee]([[:space:]]*=[[:space:]]*|[[:space:]]+)(.+)$ ]]; then
+      rest="${BASH_REMATCH[2]}"
+      _sshd_split_include_pats "$rest"
+      pats=("${_SSHD_INC_PATS[@]}")
+      for pat in "${pats[@]}"; do
+        [ -n "$pat" ] || continue
+        [[ "$pat" == /* ]] || pat="${ssh_base}/${pat}"
+        while IFS= read -r m; do
+          [ -f "$m" ] && _sshd_list_config_files_walk "$m" "$(( depth + 1 ))" "$ssh_base"
+        done < <(compgen -G "$pat" 2>/dev/null | LC_ALL=C sort || true)
+      done
+    fi
+  done < "$file"
+}
+
+_sshd_list_config_files() {
+  local main_cfg="${1:-/etc/ssh/sshd_config}" dropin_dir="${2:-/etc/ssh/sshd_config.d}" ssh_base="${3:-/etc/ssh}"
+  local mf
+  {
+    if [ -f "$main_cfg" ]; then
+      _sshd_list_config_files_walk "$main_cfg" 0 "$ssh_base"
+    elif [ -d "$dropin_dir" ]; then
+      for mf in "$dropin_dir"/*.conf; do
+        [ -f "$mf" ] && _sshd_list_config_files_walk "$mf" 0 "$ssh_base"
+      done
+    fi
+  } | LC_ALL=C awk '!seen[$0]++'
 }
 
 _sshd_has_match_password_yes() {
@@ -986,7 +1054,7 @@ _sshd_has_match_password_yes() {
     {
       line = tolower($0)
       if (line ~ /^[[:space:]]*#/) next
-      if (line ~ /^[[:space:]]*match[[:space:]]+/) { in_match = 1; next }
+      if (line ~ /^[[:space:]]*match([[:space:]]*=[[:space:]]*|[[:space:]]+|$)/) { in_match = 1; next }
       if (in_match && line ~ /^[[:space:]]*(passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication)([[:space:]]*=[[:space:]]*|[[:space:]]+)"?yes"?([[:space:]]|#|$)/) hit = 1
     }
     END { exit !hit }
@@ -1011,7 +1079,7 @@ _sshd_global_password_enabled() {
       sub(/^[[:space:]]+/, "", line)
       if (line == "" || line ~ /^#/) next
       ll = tolower(line)
-      if (ll ~ /^match([[:space:]]|$)/) exit
+      if (ll ~ /^match([[:space:]]*=[[:space:]]*|[[:space:]]+|$)/) exit
       if (match(ll, /^(passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication)([[:space:]]*=[[:space:]]*|[[:space:]]+)/)) {
         kw = substr(ll, 1, RLENGTH)
         sub(/[[:space:]=]+$/, "", kw)
@@ -2490,10 +2558,35 @@ cmd_auto() {
 _set_timezone_fallback() (
   local tz="$1" lt_path="${2:-/etc/localtime}" tz_path="${3:-/etc/timezone}"
   local zi="/usr/share/zoneinfo/${tz}"
-  local orig_kind="none" orig_link="" lt_bak="" tmp_restore=""
-  trap 'rm -f "${lt_bak:-}" "${tmp_restore:-}"' EXIT
-  trap 'rm -f "${lt_bak:-}" "${tmp_restore:-}"; exit 130' INT
-  trap 'rm -f "${lt_bak:-}" "${tmp_restore:-}"; exit 143' TERM
+  local orig_kind="none" orig_link="" lt_bak="" tmp_restore="" lt_mutated=0
+  _restore_lt() {
+    [ "$lt_mutated" -eq 1 ] || return 0
+    lt_mutated=0
+    case "$orig_kind" in
+      symlink)
+        [ -n "$orig_link" ] && ln -sfn "$orig_link" "$lt_path" 2>/dev/null || true
+        ;;
+      file)
+        if [ -n "$lt_bak" ] && [ -f "$lt_bak" ]; then
+          if tmp_restore="$(mktemp "$(dirname "$lt_path")/.localtime.foxvps.XXXXXX" 2>/dev/null)" \
+            && cp -p "$lt_bak" "$tmp_restore" 2>/dev/null \
+            && mv -f "$tmp_restore" "$lt_path" 2>/dev/null; then
+            tmp_restore=""
+          else
+            rm -f "${tmp_restore:-}" 2>/dev/null || true
+            tmp_restore=""
+            warn "还原 ${lt_path} 原始文件失败，保留当前有效时区符号链接（${lt_path} 与 ${tz_path} 可能不一致）"
+          fi
+        fi
+        ;;
+      none)
+        rm -f "$lt_path" 2>/dev/null || true
+        ;;
+    esac
+  }
+  trap '_restore_lt; rm -f "${lt_bak:-}" "${tmp_restore:-}"' EXIT
+  trap '_restore_lt; rm -f "${lt_bak:-}" "${tmp_restore:-}"; exit 130' INT
+  trap '_restore_lt; rm -f "${lt_bak:-}" "${tmp_restore:-}"; exit 143' TERM
   [ -f "$zi" ] || return 1
   if [ -L "$lt_path" ]; then
     orig_kind="symlink"
@@ -2504,32 +2597,23 @@ _set_timezone_fallback() (
     cp -p "$lt_path" "$lt_bak" 2>/dev/null || return 1
   fi
   ln -sfn "$zi" "$lt_path" 2>/dev/null || return 1
+  lt_mutated=1
   if printf '%s\n' "$tz" | write_file_atomic "$tz_path" 644 2>/dev/null; then
+    lt_mutated=0
     return 0
   fi
-  case "$orig_kind" in
-    symlink)
-      [ -n "$orig_link" ] && ln -sfn "$orig_link" "$lt_path" 2>/dev/null || true
-      ;;
-    file)
-      if [ -n "$lt_bak" ] && [ -f "$lt_bak" ]; then
-        if tmp_restore="$(mktemp "$(dirname "$lt_path")/.localtime.foxvps.XXXXXX" 2>/dev/null)" \
-          && cp -p "$lt_bak" "$tmp_restore" 2>/dev/null \
-          && mv -f "$tmp_restore" "$lt_path" 2>/dev/null; then
-          tmp_restore=""
-        else
-          rm -f "${tmp_restore:-}" 2>/dev/null || true
-          rm -f "$lt_path" 2>/dev/null || true
-          cp -p "$lt_bak" "$lt_path" 2>/dev/null || true
-        fi
-      fi
-      ;;
-    none)
-      rm -f "$lt_path" 2>/dev/null || true
-      ;;
-  esac
+  _restore_lt
   return 1
 )
+
+_sync_legacy_etc_timezone() {
+  local tz="$1" tz_path="${2:-/etc/timezone}"
+  [ -f "$tz_path" ] || return 0
+  if [ "$(tr -d '[:space:]' < "$tz_path" 2>/dev/null || true)" != "$tz" ]; then
+    printf '%s\n' "$tz" | write_file_atomic "$tz_path" 644 2>/dev/null || return 1
+  fi
+  return 0
+}
 
 cmd_init() {
   need_root; need_apt; take_lock
@@ -2568,8 +2652,14 @@ cmd_init() {
 
   take_snapshot
   info "设置时区为 ${tz}..."
-  if (command -v timedatectl >/dev/null 2>&1 && timedatectl set-timezone -- "$tz" 2>/dev/null) \
-    || _set_timezone_fallback "$tz"; then
+  local tz_set_ok=0
+  if command -v timedatectl >/dev/null 2>&1 && timedatectl set-timezone -- "$tz" 2>/dev/null; then
+    tz_set_ok=1
+    _sync_legacy_etc_timezone "$tz" || warn "已通过 timedatectl 设置时区为 ${tz}，但同步 /etc/timezone 失败"
+  elif _set_timezone_fallback "$tz"; then
+    tz_set_ok=1
+  fi
+  if [ "$tz_set_ok" -eq 1 ]; then
     mkdir -p "$STATE_DIR" && : > "$INIT_OWNED" || die "写入归属标记 ${INIT_OWNED} 失败（时区已变更，保留基线快照）"
   else
     warn "设置时区失败: ${tz}"
@@ -5883,12 +5973,14 @@ cmd_ssh_port() {
 
   local -a ssh_cfg_files=()
   local scf
-  [ -f /etc/ssh/sshd_config ] && ssh_cfg_files+=(/etc/ssh/sshd_config)
-  for scf in /etc/ssh/sshd_config.d/*.conf; do
-    [ -f "$scf" ] && [ "$scf" != "$SSH_PORT_CONF" ] && ssh_cfg_files+=("$scf")
-  done
+  while IFS= read -r scf; do
+    [ -n "$scf" ] || continue
+    [ "$scf" = "$SSH_PORT_CONF" ] && continue
+    [ -e "$SSH_PORT_CONF" ] && [ "$scf" -ef "$SSH_PORT_CONF" ] && continue
+    ssh_cfg_files+=("$scf")
+  done < <(_sshd_list_config_files)
   if [ "${#ssh_cfg_files[@]}" -gt 0 ]; then
-    other_ports="$(LC_ALL=C grep -inHE '^[[:space:]]*Port([[:space:]]*=[[:space:]]*|[[:space:]]+)[0-9]+' "${ssh_cfg_files[@]}" 2>/dev/null || true)"
+    other_ports="$(LC_ALL=C grep -inHE '^[[:space:]]*Port([[:space:]]*=[[:space:]]*|[[:space:]]+)"?[0-9]+' "${ssh_cfg_files[@]}" 2>/dev/null || true)"
   fi
   if [ -n "$other_ports" ]; then
     warn "检测到其他 SSH 配置包含显式 Port 指令（可能累加多端口或覆盖 22）:"
@@ -6519,9 +6611,22 @@ cmd_ssh_key() {
 
     local -a ma_files=()
     local maf
-    [ -f /etc/ssh/sshd_config ] && ma_files+=(/etc/ssh/sshd_config)
-    for maf in /etc/ssh/sshd_config.d/*.conf; do [ -f "$maf" ] && ma_files+=("$maf"); done
-    if [ "${#ma_files[@]}" -gt 0 ] && LC_ALL=C grep -qiE '^[[:space:]]*Match[[:space:]].*Address[[:space:]]+' "${ma_files[@]}" 2>/dev/null; then
+    while IFS= read -r maf; do
+      [ -n "$maf" ] && ma_files+=("$maf")
+    done < <(_sshd_list_config_files)
+    if [ "${#ma_files[@]}" -gt 0 ] && LC_ALL=C awk '
+      {
+        line = tolower($0)
+        sub(/\r$/, "", line)
+        sub(/^[[:space:]]+/, "", line)
+        if (line ~ /^#/) next
+        if (line ~ /^match([[:space:]]*=[[:space:]]*|[[:space:]]+)/) {
+          sub(/#.*$/, "", line)
+          if (line ~ /(^|[[:space:]=,])address([[:space:]]*=[[:space:]]*|[[:space:]]+)/) hit = 1
+        }
+      }
+      END { exit !hit }
+    ' "${ma_files[@]}" 2>/dev/null; then
       warn "检测到 sshd 配置存在 Match Address 规则，请确认公网来源 IP 仍允许 ${target_user} 使用公钥登录"
     fi
 
@@ -8751,9 +8856,7 @@ cmd_rollback() {
       if [ "$cur_tz" != "$TIMEZONE" ] || { [ -f /etc/timezone ] && [ "$tz_file_val" != "$TIMEZONE" ]; }; then
         if command -v timedatectl >/dev/null 2>&1 && timedatectl set-timezone -- "$TIMEZONE" 2>/dev/null; then
           tz_ok=1
-          if [ -f /etc/timezone ] && [ "$(tr -d '[:space:]' < /etc/timezone 2>/dev/null || true)" != "$TIMEZONE" ]; then
-            printf '%s\n' "$TIMEZONE" | write_file_atomic /etc/timezone 644 2>/dev/null || tz_ok=0
-          fi
+          _sync_legacy_etc_timezone "$TIMEZONE" || tz_ok=0
         elif _set_timezone_fallback "$TIMEZONE"; then
           tz_ok=1
         fi
