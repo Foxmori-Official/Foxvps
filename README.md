@@ -34,28 +34,15 @@ bash ~/foxvps.sh
 
 ## 界面预览
 
-启动后顶部显示像素狐标志与本机摘要卡片，下方保留 6 项主菜单（支持 `NO_COLOR=1` 与 `FOXVPS_ASCII=1` 降级）：
+启动后顶部显示像素狐标志与本机摘要卡片，下方保留 6 项主菜单（自动随 GitHub 深色 / 浅色主题切换预览；终端内支持 `NO_COLOR=1` 与 `FOXVPS_ASCII=1` 降级）：
 
-```text
-  Foxvps v3.0.0  Debian / Ubuntu VPS 初始化与加固  · foxmori.com
-
-╭─ 本机 ──────────────────────────────────────────────────────────
-│ 系统  Debian 13 · 6.12 · kvm        内存  1.0Gi · 可用 612Mi
-│ 网络  双栈 · IPv4 优先 · bbr+fq     硬盘  20G · 可用 14G
-│ 安全  UFW 开 · SSH 22 · 密码登录 开 · Fail2ban 运行 · ZRAM 512M
-╰─────────────────────────────────────────────────────────────────
-
-  1  一键初始化  检测后按推荐方案跑完，只确认一次
-  2  安全与 SSH  UFW · SSH 端口 · Fail2ban · 密钥
-  3  内存与网络  ZRAM / SWAP · BBR · IPv4 优先
-  4  Docker      按国内 / 海外自动选源
-  5  测速与验机  Bench · NextTrace · NodeQuality
-  6  状态与回滚  完整画像 · 换源 · 日志 · 回滚 · 卸载
-  ────────────────────
-  0  退出
-
-  foxvps ›
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/preview-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/preview-light.png">
+    <img alt="Foxvps v3.0.0 终端主界面预览" src="docs/assets/preview-dark.png" width="760">
+  </picture>
+</p>
 
 ## 一键初始化做什么
 
