@@ -11,9 +11,40 @@
   </p>
 </div>
 
-适用系统：`Debian 12 / 13`、`Ubuntu 24.04 / 26.04 LTS`。默认以 `root` 运行（普通用户先执行 `sudo -i`）。
+<p align="center">适用系统：<code>Debian 12 / 13</code>、<code>Ubuntu 24.04 / 26.04 LTS</code>。默认以 <code>root</code> 运行（普通用户先执行 <code>sudo -i</code>）。</p>
 
-<sub>[狐森 Foxmori](https://foxmori.com) 开源工具系列：[`Foxvps`](https://github.com/Foxmori-Official/Foxvps) · [`Foxdown`](https://github.com/Foxmori-Official/Foxdown) · [`Foxmind`](https://github.com/Foxmori-Official/Foxmind) · [`Foxtranslate`](https://github.com/Foxmori-Official/Foxtranslate)</sub>
+<div align="center">
+  <table>
+    <tr>
+      <td align="center" width="180">
+        <img src="https://foxmori.com/assets/foxvps-icon.svg" alt="Foxvps" width="28" height="28"><br>
+        <b>Foxvps</b> <sub>（当前）</sub><br>
+        <sub>VPS 一键配置</sub>
+      </td>
+      <td align="center" width="180">
+        <a href="https://github.com/Foxmori-Official/Foxdown">
+          <img src="https://foxmori.com/assets/foxdown-icon.webp" alt="Foxdown" width="28" height="28"><br>
+          <b>Foxdown</b>
+        </a><br>
+        <sub>桌面与扩展下载器</sub>
+      </td>
+      <td align="center" width="180">
+        <a href="https://github.com/Foxmori-Official/Foxmind">
+          <img src="https://foxmori.com/assets/foxmind-icon.svg" alt="Foxmind" width="28" height="28"><br>
+          <b>Foxmind</b>
+        </a><br>
+        <sub>AI 网页摘要归档</sub>
+      </td>
+      <td align="center" width="180">
+        <a href="https://github.com/Foxmori-Official/Foxtranslate">
+          <img src="https://foxmori.com/assets/foxtranslate-icon.webp" alt="Foxtranslate" width="28" height="28"><br>
+          <b>Foxtranslate</b>
+        </a><br>
+        <sub>沉浸式双语翻译</sub>
+      </td>
+    </tr>
+  </table>
+</div>
 
 ## 界面预览
 
