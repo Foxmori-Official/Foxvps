@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.33 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.34 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.33"
+VERSION="2.5.34"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -1028,8 +1028,11 @@ ufw_is_active() {
   LC_ALL=C ufw status 2>/dev/null | awk 'NR==1{ok=($0~/^Status: active/)} END{exit !ok}'
 }
 
-sync_fail2ban_sshd_ports() {
-  local ports_csv="$1" tmp
+sync_fail2ban_sshd_ports() (
+  local ports_csv="$1" tmp=""
+  trap 'rm -f "${tmp:-}"' EXIT
+  trap 'rm -f "${tmp:-}"; exit 130' INT
+  trap 'rm -f "${tmp:-}"; exit 143' TERM
   [ -f "$F2B_CONF" ] || return 0
   [ ! -L "$F2B_CONF" ] || return 1
   tmp="$(mktemp)" || return 1
@@ -1051,14 +1054,16 @@ sync_fail2ban_sshd_ports() {
     }
   ' "$F2B_CONF" > "$tmp" || ! replace_file_atomic "$F2B_CONF" "$tmp"; then
     rm -f "$tmp"
+    tmp=""
     return 1
   fi
   rm -f "$tmp"
+  tmp=""
   if systemctl is-active --quiet fail2ban 2>/dev/null; then
     systemctl reload fail2ban 9>&- 2>/dev/null || systemctl restart fail2ban 9>&- 2>/dev/null || return 1
   fi
   return 0
-}
+)
 
 active_non_zram_swap() {
   swapon --show=NAME --noheadings 2>/dev/null | grep -v '^/dev/zram' || true
@@ -1982,7 +1987,7 @@ short_swap_status() {
 take_snapshot() {
   [ -f "$SNAPSHOT" ] && return 0
   mkdir -p "$STATE_DIR" "$BACKUP_DIR"
-  local iface qdisc qdisc_custom=0 tz swap_existed ufw_active f2b_active=0 f2b_enabled=0 snap_tmp
+  local iface qdisc qdisc_custom=0 tz swap_existed ufw_active f2b_active=0 f2b_enabled=0
   iface="$(detect_default_iface)"
   qdisc="$(detect_root_qdisc "$iface")"
   iface_has_custom_shaper "$iface" && qdisc_custom=1 || true
@@ -1994,30 +1999,35 @@ take_snapshot() {
   systemctl is-active --quiet fail2ban 2>/dev/null && f2b_active=1 || true
   systemctl is-enabled --quiet fail2ban 2>/dev/null && f2b_enabled=1 || true
 
-  snap_tmp="$(mktemp "${SNAPSHOT}.XXXXXX")" || die "创建基线快照临时文件失败"
-  local snap_ok=1
-  if ! {
-    printf 'CREATED_AT=%q\n' "$(date -Is 2>/dev/null || date)" \
-    && printf 'DEFAULT_IFACE=%q\n' "$iface" \
-    && printf 'ROOT_QDISC=%q\n' "$qdisc" \
-    && printf 'QDISC_HAS_CUSTOM_SHAPER=%q\n' "$qdisc_custom" \
-    && printf 'TIMEZONE=%q\n' "$tz" \
-    && printf 'SWAPFILE_PREEXISTED=%q\n' "$swap_existed" \
-    && printf 'UFW_WAS_ACTIVE=%q\n' "$ufw_active" \
-    && printf 'F2B_WAS_ACTIVE=%q\n' "$f2b_active" \
-    && printf 'F2B_WAS_ENABLED=%q\n' "$f2b_enabled" \
-    && {
-      local key val safe_key
-      for key in "${SNAPSHOT_SYSCTL_KEYS[@]}"; do
-        val="$(sysctl -n "$key" 2>/dev/null | tr '\t' ' ' | tr -s ' ' || true)"
-        safe_key="${key//./_}"
-        safe_key="${safe_key//-/_}"
-        printf 'SYSCTL_%s=%q\n' "$safe_key" "$val" || { snap_ok=0; break; }
-      done
-      [ "$snap_ok" -eq 1 ]
-    }
-  } > "$snap_tmp" || [ ! -s "$snap_tmp" ] || ! mv -f "$snap_tmp" "$SNAPSHOT"; then
-    rm -f "$snap_tmp"
+  if ! (
+    snap_tmp=""
+    trap 'rm -f "${snap_tmp:-}"' EXIT
+    trap 'rm -f "${snap_tmp:-}"; exit 130' INT
+    trap 'rm -f "${snap_tmp:-}"; exit 143' TERM
+    snap_tmp="$(mktemp "${SNAPSHOT}.XXXXXX")" || exit 1
+    snap_ok=1
+    {
+      printf 'CREATED_AT=%q\n' "$(date -Is 2>/dev/null || date)" \
+      && printf 'DEFAULT_IFACE=%q\n' "$iface" \
+      && printf 'ROOT_QDISC=%q\n' "$qdisc" \
+      && printf 'QDISC_HAS_CUSTOM_SHAPER=%q\n' "$qdisc_custom" \
+      && printf 'TIMEZONE=%q\n' "$tz" \
+      && printf 'SWAPFILE_PREEXISTED=%q\n' "$swap_existed" \
+      && printf 'UFW_WAS_ACTIVE=%q\n' "$ufw_active" \
+      && printf 'F2B_WAS_ACTIVE=%q\n' "$f2b_active" \
+      && printf 'F2B_WAS_ENABLED=%q\n' "$f2b_enabled" \
+      && {
+        for key in "${SNAPSHOT_SYSCTL_KEYS[@]}"; do
+          val="$(sysctl -n "$key" 2>/dev/null | tr '\t' ' ' | tr -s ' ' || true)"
+          safe_key="${key//./_}"
+          safe_key="${safe_key//-/_}"
+          printf 'SYSCTL_%s=%q\n' "$safe_key" "$val" || { snap_ok=0; break; }
+        done
+        [ "$snap_ok" -eq 1 ]
+      }
+    } > "$snap_tmp" && [ -s "$snap_tmp" ] && mv -f "$snap_tmp" "$SNAPSHOT" && { snap_tmp=""; exit 0; }
+    exit 1
+  ); then
     die "写入基线快照失败"
   fi
   ok "已记录首次改动前基线快照: ${SNAPSHOT}"
@@ -4905,9 +4915,11 @@ cmd_ufw() {
       die "写入归属标记 ${UFW_OWNED} 失败，已回滚本次 UFW 改动"
     fi
   fi
-  trap - INT TERM
+  trap 'rm -rf "${ufw_stage_tmp:-}"; exit 130' INT
+  trap 'rm -rf "${ufw_stage_tmp:-}"; exit 143' TERM
   unset -f _rollback_cmd_ufw_attempt
   [ -n "$ufw_stage_tmp" ] && rm -rf "$ufw_stage_tmp"
+  trap - INT TERM
   ok "UFW 已启用（SSH 端口 ${ssh_ports} 已放行；云后台安全组需同步放行）"
   ufw status
 }
@@ -4973,6 +4985,44 @@ _ssh_socket_listens_port() {
   else
     [ "$has_any" -eq 1 ]
   fi
+}
+
+_is_host_big_endian() {
+  local elf_hdr="" arch="" bo=""
+  if command -v od >/dev/null 2>&1 && [ -r /proc/self/exe ]; then
+    elf_hdr="$(LC_ALL=C od -An -tx1 -N6 /proc/self/exe 2>/dev/null | LC_ALL=C tr -d '[:space:]' | LC_ALL=C tr 'A-F' 'a-f' || true)"
+    case "$elf_hdr" in
+      7f454c46??02) return 0 ;;
+      7f454c46??01) return 1 ;;
+    esac
+  fi
+  if command -v dpkg >/dev/null 2>&1; then
+    arch="$(LC_ALL=C dpkg --print-architecture 2>/dev/null | LC_ALL=C tr -d '[:space:]' || true)"
+    if [ -n "$arch" ]; then
+      case "$arch" in
+        s390x|s390|powerpc|ppc64|sparc|sparc64|mips|mips64|m68k|hppa) return 0 ;;
+        *) return 1 ;;
+      esac
+    fi
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    bo="$(LC_ALL=C python3 -c 'import sys; print(sys.byteorder)' 2>/dev/null || true)"
+    case "$bo" in
+      big) return 0 ;;
+      little) return 1 ;;
+    esac
+  fi
+  if command -v lscpu >/dev/null 2>&1; then
+    bo="$(LC_ALL=C lscpu 2>/dev/null | LC_ALL=C awk -F: 'tolower($1) ~ /byte order/{print tolower($2); exit}' || true)"
+    case "$bo" in
+      *big*) return 0 ;;
+      *little*) return 1 ;;
+    esac
+  fi
+  case "$(uname -m 2>/dev/null || true)" in
+    s390x|s390|ppc|ppc64|sparc*|mips|mips64|m68k|hppa*) return 0 ;;
+  esac
+  return 1
 }
 
 ssh_listening_on_port() {
@@ -5082,12 +5132,10 @@ ssh_listening_on_port() {
   done
   [ -n "${owned_inodes// /}" ] || return 1
   local hex_p found_v4=0 found_v6=0 sock_dual=0 is_be=0 lo6_pat='^00000000000000000000000001000000:'
-  case "$(uname -m 2>/dev/null || true)" in
-    s390x|s390|ppc|ppc64|sparc*|mips|mips64|m68k|hppa*)
-      is_be=1
-      lo6_pat='^00000000000000000000000000000001:'
-      ;;
-  esac
+  if _is_host_big_endian; then
+    is_be=1
+    lo6_pat='^00000000000000000000000000000001:'
+  fi
   hex_p="$(printf '%04X' "$port")"
   if [ -r /proc/net/tcp ] && awk -v hp=":${hex_p}" -v be="$is_be" -v inodes="$owned_inodes" 'NR>1 && $4=="0A" && $2 ~ hp"$" && index(inodes, " " $10 " ") > 0 && (be ? substr($2,1,2)!="7F" : substr($2,7,2)!="7F") {hit=1} END{exit !hit}' /proc/net/tcp; then
     found_v4=1
@@ -5825,29 +5873,35 @@ EOF
 
   if ! restart_ssh_daemon "$sock_was_active"; then
     warn "重启 SSH 服务失败，正在自动还原旧端口配置..."
-    trap - INT TERM
+    trap 'rm -rf "${port_tmp:-}"; exit 130' INT
+    trap 'rm -rf "${port_tmp:-}"; exit 143' TERM
     _rollback_ssh_port_attempt
     unset -f _rollback_ssh_port_attempt
     restart_ssh_daemon "$sock_was_active" || true
     rm -rf "$port_tmp"
+    trap - INT TERM
     die "SSH 端口修改失败，已尝试还原"
   fi
   sleep 1
 
   if ssh_listening_on_port "$port" "$need_v4"; then
-    trap - INT TERM
+    trap 'rm -rf "${port_tmp:-}"; exit 130' INT
+    trap 'rm -rf "${port_tmp:-}"; exit 143' TERM
+    unset -f _rollback_ssh_port_attempt
     rm -rf "$port_tmp"
+    trap - INT TERM
     ok "SSH 已在端口 ${port} 监听"
   else
     warn "未检测到 sshd/systemd 在预期地址端口 :${port}（need_v4=${need_v4}）监听，正在自动还原旧配置..."
-    trap - INT TERM
+    trap 'rm -rf "${port_tmp:-}"; exit 130' INT
+    trap 'rm -rf "${port_tmp:-}"; exit 143' TERM
     _rollback_ssh_port_attempt
     unset -f _rollback_ssh_port_attempt
     restart_ssh_daemon "$sock_was_active" || true
     rm -rf "$port_tmp"
+    trap - INT TERM
     die "SSH 端口修改未生效，已自动还原"
   fi
-  unset -f _rollback_ssh_port_attempt
 
   if systemctl is-active --quiet fail2ban 2>/dev/null || systemctl is-enabled --quiet fail2ban 2>/dev/null; then
     local synced_ports
@@ -6507,20 +6561,24 @@ EOF
       fi
     fi
     if [ "$eff_ok" -eq 1 ]; then
-      trap - INT TERM
+      trap 'rm -rf "${auth_tmp:-}"; exit 130' INT
+      trap 'rm -rf "${auth_tmp:-}"; exit 143' TERM
       unset -f _rollback_ssh_auth_attempt
       rm -rf "$auth_tmp"
+      trap - INT TERM
       if _sshd_has_match_password_yes; then
         ok "已为全局/目标用户 (${target_user}) 关闭密码登录"
-        warn "检测到 SSH 配置中的 Match 段仍存在 PasswordAuthentication/KbdInteractiveAuthentication/ChallengeResponseAuthentication yes，其他用户或来源网段可能仍允许密码登录；请检查: grep -rniE 'PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication' /etc/ssh/"
+        warn "检测到 SSH 配置中的 Match 段仍存在 PasswordAuthentication/KbdInteractiveAuthentication/ChallengeResponseAuthentication yes，其他用户或来源网段可能仍允许密码登录；请检查: LC_ALL=C grep -rniE 'PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication' /etc/ssh/"
       else
         ok "密码登录已关闭，仅允许密钥登录"
       fi
     else
-      trap - INT TERM
+      trap 'rm -rf "${auth_tmp:-}"; exit 130' INT
+      trap 'rm -rf "${auth_tmp:-}"; exit 143' TERM
       _rollback_ssh_auth_attempt; unset -f _rollback_ssh_auth_attempt; rm -rf "$auth_tmp"
+      trap - INT TERM
       (systemctl reload ssh 9>&- 2>/dev/null || systemctl reload sshd 9>&- 2>/dev/null || restart_ssh_daemon "$auth_sock_was_active") || true
-      warn "生效值仍允许密码或键盘交互认证，已自动还原 ${SSH_AUTH_CONF}；请检查: grep -rniE 'PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication' /etc/ssh/"
+      warn "生效值仍允许密码或键盘交互认证，已自动还原 ${SSH_AUTH_CONF}；请检查: LC_ALL=C grep -rniE 'PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication' /etc/ssh/"
       return 1
     fi
   elif [ -z "$pubkey" ]; then
@@ -6907,9 +6965,11 @@ EOF
     fi
     die "ZRAM 启用失败，已自动清理/还原配置，请改用 foxvps swap --size 2G"
   fi
-  trap - INT TERM
+  trap 'rm -rf "${zram_prev_tmp:-}"; exit 130' INT
+  trap 'rm -rf "${zram_prev_tmp:-}"; exit 143' TERM
   rm -rf "$zram_prev_tmp"
   unset -f _restore_zram_prev
+  trap - INT TERM
 
   sysctl --system >/dev/null 2>&1 || true
   reapply_managed_sysctls
@@ -6945,12 +7005,14 @@ cmd_swap() {
       swapoff "$SWAPFILE" || die "swapoff ${SWAPFILE} 失败（可能内存紧张无法收回）"
     fi
     if [ -f /etc/fstab ] && grep -qE '^/swapfile[[:space:]]' /etc/fstab 2>/dev/null; then
-      local fstab_tmp
-      fstab_tmp="$(mktemp)" || die "创建临时文件失败，未删除 ${SWAPFILE}"
-      if awk '!/^\/swapfile[[:space:]]/' /etc/fstab > "$fstab_tmp" 2>/dev/null && replace_file_atomic /etc/fstab "$fstab_tmp"; then
-        rm -f "$fstab_tmp"
-      else
-        rm -f "$fstab_tmp"
+      if ! (
+        fstab_tmp=""
+        trap 'rm -f "${fstab_tmp:-}"' EXIT
+        trap 'rm -f "${fstab_tmp:-}"; exit 130' INT
+        trap 'rm -f "${fstab_tmp:-}"; exit 143' TERM
+        fstab_tmp="$(mktemp)" || exit 1
+        awk '!/^\/swapfile[[:space:]]/' /etc/fstab > "$fstab_tmp" 2>/dev/null && replace_file_atomic /etc/fstab "$fstab_tmp"
+      ); then
         die "更新 /etc/fstab 失败，未删除 ${SWAPFILE}（避免残留失效挂载项）"
       fi
     fi
@@ -7020,12 +7082,14 @@ cmd_swap() {
         rm -f "$SYSCTL_MEM_BACKUP"
       fi
       if [ "${fstab_added:-0}" -eq 1 ] && [ -f /etc/fstab ] && grep -qE '^/swapfile[[:space:]]' /etc/fstab 2>/dev/null; then
-        local _fs_tmp
-        _fs_tmp="$(mktemp)" || _fs_tmp=""
-        if [ -n "$_fs_tmp" ] && awk '!/^\/swapfile[[:space:]]/' /etc/fstab > "$_fs_tmp" 2>/dev/null; then
-          replace_file_atomic /etc/fstab "$_fs_tmp" || true
-        fi
-        [ -n "$_fs_tmp" ] && rm -f "$_fs_tmp"
+        (
+          _fs_tmp=""
+          trap 'rm -f "${_fs_tmp:-}"' EXIT
+          trap 'rm -f "${_fs_tmp:-}"; exit 130' INT
+          trap 'rm -f "${_fs_tmp:-}"; exit 143' TERM
+          _fs_tmp="$(mktemp)" || exit 1
+          awk '!/^\/swapfile[[:space:]]/' /etc/fstab > "$_fs_tmp" 2>/dev/null && replace_file_atomic /etc/fstab "$_fs_tmp"
+        ) || true
       fi
       cleanup_snapshot_if_idle
     fi
@@ -7213,9 +7277,11 @@ EOF
     unset -f _rollback_bbr_attempt
     die "启用 BBR 失败（可能受容器或内核权限限制），已清理/还原配置"
   fi
-  trap - INT TERM
+  trap 'rm -rf "${bbr_prev_tmp:-}"; exit 130' INT
+  trap 'rm -rf "${bbr_prev_tmp:-}"; exit 143' TERM
   unset -f _rollback_bbr_attempt
   [ -n "$bbr_prev_tmp" ] && rm -rf "$bbr_prev_tmp"
+  trap - INT TERM
   if [ "$(sysctl -n net.core.default_qdisc 2>/dev/null)" != "fq" ]; then
     warn "net.core.default_qdisc 未生效为 fq（可能缺少 sch_fq 模块），请检查内核模块"
   fi
@@ -8000,19 +8066,22 @@ cmd_mirror() {
 
   if [ "$apt_ok" -eq 1 ]; then
     mirror_committed=1
-    trap - EXIT INT TERM
     rm -rf "$tmp_prev"
+    trap - EXIT INT TERM
     unset -f _mirror_cleanup_on_exit
     APT_UPDATED=1
     ok "已切换系统软件源为 ${label}（${scheme}），apt-get update 校验通过"
   else
-    trap - EXIT INT TERM
+    trap 'rm -rf "${tmp_prev:-}"' EXIT
+    trap 'rm -rf "${tmp_prev:-}"; exit 130' INT
+    trap 'rm -rf "${tmp_prev:-}"; exit 143' TERM
     restore_apt_from_dir "$tmp_prev" || warn "还原临时软件源备份时出现错误"
     if [ "$was_owned" -eq 0 ]; then
       rm -rf "$APT_BACKUP_DIR" "$APT_OWNED"
       cleanup_snapshot_if_idle
     fi
     rm -rf "$tmp_prev"
+    trap - EXIT INT TERM
     unset -f _mirror_cleanup_on_exit
     die "切换为 ${label} 后 apt-get update 校验失败，已自动还原原软件源"
   fi
@@ -8182,15 +8251,19 @@ cmd_rollback() {
     fi
   fi
 
-  if [ -f /etc/hosts ] && awk '/# foxvps\r?$/{f=1} END{exit !f}' /etc/hosts 2>/dev/null; then
-    local hosts_tmp
-    hosts_tmp="$(mktemp)" || hosts_tmp=""
-    if [ -n "$hosts_tmp" ] && awk '!/# foxvps\r?$/' /etc/hosts > "$hosts_tmp" 2>/dev/null && replace_file_atomic /etc/hosts "$hosts_tmp"; then
+  if [ -f /etc/hosts ] && LC_ALL=C awk '/^127\.0\.0\.1 [A-Za-z0-9._-]+ # foxvps\r?$/{f=1} END{exit !f}' /etc/hosts 2>/dev/null; then
+    if (
+      hosts_tmp=""
+      trap 'rm -f "${hosts_tmp:-}"' EXIT
+      trap 'rm -f "${hosts_tmp:-}"; exit 130' INT
+      trap 'rm -f "${hosts_tmp:-}"; exit 143' TERM
+      hosts_tmp="$(mktemp)" || exit 1
+      LC_ALL=C awk '!/^127\.0\.0\.1 [A-Za-z0-9._-]+ # foxvps\r?$/' /etc/hosts > "$hosts_tmp" 2>/dev/null && replace_file_atomic /etc/hosts "$hosts_tmp"
+    ); then
       info "已清理 Foxvps 追加的 /etc/hosts 条目"
     else
       warn "清理 /etc/hosts 中 Foxvps 条目失败（可能是只读或受限挂载）"
     fi
-    [ -n "$hosts_tmp" ] && rm -f "$hosts_tmp"
   fi
 
   local ufw_will_disable=0
@@ -8334,10 +8407,12 @@ cmd_rollback() {
         fi
         mkdir -p /run/sshd 2>/dev/null || true
         if [ "$rb_ufw_ok" -ne 1 ]; then
-          trap - INT TERM
+          trap 'rm -rf "${rb_ssh_tmp:-}"; exit 130' INT
+          trap 'rm -rf "${rb_ssh_tmp:-}"; exit 143' TERM
           _restore_rb_ssh_cur
         elif ! sshd -t 2>/dev/null; then
-          trap - INT TERM
+          trap 'rm -rf "${rb_ssh_tmp:-}"; exit 130' INT
+          trap 'rm -rf "${rb_ssh_tmp:-}"; exit 143' TERM
           _restore_rb_ssh_cur
           warn "还原 SSH 后语法校验失败，已恢复原现场并保留 SSH 备份，请检查 sshd -t 与端口配置"
         else
@@ -8391,7 +8466,8 @@ cmd_rollback() {
               fi
             done
             if [ "$rb_port_cnt" -gt 0 ] && [ "$rb_listen_ok" -eq 1 ] && { [ "$rb_need_v4" -eq 0 ] || [ "$rb_v4_ok" -eq 1 ]; }; then
-              trap - INT TERM
+              trap 'rm -rf "${rb_ssh_tmp:-}"; exit 130' INT
+              trap 'rm -rf "${rb_ssh_tmp:-}"; exit 143' TERM
               [ "$rb_port_acted" -eq 1 ] && rm -f "$SSH_PORT_BACKUP"
               [ "$rb_port_acted" -eq 2 ] && rm -f "${SSH_PORT_BACKUP}.absent"
               [ "$rb_auth_acted" -eq 1 ] && rm -f "$SSH_AUTH_BACKUP"
@@ -8415,13 +8491,15 @@ cmd_rollback() {
                 fi
               fi
             else
-              trap - INT TERM
+              trap 'rm -rf "${rb_ssh_tmp:-}"; exit 130' INT
+              trap 'rm -rf "${rb_ssh_tmp:-}"; exit 143' TERM
               _restore_rb_ssh_cur
               restart_ssh_daemon "$rb_sock_was_active" || warn "恢复原现场后重启 SSH 失败，请立即在控制台检查 ssh/ssh.socket 状态"
               warn "还原 SSH 后未检测到端口监听（预期: ${final_ports}），已恢复原现场并尝试重启原 SSH 服务（保留 SSH 备份）"
             fi
           else
-            trap - INT TERM
+            trap 'rm -rf "${rb_ssh_tmp:-}"; exit 130' INT
+            trap 'rm -rf "${rb_ssh_tmp:-}"; exit 143' TERM
             _restore_rb_ssh_cur
             restart_ssh_daemon "$rb_sock_was_active" || warn "恢复原现场后重启 SSH 失败，请立即在控制台检查 ssh/ssh.socket 状态"
             warn "还原 SSH 后重启失败，已恢复原现场并尝试重启原 SSH 服务（保留 SSH 备份）"
@@ -8429,6 +8507,7 @@ cmd_rollback() {
         fi
         unset -f _restore_rb_ssh_cur
         rm -rf "$rb_ssh_tmp"
+        trap - INT TERM
       fi
     fi
   fi
