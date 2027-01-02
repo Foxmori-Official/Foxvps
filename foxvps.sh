@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.31 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.32 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.31"
+VERSION="2.5.32"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -1583,6 +1583,7 @@ _deb822_verified_pgp_stanzas() {
       }
     }
     BEGIN { st_idx=0; reset_s() }
+    { sub(/\r$/, "") }
     /^[[:space:]]*#/ { next }
     /^[[:space:]]*$/ { flush_s(); next }
     /^[[:space:]]+/ {
@@ -1646,6 +1647,7 @@ _deb822_verified_pgp_stanzas() {
         "D "*)
           if [ "$in_blk" -eq 1 ]; then
             payload="${line#D }"
+            payload="${payload%$'\r'}"
             if [ "$payload" = "." ]; then
               printf '\n' >> "$tmp_blk"
             else
@@ -2611,14 +2613,37 @@ _ufw_app_covers_port() {
 }
 
 _ufw_find_on_apps() {
-  local raw="$1" cand found="" r4 r6 rule_apps=$'\n' rule_ifaces=$'\n' tuple_info="" tkind tval prefix iface
+  local raw="$1" family="${2:-}" cand found="" r4 r6 rule_apps=$'\n' rule_ifaces=$'\n' tuple_info="" tkind tval prefix iface
+  local rules_complete=0 use_rule_files=1 ufw_bin=""
   local -a rule_files=()
   command -v ufw >/dev/null 2>&1 || return 0
   [[ "$raw" =~ [[:space:]]on[[:space:]] ]] || return 0
   r4="${UFW_USER_RULES:-/etc/ufw/user.rules}"
   r6="${UFW_USER6_RULES:-/etc/ufw/user6.rules}"
-  [ -r "$r4" ] && rule_files+=("$r4")
-  [ -r "$r6" ] && rule_files+=("$r6")
+  if [ -z "${UFW_USER_RULES+x}" ] && [ -z "${UFW_USER6_RULES+x}" ]; then
+    ufw_bin="$(command -v ufw 2>/dev/null || true)"
+    case "$ufw_bin" in
+      /usr/sbin/ufw|/sbin/ufw|/usr/bin/ufw|/bin/ufw) ;;
+      *) use_rule_files=0 ;;
+    esac
+  fi
+  if [ "$use_rule_files" -eq 1 ]; then
+    if [ "$family" = "v4" ]; then
+      if [ -r "$r4" ]; then
+        rule_files=("$r4")
+        rules_complete=1
+      fi
+    elif [ "$family" = "v6" ]; then
+      if [ -r "$r6" ]; then
+        rule_files=("$r6")
+        rules_complete=1
+      fi
+    else
+      [ -r "$r4" ] && rule_files+=("$r4")
+      [ -r "$r6" ] && rule_files+=("$r6")
+      [ -r "$r4" ] && [ -r "$r6" ] && rules_complete=1
+    fi
+  fi
   if [ "${#rule_files[@]}" -gt 0 ]; then
     tuple_info="$(LC_ALL=C awk '
       {
@@ -2663,7 +2688,7 @@ _ufw_find_on_apps() {
     [ -n "$cand" ] || continue
     if [[ "$rule_apps" == *$'\n'"${cand}"$'\n'* ]]; then
       found+="${cand}"$'\n'
-    elif [ "${#rule_files[@]}" -gt 0 ] && [[ "$cand" =~ ^(.+)[[:space:]]+on[[:space:]]+([^[:space:]]+)$ ]] && [[ "$rule_ifaces" == *$'\n'"${BASH_REMATCH[2]}"$'\n'* ]]; then
+    elif [ "$rules_complete" -eq 1 ] && [[ "$cand" =~ ^(.+)[[:space:]]+on[[:space:]]+([^[:space:]]+)$ ]] && [[ "$rule_ifaces" == *$'\n'"${BASH_REMATCH[2]}"$'\n'* ]]; then
       continue
     elif LC_ALL=C ufw app info "$cand" >/dev/null 2>&1; then
       found+="${cand}"$'\n'
@@ -2671,7 +2696,7 @@ _ufw_find_on_apps() {
       prefix="${BASH_REMATCH[1]}"
       prefix="${prefix%"${prefix##*[![:space:]]}"}"
       iface="${BASH_REMATCH[2]}"
-      if [[ "$rule_ifaces" != *$'\n'"${iface}"$'\n'* ]] \
+      if { [ "$rules_complete" -eq 0 ] || [[ "$rule_ifaces" != *$'\n'"${iface}"$'\n'* ]]; } \
         && [ ! -e "/sys/class/net/${iface}" ] \
         && [ -n "$prefix" ] && LC_ALL=C ufw app info "$prefix" >/dev/null 2>&1; then
         found+="${cand}"$'\n'
@@ -2687,28 +2712,39 @@ _ufw_find_on_apps() {
         if (rest ~ /[[:space:]]+on[[:space:]]+[^[:space:]]+$/ && !seen[rest]++) print rest
       }
     }
-    function split_status_rule(line, res, has_dir_col,    rest, off, best_s, best_l, best_hd, pat, p_idx, m_s, m_l, gap, from_raw, hp, cf, chd) {
-      for (p_idx = 1; p_idx <= 2; p_idx++) {
+    function split_status_rule(line, res, has_dir_col,    rest, off, best_s, best_l, best_hd, pat, p_idx, m_s, m_l, gap, from_raw, hp, cf, chd, seg, cw) {
+      for (p_idx = 1; p_idx <= 3; p_idx++) {
         if (p_idx == 1) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]][[:space:]]+"
+        else if (p_idx == 2) pat = "[[:space:]][[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]][[:space:]]+"
         else pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+"
         rest = line; off = 0; best_s = 0; best_l = 0; best_hd = 0
         while (match(rest, pat)) {
           m_s = off + RSTART; m_l = RLENGTH
+          if (substr(line, 1, m_s - 1) ~ /[[:space:]]#/) break
+          gap = ""
           if (best_s > 0 && m_s > best_s + best_l) {
             gap = substr(line, best_s + best_l, m_s - (best_s + best_l))
             if (index(gap, "#") > 0) break
-            if (p_idx == 1 && trim(gap) != "") break
+            if (p_idx <= 2 && trim(gap) != "") break
+          }
+          seg = substr(line, m_s, m_l)
+          sub(/^[[:space:]]+/, "", seg)
+          cw = length(seg)
+          if (p_idx == 1 && cw < 12) {
+            off = m_s + m_l - 2
+            rest = substr(line, off + 1)
+            continue
           }
           cf = substr(line, m_s + m_l)
           hp = index(cf, "#")
           if (hp > 0) cf = substr(cf, 1, hp - 1)
           gsub(/\((log|log-all)\)/, "", cf)
           cf = trim(cf)
-          chd = (substr(line, m_s, m_l) ~ /[[:space:]]+(IN|OUT|FWD)[[:space:]]+$/) ? 1 : 0
+          chd = (seg ~ /[[:space:]]+(IN|OUT|FWD)[[:space:]]+$/) ? 1 : 0
           if (cf != "" && !(best_s > 0 && best_hd == 1 && chd == 0 && (has_dir_col == 1 || trim(gap) != ""))) {
             best_s = m_s; best_l = m_l; best_hd = chd
           }
-          off = m_s + m_l - 2
+          off = (p_idx == 2) ? (m_s + m_l - 3) : (m_s + m_l - 2)
           rest = substr(line, off + 1)
         }
         if (best_s > 0) break
@@ -2765,21 +2801,28 @@ _ufw_can_use_user_rules() {
 
 _ufw_emit_tuple_events() {
   local mode="$1" port="$2" family="${3:-v4}" exact_tcp="${4:-0}"
-  local r4="${UFW_USER_RULES:-/etc/ufw/user.rules}" r6="${UFW_USER6_RULES:-/etc/ufw/user6.rules}"
+  local r4="${UFW_USER_RULES:-/etc/ufw/user.rules}" r6="${UFW_USER6_RULES:-/etc/ufw/user6.rules}" dual_mode=0
   local -a files=()
   if [ "$mode" = "blocking" ] && [ "$family" = "v6" ]; then
-    files=("$r4" "$r6")
+    if [ -s "$r4" ]; then
+      files=("$r4" "$r6")
+      dual_mode=1
+    else
+      files=("$r6")
+      dual_mode=0
+    fi
   elif [ "$family" = "v6" ]; then
     files=("$r6")
   else
     files=("$r4")
   fi
-  LC_ALL=C awk -v mode="$mode" -v p="$port" -v fam="$family" -v exact="$exact_tcp" '
+  LC_ALL=C R4F="$r4" R6F="$r6" awk -v mode="$mode" -v p="$port" -v fam="$family" -v exact="$exact_tcp" -v dual="$dual_mode" '
     function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
     function hex_to_ascii(h,    tbl, out, hl, k, hi, lo, v) {
       tbl = "0123456789abcdef"
       h = tolower(trim(h))
       hl = length(h)
+      if (hl % 2 != 0) return ""
       out = ""
       for (k = 1; k + 1 <= hl; k += 2) {
         hi = index(tbl, substr(h, k, 1)) - 1
@@ -2820,9 +2863,9 @@ _ufw_emit_tuple_events() {
       if (s ~ /:/ && s != "::/0" && (s !~ /\// || s ~ /\/128$/)) return 1
       return 0
     }
-    BEGIN { count = 0; dual = (mode == "blocking" && fam == "v6") ? 1 : 0 }
+    BEGIN { count = 0 }
     {
-      in_v6_file = (dual && NR != FNR) ? 1 : 0
+      in_v6_file = (dual && ((ENVIRON["R4F"] != ENVIRON["R6F"] && FILENAME == ENVIRON["R6F"]) || NR != FNR)) ? 1 : 0
       raw = $0
       comment_txt = ""
       cp = index(raw, " comment=")
@@ -2849,7 +2892,7 @@ _ufw_emit_tuple_events() {
         dapp = f[7]; sapp = f[8]; ifstr = f[9]
       }
       if (dapp != "-" || sapp != "-") {
-        ak = in_v6_file " " (dapp != "-" ? dapp : dport) " " dst " " (sapp != "-" ? sapp : sport) " " src " " ifstr
+        ak = in_v6_file " " (dapp != "-" ? dapp : tolower(dport)) " " tolower(dst) " " (sapp != "-" ? sapp : tolower(sport)) " " tolower(src) " " ifstr
         if (ak in seen_ak) rnum = seen_ak[ak]
         else { count++; seen_ak[ak] = count; rnum = count }
       } else {
@@ -2936,7 +2979,7 @@ ufw_has_scoped_allow() {
     else
     local raw_status="" on_apps=""
     raw_status="$(LC_ALL=C ufw status numbered 2>/dev/null || true)"
-    on_apps="$(_ufw_find_on_apps "$raw_status")"
+    on_apps="$(_ufw_find_on_apps "$raw_status" "$family")"
     events="$(printf '%s\n' "$raw_status" | LC_ALL=C UFW_ON_APPS="$on_apps" awk -v p="$port" -v fam="$family" '
       BEGIN {
         known_on_app[""] = 0
@@ -3050,28 +3093,39 @@ ufw_has_scoped_allow() {
         }
         return 0
       }
-      function split_status_rule(line, res, has_dir_col,    rest, off, best_s, best_l, best_hd, pat, p_idx, m_s, m_l, gap, from_raw, hp, cf, chd) {
-        for (p_idx = 1; p_idx <= 2; p_idx++) {
+      function split_status_rule(line, res, has_dir_col,    rest, off, best_s, best_l, best_hd, pat, p_idx, m_s, m_l, gap, from_raw, hp, cf, chd, seg, cw) {
+        for (p_idx = 1; p_idx <= 3; p_idx++) {
           if (p_idx == 1) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]][[:space:]]+"
+          else if (p_idx == 2) pat = "[[:space:]][[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]][[:space:]]+"
           else pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+"
           rest = line; off = 0; best_s = 0; best_l = 0; best_hd = 0
           while (match(rest, pat)) {
             m_s = off + RSTART; m_l = RLENGTH
+            if (substr(line, 1, m_s - 1) ~ /[[:space:]]#/) break
+            gap = ""
             if (best_s > 0 && m_s > best_s + best_l) {
               gap = substr(line, best_s + best_l, m_s - (best_s + best_l))
               if (index(gap, "#") > 0) break
-              if (p_idx == 1 && trim(gap) != "") break
+              if (p_idx <= 2 && trim(gap) != "") break
+            }
+            seg = substr(line, m_s, m_l)
+            sub(/^[[:space:]]+/, "", seg)
+            cw = length(seg)
+            if (p_idx == 1 && cw < 12) {
+              off = m_s + m_l - 2
+              rest = substr(line, off + 1)
+              continue
             }
             cf = substr(line, m_s + m_l)
             hp = index(cf, "#")
             if (hp > 0) cf = substr(cf, 1, hp - 1)
             gsub(/\((log|log-all)\)/, "", cf)
             cf = trim(cf)
-            chd = (substr(line, m_s, m_l) ~ /[[:space:]]+(IN|OUT|FWD)[[:space:]]+$/) ? 1 : 0
+            chd = (seg ~ /[[:space:]]+(IN|OUT|FWD)[[:space:]]+$/) ? 1 : 0
             if (cf != "" && !(best_s > 0 && best_hd == 1 && chd == 0 && (has_dir_col == 1 || trim(gap) != ""))) {
               best_s = m_s; best_l = m_l; best_hd = chd
             }
-            off = m_s + m_l - 2
+            off = (p_idx == 2) ? (m_s + m_l - 3) : (m_s + m_l - 2)
             rest = substr(line, off + 1)
           }
           if (best_s > 0) break
@@ -3414,7 +3468,7 @@ _ufw_first_blocking_num() {
     events="$(_ufw_emit_tuple_events blocking "$port" "$family")"
   else
   raw_status="$(LC_ALL=C ufw status numbered 2>/dev/null || true)"
-  on_apps="$(_ufw_find_on_apps "$raw_status")"
+  on_apps="$(_ufw_find_on_apps "$raw_status" "$family")"
   events="$(printf '%s\n' "$raw_status" | LC_ALL=C UFW_ON_APPS="$on_apps" awk -v p="$port" -v fam="$family" '
     BEGIN {
       known_on_app[""] = 0
@@ -3539,28 +3593,39 @@ _ufw_first_blocking_num() {
       }
       return 0
     }
-    function split_status_rule(line, res, has_dir_col,    rest, off, best_s, best_l, best_hd, pat, p_idx, m_s, m_l, gap, from_raw, hp, cf, chd) {
-      for (p_idx = 1; p_idx <= 2; p_idx++) {
+    function split_status_rule(line, res, has_dir_col,    rest, off, best_s, best_l, best_hd, pat, p_idx, m_s, m_l, gap, from_raw, hp, cf, chd, seg, cw) {
+      for (p_idx = 1; p_idx <= 3; p_idx++) {
         if (p_idx == 1) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]][[:space:]]+"
+        else if (p_idx == 2) pat = "[[:space:]][[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]][[:space:]]+"
         else pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+"
         rest = line; off = 0; best_s = 0; best_l = 0; best_hd = 0
         while (match(rest, pat)) {
           m_s = off + RSTART; m_l = RLENGTH
+          if (substr(line, 1, m_s - 1) ~ /[[:space:]]#/) break
+          gap = ""
           if (best_s > 0 && m_s > best_s + best_l) {
             gap = substr(line, best_s + best_l, m_s - (best_s + best_l))
             if (index(gap, "#") > 0) break
-            if (p_idx == 1 && trim(gap) != "") break
+            if (p_idx <= 2 && trim(gap) != "") break
+          }
+          seg = substr(line, m_s, m_l)
+          sub(/^[[:space:]]+/, "", seg)
+          cw = length(seg)
+          if (p_idx == 1 && cw < 12) {
+            off = m_s + m_l - 2
+            rest = substr(line, off + 1)
+            continue
           }
           cf = substr(line, m_s + m_l)
           hp = index(cf, "#")
           if (hp > 0) cf = substr(cf, 1, hp - 1)
           gsub(/\((log|log-all)\)/, "", cf)
           cf = trim(cf)
-          chd = (substr(line, m_s, m_l) ~ /[[:space:]]+(IN|OUT|FWD)[[:space:]]+$/) ? 1 : 0
+          chd = (seg ~ /[[:space:]]+(IN|OUT|FWD)[[:space:]]+$/) ? 1 : 0
           if (cf != "" && !(best_s > 0 && best_hd == 1 && chd == 0 && (has_dir_col == 1 || trim(gap) != ""))) {
             best_s = m_s; best_l = m_l; best_hd = chd
           }
-          off = m_s + m_l - 2
+          off = (p_idx == 2) ? (m_s + m_l - 3) : (m_s + m_l - 2)
           rest = substr(line, off + 1)
         }
         if (best_s > 0) break
@@ -4144,7 +4209,7 @@ if fam == "v6":
                 (dapp if dapp != "-" else tmp[2].lower()),
                 tmp[3].lower(),
                 (sapp if sapp != "-" else tmp[4].lower()),
-                tmp[5],
+                tmp[5].lower(),
                 ifstr,
             )
             if ak not in r4_seen:
@@ -4186,7 +4251,7 @@ for tmp, comment_txt in target_rules:
             (dapp if dapp != "-" else dport),
             dst,
             (sapp if sapp != "-" else sport),
-            src,
+            src.lower(),
             ifstr,
         )
         if ak in seen_app_tuples:
@@ -5137,7 +5202,7 @@ ufw_has_anywhere_allow() {
       matches="$(_ufw_emit_tuple_events anywhere "$port" "$family" "$exact_tcp")"
     else
     raw_status="$(LC_ALL=C ufw status 2>/dev/null || true)"
-    on_apps="$(_ufw_find_on_apps "$raw_status")"
+    on_apps="$(_ufw_find_on_apps "$raw_status" "$family")"
     matches="$(printf '%s\n' "$raw_status" | LC_ALL=C UFW_ON_APPS="$on_apps" awk -v p="$port" -v fam="$family" -v exact="$exact_tcp" '
       BEGIN {
         known_on_app[""] = 0
@@ -5246,28 +5311,39 @@ ufw_has_anywhere_allow() {
         }
         return 0
       }
-      function split_status_rule(line, res, has_dir_col,    rest, off, best_s, best_l, best_hd, pat, p_idx, m_s, m_l, gap, from_raw, hp, cf, chd) {
-        for (p_idx = 1; p_idx <= 2; p_idx++) {
+      function split_status_rule(line, res, has_dir_col,    rest, off, best_s, best_l, best_hd, pat, p_idx, m_s, m_l, gap, from_raw, hp, cf, chd, seg, cw) {
+        for (p_idx = 1; p_idx <= 3; p_idx++) {
           if (p_idx == 1) pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]][[:space:]]+"
+          else if (p_idx == 2) pat = "[[:space:]][[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]][[:space:]]+"
           else pat = "[[:space:]]+(ALLOW|DENY|REJECT|LIMIT)([[:space:]]+(IN|OUT|FWD))?[[:space:]]+"
           rest = line; off = 0; best_s = 0; best_l = 0; best_hd = 0
           while (match(rest, pat)) {
             m_s = off + RSTART; m_l = RLENGTH
+            if (substr(line, 1, m_s - 1) ~ /[[:space:]]#/) break
+            gap = ""
             if (best_s > 0 && m_s > best_s + best_l) {
               gap = substr(line, best_s + best_l, m_s - (best_s + best_l))
               if (index(gap, "#") > 0) break
-              if (p_idx == 1 && trim(gap) != "") break
+              if (p_idx <= 2 && trim(gap) != "") break
+            }
+            seg = substr(line, m_s, m_l)
+            sub(/^[[:space:]]+/, "", seg)
+            cw = length(seg)
+            if (p_idx == 1 && cw < 12) {
+              off = m_s + m_l - 2
+              rest = substr(line, off + 1)
+              continue
             }
             cf = substr(line, m_s + m_l)
             hp = index(cf, "#")
             if (hp > 0) cf = substr(cf, 1, hp - 1)
             gsub(/\((log|log-all)\)/, "", cf)
             cf = trim(cf)
-            chd = (substr(line, m_s, m_l) ~ /[[:space:]]+(IN|OUT|FWD)[[:space:]]+$/) ? 1 : 0
+            chd = (seg ~ /[[:space:]]+(IN|OUT|FWD)[[:space:]]+$/) ? 1 : 0
             if (cf != "" && !(best_s > 0 && best_hd == 1 && chd == 0 && (has_dir_col == 1 || trim(gap) != ""))) {
               best_s = m_s; best_l = m_l; best_hd = chd
             }
-            off = m_s + m_l - 2
+            off = (p_idx == 2) ? (m_s + m_l - 3) : (m_s + m_l - 2)
             rest = substr(line, off + 1)
           }
           if (best_s > 0) break
@@ -7497,7 +7573,10 @@ write_apt_sources() {
         esac
         wr_tmp="$(mktemp "$(dirname "$extra_f")/.foxvps.XXXXXX")" || die "创建临时文件失败"
         _MIRROR_STAGE_TMP="$wr_tmp"
-        printf '# Disabled by Foxvps mirror (original backed up)\n' > "$wr_tmp"
+        if ! printf '# Disabled by Foxvps mirror (original backed up)\n' > "$wr_tmp" || [ ! -s "$wr_tmp" ]; then
+          rm -f "$wr_tmp"; _MIRROR_STAGE_TMP=""
+          die "写入 ${extra_f} 暂存文件失败（可能磁盘空间不足）"
+        fi
         chmod --reference="$extra_f" "$wr_tmp" 2>/dev/null || chmod 644 "$wr_tmp" 2>/dev/null || true
         chown --reference="$extra_f" "$wr_tmp" 2>/dev/null || true
         mv -f "$wr_tmp" "$extra_f" || { rm -f "$wr_tmp"; _MIRROR_STAGE_TMP=""; die "写入 ${extra_f} 失败"; }
@@ -7521,37 +7600,41 @@ write_apt_sources() {
     fi
     wr_tmp="$(mktemp "$(dirname "$target_deb822")/.foxvps.XXXXXX")" || die "创建临时文件失败"
     _MIRROR_STAGE_TMP="$wr_tmp"
-    {
-      printf '# Managed by Foxvps mirror (%s)\n' "$mirror_key"
-      printf 'Types: %s\n' "$deb_types"
-      printf 'URIs: %s\n' "$main_uri"
-      printf 'Suites: %s %s-updates %s-backports\n' "$codename" "$codename" "$codename"
-      printf 'Components: %s\n' "$comps"
-      [ -n "$signed_by" ] && printf 'Signed-By: %s\n' "$signed_by"
-      printf '\n'
-      printf 'Types: %s\n' "$deb_types"
-      printf 'URIs: %s\n' "$sec_uri"
-      printf 'Suites: %s-security\n' "$codename"
-      printf 'Components: %s\n' "$comps"
-      [ -n "$signed_by" ] && printf 'Signed-By: %s\n' "$signed_by"
-      if [ -n "$preserved_stanzas" ]; then
-        printf '\n# Preserved non-distro/disabled stanzas\n\n%s\n' "$preserved_stanzas"
-      fi
-    } > "$wr_tmp"
+    if ! {
+      printf '# Managed by Foxvps mirror (%s)\n' "$mirror_key" \
+      && printf 'Types: %s\n' "$deb_types" \
+      && printf 'URIs: %s\n' "$main_uri" \
+      && printf 'Suites: %s %s-updates %s-backports\n' "$codename" "$codename" "$codename" \
+      && printf 'Components: %s\n' "$comps" \
+      && { [ -z "$signed_by" ] || printf 'Signed-By: %s\n' "$signed_by"; } \
+      && printf '\n' \
+      && printf 'Types: %s\n' "$deb_types" \
+      && printf 'URIs: %s\n' "$sec_uri" \
+      && printf 'Suites: %s-security\n' "$codename" \
+      && printf 'Components: %s\n' "$comps" \
+      && { [ -z "$signed_by" ] || printf 'Signed-By: %s\n' "$signed_by"; } \
+      && { [ -z "$preserved_stanzas" ] || printf '\n# Preserved non-distro/disabled stanzas\n\n%s\n' "$preserved_stanzas"; }
+    } > "$wr_tmp" || [ ! -s "$wr_tmp" ]; then
+      rm -f "$wr_tmp"; _MIRROR_STAGE_TMP=""
+      die "写入 ${target_deb822} 暂存文件失败（可能磁盘空间不足）"
+    fi
     if [ -n "$check_dir" ]; then
-      {
-        printf 'Types: %s\n' "$deb_types"
-        printf 'URIs: %s\n' "$main_uri"
-        printf 'Suites: %s %s-updates %s-backports\n' "$codename" "$codename" "$codename"
-        printf 'Components: %s\n' "$comps"
-        [ -n "$signed_by" ] && printf 'Signed-By: %s\n' "$signed_by"
-        printf '\n'
-        printf 'Types: %s\n' "$deb_types"
-        printf 'URIs: %s\n' "$sec_uri"
-        printf 'Suites: %s-security\n' "$codename"
-        printf 'Components: %s\n' "$comps"
-        [ -n "$signed_by" ] && printf 'Signed-By: %s\n' "$signed_by"
-      } > "${check_dir}/foxvps-mirror.sources"
+      if ! {
+        printf 'Types: %s\n' "$deb_types" \
+        && printf 'URIs: %s\n' "$main_uri" \
+        && printf 'Suites: %s %s-updates %s-backports\n' "$codename" "$codename" "$codename" \
+        && printf 'Components: %s\n' "$comps" \
+        && { [ -z "$signed_by" ] || printf 'Signed-By: %s\n' "$signed_by"; } \
+        && printf '\n' \
+        && printf 'Types: %s\n' "$deb_types" \
+        && printf 'URIs: %s\n' "$sec_uri" \
+        && printf 'Suites: %s-security\n' "$codename" \
+        && printf 'Components: %s\n' "$comps" \
+        && { [ -z "$signed_by" ] || printf 'Signed-By: %s\n' "$signed_by"; }
+      } > "${check_dir}/foxvps-mirror.sources" || [ ! -s "${check_dir}/foxvps-mirror.sources" ]; then
+        rm -f "$wr_tmp" "${check_dir}/foxvps-mirror.sources"; _MIRROR_STAGE_TMP=""
+        die "写入软件源校验暂存文件失败（可能磁盘空间不足）"
+      fi
     fi
     if [ -n "$preserved_stanzas" ]; then
       warn "检测到 ${target_deb822} 包含非发行版或已禁用源段，已原样保留；如为旧自定义镜像请手动清理"
@@ -7566,16 +7649,22 @@ write_apt_sources() {
     _MIRROR_STAGE_TMP=""
     if [ -f /etc/apt/sources.list ] && grep -qE '^[[:space:]]*deb(-src)?[[:space:]]' /etc/apt/sources.list 2>/dev/null; then
       # 逐行精准判断：仅注释发行版官方/镜像源行，原样保留任何第三方 deb 行
-      local sl_tmp sl_line
+      local sl_tmp sl_line sl_write_ok=1
       sl_tmp="$(mktemp "/etc/apt/.foxvps.XXXXXX")" || die "创建临时文件失败"
       _MIRROR_STAGE_TMP="$sl_tmp"
-      while IFS= read -r sl_line || [ -n "$sl_line" ]; do
-        if [[ "$sl_line" =~ ^[[:space:]]*deb(-src)?[[:space:]] ]] && is_distro_apt_line "$sl_line" "$os_id" "$codename"; then
-          printf '# [Foxvps mirror] %s\n' "$sl_line" >> "$sl_tmp"
-        else
-          printf '%s\n' "$sl_line" >> "$sl_tmp"
-        fi
-      done < /etc/apt/sources.list
+      if ! {
+        while IFS= read -r sl_line || [ -n "$sl_line" ]; do
+          if [[ "$sl_line" =~ ^[[:space:]]*deb(-src)?[[:space:]] ]] && is_distro_apt_line "$sl_line" "$os_id" "$codename"; then
+            printf '# [Foxvps mirror] %s\n' "$sl_line" || { sl_write_ok=0; break; }
+          else
+            printf '%s\n' "$sl_line" || { sl_write_ok=0; break; }
+          fi
+        done < /etc/apt/sources.list
+        [ "$sl_write_ok" -eq 1 ]
+      } > "$sl_tmp" || [ ! -s "$sl_tmp" ]; then
+        rm -f "$sl_tmp"; _MIRROR_STAGE_TMP=""
+        die "写入 /etc/apt/sources.list 暂存文件失败（可能磁盘空间不足）"
+      fi
       chmod --reference=/etc/apt/sources.list "$sl_tmp" 2>/dev/null || chmod 644 "$sl_tmp" 2>/dev/null || true
       chown --reference=/etc/apt/sources.list "$sl_tmp" 2>/dev/null || true
       mv -f "$sl_tmp" /etc/apt/sources.list || { rm -f "$sl_tmp"; _MIRROR_STAGE_TMP=""; die "更新 /etc/apt/sources.list 失败"; }
@@ -7595,26 +7684,44 @@ write_apt_sources() {
     fi
     wr_tmp="$(mktemp "/etc/apt/.foxvps.XXXXXX")" || die "创建临时文件失败"
     _MIRROR_STAGE_TMP="$wr_tmp"
-    cat > "$wr_tmp" << EOF
+    if ! cat > "$wr_tmp" << EOF
 # Managed by Foxvps mirror (${mirror_key})
 deb ${main_uri} ${codename} ${comps}
 deb ${main_uri} ${codename}-updates ${comps}
 deb ${main_uri} ${codename}-backports ${comps}
 deb ${sec_uri} ${codename}-security ${comps}
 EOF
+    then
+      rm -f "$wr_tmp"; _MIRROR_STAGE_TMP=""
+      die "写入 /etc/apt/sources.list 暂存文件失败（可能磁盘空间不足）"
+    fi
+    if [ ! -s "$wr_tmp" ]; then
+      rm -f "$wr_tmp"; _MIRROR_STAGE_TMP=""
+      die "写入 /etc/apt/sources.list 暂存文件失败（内容为空）"
+    fi
     if [ "$has_distro_src" -eq 1 ]; then
-      cat >> "$wr_tmp" << EOF
+      if ! cat >> "$wr_tmp" << EOF
 deb-src ${main_uri} ${codename} ${comps}
 deb-src ${main_uri} ${codename}-updates ${comps}
 deb-src ${main_uri} ${codename}-backports ${comps}
 deb-src ${sec_uri} ${codename}-security ${comps}
 EOF
+      then
+        rm -f "$wr_tmp"; _MIRROR_STAGE_TMP=""
+        die "追加 /etc/apt/sources.list deb-src 暂存内容失败（可能磁盘空间不足）"
+      fi
     fi
     if [ -n "$check_dir" ]; then
-      cp -f "$wr_tmp" "${check_dir}/foxvps-mirror.list"
+      if ! cp -f "$wr_tmp" "${check_dir}/foxvps-mirror.list" || [ ! -s "${check_dir}/foxvps-mirror.list" ]; then
+        rm -f "$wr_tmp" "${check_dir}/foxvps-mirror.list"; _MIRROR_STAGE_TMP=""
+        die "写入软件源校验暂存文件失败（可能磁盘空间不足）"
+      fi
     fi
     if [ -n "$preserved" ]; then
-      printf '\n# Preserved non-distro entries\n%s' "$preserved" >> "$wr_tmp"
+      if ! printf '\n# Preserved non-distro entries\n%s' "$preserved" >> "$wr_tmp"; then
+        rm -f "$wr_tmp"; _MIRROR_STAGE_TMP=""
+        die "追加保留的第三方源条目失败（可能磁盘空间不足）"
+      fi
       warn "检测到 /etc/apt/sources.list 包含非标准发行版或第三方条目，已原样保留；如为多架构或旧自定义镜像请检查是否与新源重复"
     fi
     if [ -f /etc/apt/sources.list ]; then
@@ -7759,7 +7866,7 @@ cmd_mirror() {
     die "保存原始软件源备份失败，未修改系统软件源"
   fi
   apt_mutated=1
-  mkdir -p "${tmp_prev}/check.d"
+  mkdir -p "${tmp_prev}/check.d" || die "创建软件源校验临时目录失败"
   write_apt_sources "$os_id" "$codename" "$arch" "$target" "$scheme" "${tmp_prev}/check.d"
 
   info "正在使用新源校验 apt-get update..."
