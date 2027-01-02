@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foxvps v2.5.39 — 2027 Linux VPS 自动检测与一键配置脚本
+# Foxvps v2.5.40 — 2027 Linux VPS 自动检测与一键配置脚本
 # 适用系统：Debian 12 / 13、Ubuntu 24.04 / 26.04 LTS
 # 仓库地址：https://github.com/Foxmori-Official/Foxvps
 #
@@ -16,7 +16,7 @@ fi
 export LC_MESSAGES=C
 export LC_COLLATE=C
 
-VERSION="2.5.39"
+VERSION="2.5.40"
 APT_NET_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1)
 CURL_HTTPS_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
 REPO_RAW_URL="https://raw.githubusercontent.com/Foxmori-Official/Foxvps/main/foxvps.sh"
@@ -395,13 +395,23 @@ ascii_lower() {
 }
 
 normalize_client_ip() {
-  local raw="${1:-}" out=""
+  local raw="${1:-}" base="" zone="" out=""
   [ -n "$raw" ] || return 0
-  if [[ "$raw" =~ ^::[fF]{4}:([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+  if [[ "$raw" == *%* ]]; then
+    base="${raw%%\%*}"
+    zone="${raw#*\%}"
+    if [[ "$base" != *:* ]] || [[ ! "$zone" =~ ^[A-Za-z0-9._-]+$ ]]; then
+      printf '%s' "$raw"
+      return 0
+    fi
+  else
+    base="$raw"
+  fi
+  if [[ "$base" =~ ^::[fF]{4}:([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
     printf '%s' "${BASH_REMATCH[1]}"
     return 0
   fi
-  if [[ "$raw" == *:* ]]; then
+  if [[ "$base" == *:* ]]; then
     if command -v python3 >/dev/null 2>&1; then
       out="$(python3 -c '
 import ipaddress, sys
@@ -410,12 +420,16 @@ try:
     print(str(a.ipv4_mapped or a))
 except Exception:
     print(sys.argv[1])
-' "$raw" 2>/dev/null || printf '%s' "$raw")"
-      printf '%s' "$out"
+' "$base" 2>/dev/null || printf '%s' "$base")"
+      if [ -n "$zone" ] && [[ "$out" == *:* ]]; then
+        printf '%s%%%s' "$out" "$zone"
+      else
+        printf '%s' "$out"
+      fi
       return 0
     fi
     local words="" w1 w2 w3 w4 w5 w6 w7 w8
-    if words="$(_ipv6_expand_words_awk "$raw")"; then
+    if words="$(_ipv6_expand_words_awk "$base")"; then
       read -r w1 w2 w3 w4 w5 w6 w7 w8 <<< "$words"
       if [ "$w1" = "0" ] && [ "$w2" = "0" ] && [ "$w3" = "0" ] && [ "$w4" = "0" ] && [ "$w5" = "0" ] && [ "$w6" = "65535" ]; then
         printf '%d.%d.%d.%d' "$(( w7 / 256 ))" "$(( w7 % 256 ))" "$(( w8 / 256 ))" "$(( w8 % 256 ))"
@@ -524,8 +538,14 @@ _ipv6_expand_words_awk() {
 }
 
 is_valid_ip() {
-  local ip="${1:-}"
+  local ip="${1:-}" base="" zone=""
   [ -n "$ip" ] || return 1
+  if [[ "$ip" == *%* ]]; then
+    base="${ip%%\%*}"
+    zone="${ip#*\%}"
+    [[ "$base" == *:* ]] && [[ "$zone" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+    ip="$base"
+  fi
   if command -v python3 >/dev/null 2>&1; then
     python3 -c 'import ipaddress, sys; ipaddress.ip_address(sys.argv[1])' "$ip" >/dev/null 2>&1
     return $?
@@ -544,6 +564,7 @@ is_loopback_ip() {
   local norm words w1 w2 w3 w4 w5 w6 w7 w8
   norm="$(normalize_client_ip "${1:-}")"
   is_valid_ip "$norm" || return 1
+  norm="${norm%%\%*}"
   if command -v python3 >/dev/null 2>&1; then
     python3 -c '
 import ipaddress, sys
@@ -589,7 +610,7 @@ detect_ssh_client_ip() {
 }
 
 replace_file_atomic() (
-  local target="$1" src_tmp="$2" dir stage=""
+  local target="$1" src_tmp="$2" dir stage="" staged=0
   trap 'rm -f "${stage:-}"' EXIT
   trap 'rm -f "${stage:-}"; exit 130' INT
   trap 'rm -f "${stage:-}"; exit 143' TERM
@@ -597,6 +618,7 @@ replace_file_atomic() (
   dir="$(dirname "$target")"
   if stage="$(mktemp "${dir}/.$(basename "$target").foxvps.XXXXXX" 2>/dev/null)"; then
     if cp -f "$src_tmp" "$stage" 2>/dev/null; then
+      staged=1
       chmod --reference="$target" "$stage" 2>/dev/null || chmod 644 "$stage" 2>/dev/null || true
       chown --reference="$target" "$stage" 2>/dev/null || true
       if mv -f "$stage" "$target" 2>/dev/null; then
@@ -604,13 +626,22 @@ replace_file_atomic() (
         return 0
       fi
     fi
-    rm -f "$stage"
-    stage=""
   fi
   if [ ! -L "$target" ] && [ -f "$target" ] && command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$target" 2>/dev/null; then
-    cat "$src_tmp" > "$target" 2>/dev/null
-    return $?
+    if [ "$staged" -eq 1 ]; then
+      if cat "$stage" > "$target" 2>/dev/null; then
+        rm -f "$stage"
+        stage=""
+        return 0
+      fi
+    elif [ -z "$stage" ]; then
+      if cat "$src_tmp" > "$target" 2>/dev/null; then
+        return 0
+      fi
+    fi
   fi
+  rm -f "${stage:-}"
+  stage=""
   return 1
 )
 
@@ -684,10 +715,8 @@ restore_file_atomic() (
         tmp=""
         return 0
       fi
-    elif [ -f "$src" ]; then
+    elif [ -z "$tmp" ] && [ -f "$src" ]; then
       if cat "$src" > "$target" 2>/dev/null; then
-        rm -f "${tmp:-}"
-        tmp=""
         return 0
       fi
     fi
@@ -2520,6 +2549,8 @@ cmd_auto() {
 
   take_snapshot
   trap 'cleanup_snapshot_if_idle' EXIT
+  trap 'trap "" INT TERM; cleanup_snapshot_if_idle; exit 130' INT
+  trap 'trap "" INT TERM; cleanup_snapshot_if_idle; exit 143' TERM
 
   _auto_run_mem() {
     local avail_now need_mb
@@ -2585,7 +2616,7 @@ cmd_auto() {
     (cmd_bbr) || { warn "启用 BBR 失败，请检查内核支持"; auto_warns=$(( auto_warns + 1 )); }
   fi
 
-  trap - EXIT
+  trap - EXIT INT TERM
   cleanup_snapshot_if_idle
   if [ "$auto_warns" -gt 0 ]; then
     printf '\n%s=== 一键初始化已完成（有 %s 项警告，请查看上方日志）===%s\n' "$_c_yellow" "$auto_warns" "$_c_reset"
@@ -2838,13 +2869,39 @@ ufw_ipv6_enabled() {
 
 ufw_src_matches_ip() {
   local cip rsrc="$2" mode="${3:-deny}" rsrc_l rc=0
+  local ip_base="" ip_zone="" pat_base="" pat_zone="" addr_part="" pfx=""
   cip="$(normalize_client_ip "$1")"
   rsrc_l="$(ascii_lower "$rsrc")"
   case "$rsrc_l" in
     ""|any|anywhere|0.0.0.0/0|::/0) return 0 ;;
   esac
   [ -n "$cip" ] || return 1
-  [ "$cip" = "$rsrc" ] && return 0
+  if [[ "$cip" == *%* ]]; then
+    ip_base="${cip%%\%*}"
+    ip_zone="${cip#*\%}"
+  else
+    ip_base="$cip"
+  fi
+  pat_base="$rsrc"
+  if [[ "$pat_base" == */* ]]; then
+    pfx="${pat_base#*/}"
+    addr_part="${pat_base%%/*}"
+    if [[ "$addr_part" == *%* ]]; then
+      pat_zone="${addr_part#*\%}"
+      pat_base="${addr_part%%\%*}/${pfx}"
+    fi
+  elif [[ "$pat_base" == *%* ]]; then
+    pat_zone="${pat_base#*\%}"
+    pat_base="${pat_base%%\%*}"
+  fi
+  if [ -n "$pat_zone" ]; then
+    if [ -n "$ip_zone" ]; then
+      [ "$ip_zone" = "$pat_zone" ] || return 1
+    elif [ "$mode" = "allow" ]; then
+      return 1
+    fi
+  fi
+  [ "$ip_base" = "$pat_base" ] && return 0
   if command -v python3 >/dev/null 2>&1; then
     python3 -c '
 import ipaddress, sys
@@ -2858,7 +2915,7 @@ hit = (addr.version == net.version and addr in net) or (raw_addr.version == net.
 if not hit and addr.version == 4 and net.version == 6 and net.prefixlen > 0 and net.overlaps(ipaddress.IPv6Network("::ffff:0:0/96")):
     hit = (ipaddress.IPv6Address("::ffff:" + str(addr)) in net)
 sys.exit(0 if hit else 1)
-' "$cip" "$rsrc" >/dev/null 2>&1 || rc=$?
+' "$ip_base" "$pat_base" >/dev/null 2>&1 || rc=$?
     case "$rc" in
       0) return 0 ;;
       1) return 1 ;;
@@ -2868,7 +2925,7 @@ sys.exit(0 if hit else 1)
   if [ "$mode" = "allow" ]; then
     return 1
   fi
-  [[ "$rsrc" == */* ]] || [[ "$rsrc" == *:* ]]
+  [[ "$pat_base" == */* ]] || [[ "$pat_base" == *:* ]]
 }
 
 _ufw_app_covers_port() {
@@ -3318,7 +3375,13 @@ ufw_has_scoped_allow() {
     is_valid_ip "$_lip" && local_ip="$_lip"
   fi
   if [ "$cip_same_fam" -eq 1 ] && command -v ip >/dev/null 2>&1; then
-    route_dev="$(LC_ALL=C ip -o route get "$cip" 2>/dev/null | awk '{for (i=1; i<NF; i++) if ($i=="dev") {print $(i+1); exit}}' || true)"
+    if [[ "$cip" == *%* ]]; then
+      local _cip_addr="${cip%%\%*}" _cip_zone="${cip#*\%}"
+      route_dev="$(LC_ALL=C ip -6 -o route get "$_cip_addr" oif "$_cip_zone" 2>/dev/null | awk '{for (i=1; i<NF; i++) if ($i=="dev") {print $(i+1); exit}}' || true)"
+      [ -n "$route_dev" ] || route_dev="$_cip_zone"
+    else
+      route_dev="$(LC_ALL=C ip -o route get "$cip" 2>/dev/null | awk '{for (i=1; i<NF; i++) if ($i=="dev") {print $(i+1); exit}}' || true)"
+    fi
   fi
   if ufw_is_active; then
     if _ufw_can_use_user_rules "$family"; then
@@ -4539,12 +4602,26 @@ def src_matches(client_ip, rsrc):
         return True
     if not client_ip:
         return False
-    if client_ip == rsrc:
+    ip_base, ip_zone = (client_ip.split("%", 1) if "%" in client_ip else (client_ip, ""))
+    if "/" in rsrc:
+        addr_part, pfx = rsrc.split("/", 1)
+        if "%" in addr_part:
+            pat_addr, pat_zone = addr_part.split("%", 1)
+            pat_base = f"{pat_addr}/{pfx}"
+        else:
+            pat_base, pat_zone = rsrc, ""
+    elif "%" in rsrc:
+        pat_base, pat_zone = rsrc.split("%", 1)
+    else:
+        pat_base, pat_zone = rsrc, ""
+    if pat_zone and ip_zone and ip_zone != pat_zone:
+        return False
+    if ip_base == pat_base:
         return True
     try:
-        raw_addr = ipaddress.ip_address(client_ip)
+        raw_addr = ipaddress.ip_address(ip_base)
         addr = getattr(raw_addr, "ipv4_mapped", None) or raw_addr
-        net = ipaddress.ip_network(rsrc, strict=False)
+        net = ipaddress.ip_network(pat_base, strict=False)
     except (ValueError, TypeError):
         return True
     hit = (addr.version == net.version and addr in net) or (raw_addr.version == net.version and raw_addr in net)
@@ -5158,12 +5235,12 @@ cmd_ufw() {
     if is_valid_port "$p"; then
       p_scope=""
       if ! p_scope="$(_ufw_plan_ssh_port_scope "$p")"; then
-        trap - INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt
+        trap "" INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM
         die "检测到 SSH 端口 ${p}/tcp 的跨族或作用域防火墙冲突，已中止启用并回滚本次 UFW 改动"
       fi
       if [ "$p_scope" != "SKIP" ]; then
         if ! ufw_allow_ssh_port "$p" "$p_scope"; then
-          trap - INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt
+          trap "" INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM
           die "UFW 放行 SSH 端口 ${p} 失败，已中止启用并回滚本次 UFW 改动"
         fi
         ufw_mutated=1
@@ -5172,16 +5249,16 @@ cmd_ufw() {
     fi
   done
   if [ "$allowed_ssh" -lt 1 ]; then
-    trap - INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt
+    trap "" INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM
     die "未能放行任何有效 SSH 端口，已中止启用 UFW"
   fi
   ufw_mutated=1
   if ! ufw default deny incoming >/dev/null; then
-    trap - INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt
+    trap "" INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM
     die "设置 UFW 默认入站策略失败，已回滚本次 UFW 改动"
   fi
   if ! ufw default allow outgoing >/dev/null; then
-    trap - INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt
+    trap "" INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM
     die "设置 UFW 默认出站策略失败，已回滚本次 UFW 改动"
   fi
 
@@ -5216,7 +5293,7 @@ cmd_ufw() {
   fi
   ufw_mutated=1
   if ! ufw --force enable >/dev/null; then
-    trap - INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt
+    trap "" INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM
     if [ "$ipv6_disabled_mismatch" -eq 1 ]; then
       die "UFW 启用失败（内核已禁用 IPv6，请先将 ${UFW_DEFAULT_CONF} 中的 IPV6 改为 no 后重试），已回滚本次 UFW 改动"
     fi
@@ -5224,7 +5301,7 @@ cmd_ufw() {
   fi
   if [ "$was_active" -eq 0 ]; then
     if ! { mkdir -p "$STATE_DIR" && : > "$UFW_OWNED"; }; then
-      trap - INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt
+      trap "" INT TERM; _rollback_cmd_ufw_attempt; unset -f _rollback_cmd_ufw_attempt; trap - INT TERM
       die "写入归属标记 ${UFW_OWNED} 失败，已回滚本次 UFW 改动"
     fi
   fi
@@ -5923,13 +6000,13 @@ cmd_ssh_port() {
   trap 'trap "" INT TERM; _rollback_ssh_port_attempt; [ "${ssh_mutated:-0}" -eq 1 ] && { restart_ssh_daemon "${sock_was_active:-0}" || true; }; rm -rf "${port_tmp:-}"; unset -f _rollback_ssh_port_attempt; exit 143' TERM
 
   if [ -f "$SSH_PORT_CONF" ] || [ -L "$SSH_PORT_CONF" ]; then
-    had_conf=1; cp -a "$SSH_PORT_CONF" "${port_tmp}/port.conf" || { trap - INT TERM; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"; cleanup_snapshot_if_idle; die "备份 ${SSH_PORT_CONF} 失败"; }
+    had_conf=1; cp -a "$SSH_PORT_CONF" "${port_tmp}/port.conf" || { trap "" INT TERM; rm -rf "$port_tmp"; cleanup_snapshot_if_idle; unset -f _rollback_ssh_port_attempt; trap - INT TERM; die "备份 ${SSH_PORT_CONF} 失败"; }
   fi
   if [ -f "$SSH_SOCKET_DROPIN" ] || [ -L "$SSH_SOCKET_DROPIN" ]; then
-    had_sock=1; cp -a "$SSH_SOCKET_DROPIN" "${port_tmp}/sock.conf" || { trap - INT TERM; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"; cleanup_snapshot_if_idle; die "备份 ${SSH_SOCKET_DROPIN} 失败"; }
+    had_sock=1; cp -a "$SSH_SOCKET_DROPIN" "${port_tmp}/sock.conf" || { trap "" INT TERM; rm -rf "$port_tmp"; cleanup_snapshot_if_idle; unset -f _rollback_ssh_port_attempt; trap - INT TERM; die "备份 ${SSH_SOCKET_DROPIN} 失败"; }
   fi
   if [ -f "$SSH_SOCKET_DROPIN_LEGACY" ] || [ -L "$SSH_SOCKET_DROPIN_LEGACY" ]; then
-    had_leg_sock=1; cp -a "$SSH_SOCKET_DROPIN_LEGACY" "${port_tmp}/sock_leg.conf" || { trap - INT TERM; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"; cleanup_snapshot_if_idle; die "备份 ${SSH_SOCKET_DROPIN_LEGACY} 失败"; }
+    had_leg_sock=1; cp -a "$SSH_SOCKET_DROPIN_LEGACY" "${port_tmp}/sock_leg.conf" || { trap "" INT TERM; rm -rf "$port_tmp"; cleanup_snapshot_if_idle; unset -f _rollback_ssh_port_attempt; trap - INT TERM; die "备份 ${SSH_SOCKET_DROPIN_LEGACY} 失败"; }
   fi
 
   local check_v4_fallback=0 trusted_pids_nv4="" sock_v4_ports=" " _op_nv4
@@ -6000,20 +6077,20 @@ cmd_ssh_port() {
   mkdir -p "$BACKUP_DIR"
   if [ ! -e "$SSH_PORT_BACKUP" ] && [ ! -L "$SSH_PORT_BACKUP" ] && [ ! -e "${SSH_PORT_BACKUP}.absent" ]; then
     if [ "$had_conf" -eq 1 ]; then
-      backup_file_atomic "$SSH_PORT_CONF" "$SSH_PORT_BACKUP" || { trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"; die "保存首次 SSH 端口备份失败"; }
+      backup_file_atomic "$SSH_PORT_CONF" "$SSH_PORT_BACKUP" || { trap "" INT TERM; _rollback_ssh_port_attempt; rm -rf "$port_tmp"; unset -f _rollback_ssh_port_attempt; trap - INT TERM; die "保存首次 SSH 端口备份失败"; }
     else
-      : > "${SSH_PORT_BACKUP}.absent" || { trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"; die "保存首次 SSH 端口空标记失败"; }
+      : > "${SSH_PORT_BACKUP}.absent" || { trap "" INT TERM; _rollback_ssh_port_attempt; rm -rf "$port_tmp"; unset -f _rollback_ssh_port_attempt; trap - INT TERM; die "保存首次 SSH 端口空标记失败"; }
     fi
     created_port_bak=1
   fi
   if [ ! -e "$SSH_SOCKET_BACKUP" ] && [ ! -L "$SSH_SOCKET_BACKUP" ] && [ ! -e "${SSH_SOCKET_BACKUP}.absent" ]; then
     if [ "$had_sock" -eq 1 ]; then
-      backup_file_atomic "$SSH_SOCKET_DROPIN" "$SSH_SOCKET_BACKUP" || { trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"; die "保存首次 ssh.socket 备份失败"; }
+      backup_file_atomic "$SSH_SOCKET_DROPIN" "$SSH_SOCKET_BACKUP" || { trap "" INT TERM; _rollback_ssh_port_attempt; rm -rf "$port_tmp"; unset -f _rollback_ssh_port_attempt; trap - INT TERM; die "保存首次 ssh.socket 备份失败"; }
     elif [ "$had_leg_sock" -eq 1 ]; then
       { backup_file_atomic "$SSH_SOCKET_DROPIN_LEGACY" "$SSH_SOCKET_BACKUP" && : > "${SSH_SOCKET_BACKUP}.legacy"; } \
-        || { rm -f "$SSH_SOCKET_BACKUP" "${SSH_SOCKET_BACKUP}.legacy"; trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"; die "保存首次 ssh.socket 旧备份失败"; }
+        || { trap "" INT TERM; rm -f "$SSH_SOCKET_BACKUP" "${SSH_SOCKET_BACKUP}.legacy"; _rollback_ssh_port_attempt; rm -rf "$port_tmp"; unset -f _rollback_ssh_port_attempt; trap - INT TERM; die "保存首次 ssh.socket 旧备份失败"; }
     else
-      : > "${SSH_SOCKET_BACKUP}.absent" || { trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"; die "保存首次 ssh.socket 空标记失败"; }
+      : > "${SSH_SOCKET_BACKUP}.absent" || { trap "" INT TERM; _rollback_ssh_port_attempt; rm -rf "$port_tmp"; unset -f _rollback_ssh_port_attempt; trap - INT TERM; die "保存首次 ssh.socket 空标记失败"; }
     fi
     created_sock_bak=1
   fi
@@ -6037,19 +6114,19 @@ cmd_ssh_port() {
   if ufw_is_active; then
     local ufw_scope=""
     if ! ufw_scope="$(_ufw_plan_ssh_port_scope "$port")"; then
-      trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"
+      trap "" INT TERM; _rollback_ssh_port_attempt; rm -rf "$port_tmp"; unset -f _rollback_ssh_port_attempt; trap - INT TERM
       die "检测到 SSH 端口 ${port}/tcp 的跨族或作用域防火墙冲突，已中止修改（请手动核对 ufw status numbered）"
     fi
     if [ "$ufw_scope" = "SKIP" ]; then
       info "UFW 已存在未被遮蔽的 ${port}/tcp 放行规则，或已保留现有作用域/显式拒绝限制，跳过新增放行"
     else
       if ! mkdir -p "${port_tmp}/ufw" || ! _ufw_stage_files "${port_tmp}/ufw"; then
-        trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"
+        trap "" INT TERM; _rollback_ssh_port_attempt; rm -rf "$port_tmp"; unset -f _rollback_ssh_port_attempt; trap - INT TERM
         die "暂存 UFW 规则文件失败，已中止修改"
       fi
       ufw_staged=1
       if ! ufw_allow_ssh_port "$port" "$ufw_scope"; then
-        trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"
+        trap "" INT TERM; _rollback_ssh_port_attempt; rm -rf "$port_tmp"; unset -f _rollback_ssh_port_attempt; trap - INT TERM
         die "UFW 放行新端口 ${port} 失败"
       fi
       ufw_mutated=1
@@ -6086,7 +6163,7 @@ cmd_ssh_port() {
     rm -f "$SSH_PORT_CONF"
   else
     if ! printf 'Port %s\n' "$port" | write_file_atomic "$SSH_PORT_CONF" 644; then
-      trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"
+      trap "" INT TERM; _rollback_ssh_port_attempt; rm -rf "$port_tmp"; unset -f _rollback_ssh_port_attempt; trap - INT TERM
       die "写入 ${SSH_PORT_CONF} 失败"
     fi
   fi
@@ -6136,7 +6213,7 @@ ListenStream=
 ListenStream=${port}
 EOF
         then
-          trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"
+          trap "" INT TERM; _rollback_ssh_port_attempt; rm -rf "$port_tmp"; unset -f _rollback_ssh_port_attempt; trap - INT TERM
           die "写入 ${SSH_SOCKET_DROPIN} 失败"
         fi
       else
@@ -6146,7 +6223,7 @@ ListenStream=
 ListenStream=0.0.0.0:${port}
 EOF
         then
-          trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"
+          trap "" INT TERM; _rollback_ssh_port_attempt; rm -rf "$port_tmp"; unset -f _rollback_ssh_port_attempt; trap - INT TERM
           die "写入 ${SSH_SOCKET_DROPIN} 失败"
         fi
       fi
@@ -6172,7 +6249,7 @@ EOF
           done < <(printf '%s' "$sock_v6_ips" | awk '!seen[$0]++')
         fi
       } | write_file_atomic "$SSH_SOCKET_DROPIN" 644; then
-        trap - INT TERM; _rollback_ssh_port_attempt; unset -f _rollback_ssh_port_attempt; rm -rf "$port_tmp"
+        trap "" INT TERM; _rollback_ssh_port_attempt; rm -rf "$port_tmp"; unset -f _rollback_ssh_port_attempt; trap - INT TERM
         die "写入 ${SSH_SOCKET_DROPIN} 失败"
       fi
     fi
@@ -6182,23 +6259,21 @@ EOF
 
   if ! sshd -t 2>&1; then
     warn "sshd 配置语法校验失败，正在自动还原..."
+    trap "" INT TERM
     _rollback_ssh_port_attempt
-    trap 'rm -rf "${port_tmp:-}"; exit 130' INT
-    trap 'rm -rf "${port_tmp:-}"; exit 143' TERM
-    unset -f _rollback_ssh_port_attempt
     rm -rf "$port_tmp"
+    unset -f _rollback_ssh_port_attempt
     trap - INT TERM
     die "SSH 端口未修改"
   fi
 
   if ! restart_ssh_daemon "$sock_was_active"; then
     warn "重启 SSH 服务失败，正在自动还原旧端口配置..."
+    trap "" INT TERM
     _rollback_ssh_port_attempt
     restart_ssh_daemon "$sock_was_active" || true
-    trap 'rm -rf "${port_tmp:-}"; exit 130' INT
-    trap 'rm -rf "${port_tmp:-}"; exit 143' TERM
-    unset -f _rollback_ssh_port_attempt
     rm -rf "$port_tmp"
+    unset -f _rollback_ssh_port_attempt
     trap - INT TERM
     die "SSH 端口修改失败，已尝试还原"
   fi
@@ -6213,12 +6288,11 @@ EOF
     ok "SSH 已在端口 ${port} 监听"
   else
     warn "未检测到 sshd/systemd 在预期地址端口 :${port}（need_v4=${need_v4}）监听，正在自动还原旧配置..."
+    trap "" INT TERM
     _rollback_ssh_port_attempt
     restart_ssh_daemon "$sock_was_active" || true
-    trap 'rm -rf "${port_tmp:-}"; exit 130' INT
-    trap 'rm -rf "${port_tmp:-}"; exit 143' TERM
-    unset -f _rollback_ssh_port_attempt
     rm -rf "$port_tmp"
+    unset -f _rollback_ssh_port_attempt
     trap - INT TERM
     die "SSH 端口修改未生效，已自动还原"
   fi
@@ -6262,12 +6336,38 @@ extract_ssh_key_blob() {
 
 ssh_host_matches_single() {
   local ip hpat="$2" mode="${3:-allow}" rc=0
+  local ip_base="" ip_zone="" pat_base="" pat_zone="" addr_part="" pfx=""
   ip="$(normalize_client_ip "$1")"
   [ "$hpat" = "*" ] && return 0
   if [ -z "$ip" ]; then
     [ "$mode" = "deny" ] && return 0 || return 1
   fi
-  if [[ "$hpat" == */* ]] || { [[ "$hpat" == *:* ]] && [[ "$hpat" != *[\*\?]* ]]; }; then
+  if [[ "$ip" == *%* ]]; then
+    ip_base="${ip%%\%*}"
+    ip_zone="${ip#*\%}"
+  else
+    ip_base="$ip"
+  fi
+  pat_base="$hpat"
+  if [[ "$pat_base" == */* ]]; then
+    pfx="${pat_base#*/}"
+    addr_part="${pat_base%%/*}"
+    if [[ "$addr_part" == *%* ]]; then
+      pat_zone="${addr_part#*\%}"
+      pat_base="${addr_part%%\%*}/${pfx}"
+    fi
+  elif [[ "$pat_base" == *%* ]]; then
+    pat_zone="${pat_base#*\%}"
+    pat_base="${pat_base%%\%*}"
+  fi
+  if [ -n "$pat_zone" ]; then
+    if [ -n "$ip_zone" ]; then
+      [ "$ip_zone" = "$pat_zone" ] || return 1
+    elif [ "$mode" = "allow" ]; then
+      return 1
+    fi
+  fi
+  if [[ "$pat_base" == */* ]] || { [[ "$pat_base" == *:* ]] && [[ "$pat_base" != *[\*\?]* ]]; }; then
     if command -v python3 >/dev/null 2>&1; then
     python3 -c '
 import ipaddress, sys
@@ -6282,7 +6382,7 @@ hit = (addr.version == net.version and addr in net) or (raw_addr.version == net.
 if not hit and addr.version == 4 and net.version == 6 and net.prefixlen > 0 and net.overlaps(ipaddress.IPv6Network("::ffff:0:0/96")):
     hit = (ipaddress.IPv6Address("::ffff:" + str(addr)) in net)
 sys.exit(0 if hit else 1)
-' "$ip" "$hpat" >/dev/null 2>&1 || rc=$?
+' "$ip_base" "$pat_base" >/dev/null 2>&1 || rc=$?
       case "$rc" in
         0) return 0 ;;
         1) return 1 ;;
@@ -6292,13 +6392,13 @@ sys.exit(0 if hit else 1)
       [ "$mode" = "deny" ] && return 0 || return 1
     fi
   fi
-  if [[ "$hpat" =~ [a-zA-Z] ]] && [[ "$hpat" != *:* ]]; then
+  if [[ "$pat_base" =~ [a-zA-Z] ]] && [[ "$pat_base" != *:* ]]; then
     [ "$mode" = "deny" ] && return 0 || return 1
   fi
-  if [[ "$hpat" == *:* ]] && [[ "$ip" == *:* ]] && ! command -v python3 >/dev/null 2>&1; then
+  if [[ "$pat_base" == *:* ]] && [[ "$ip_base" == *:* ]] && ! command -v python3 >/dev/null 2>&1; then
     [ "$mode" = "deny" ] && return 0 || return 1
   fi
-  [[ "$ip" == $hpat ]]
+  [[ "$ip_base" == $pat_base ]]
 }
 
 ssh_host_matches_list() {
@@ -6311,8 +6411,10 @@ ssh_host_matches_list() {
     neg_mode="allow"
   fi
   for sub in "${parts[@]}"; do
-    sub="${sub#"${sub%%[![:space:]]*}"}"
-    sub="${sub%"${sub##*[![:space:]]}"}"
+    if [ "$mode" = "deny" ]; then
+      sub="${sub#"${sub%%[![:space:]]*}"}"
+      sub="${sub%"${sub##*[![:space:]]}"}"
+    fi
     [ -n "$sub" ] || continue
     if [[ "$sub" == !* ]]; then
       sub="${sub#!}"
@@ -6417,7 +6519,7 @@ _user_can_read_file() {
 has_valid_authorized_key() {
   local ak="${1:-/root/.ssh/authorized_keys}" client_ip="${2:-}"
   local line blob shadowed=" " key_ok=0 _AK_OPTS="" _AK_KEY=""
-  local i len ch in_q esc cur opt opt_l val is_restricted has_cmd allow_pty skip_line
+  local i len ch in_q esc cur opt opt_l val is_restricted has_cmd allow_pty skip_line seen_from seen_expiry from_mismatch
   [ -f "$ak" ] && [ ! -L "$ak" ] && [ -s "$ak" ] || return 1
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%$'\r'}"
@@ -6431,7 +6533,7 @@ has_valid_authorized_key() {
     esac
     blob="$(extract_ssh_key_blob "$_AK_KEY")"
     [ -n "$blob" ] || continue
-    is_restricted=0; has_cmd=0; allow_pty=1; skip_line=0
+    is_restricted=0; has_cmd=0; allow_pty=1; skip_line=0; seen_from=0; seen_expiry=0; from_mismatch=0
     if [ -n "$_AK_OPTS" ]; then
       local -a _ak_opts=()
       len="${#_AK_OPTS}"; i=0; in_q=0; esc=0; cur=""
@@ -6467,17 +6569,27 @@ has_valid_authorized_key() {
             skip_line=1
             ;;
           expiry-time=*)
-            val="${opt#*=}"
-            if ! _ak_expiry_is_valid_future "$val"; then
+            if [ "$seen_expiry" -eq 1 ]; then
               skip_line=1
+            else
+              seen_expiry=1
+              val="${opt#*=}"
+              if ! _ak_expiry_is_valid_future "$val"; then
+                skip_line=1
+              fi
             fi
             ;;
           from=*)
-            val="${opt#*=}"
-            val="${val#\"}"
-            val="${val%\"}"
-            if ! ssh_host_matches_list "$client_ip" "$val" allow; then
+            if [ "$seen_from" -eq 1 ]; then
               skip_line=1
+            else
+              seen_from=1
+              val="${opt#*=}"
+              val="${val#\"}"
+              val="${val%\"}"
+              if ! ssh_host_matches_list "$client_ip" "$val" allow; then
+                from_mismatch=1
+              fi
             fi
             ;;
         esac
@@ -6487,6 +6599,12 @@ has_valid_authorized_key() {
       fi
     fi
     if [ "$skip_line" -eq 1 ]; then
+      continue
+    fi
+    if [ "$from_mismatch" -eq 1 ]; then
+      if [ -z "$client_ip" ] && [ "$is_restricted" -eq 1 ]; then
+        shadowed+="${blob} "
+      fi
       continue
     fi
     if [ "$is_restricted" -eq 1 ]; then
@@ -6861,9 +6979,9 @@ cmd_ssh_key() {
     mkdir -p "$BACKUP_DIR" /etc/ssh/sshd_config.d /run/sshd
     if [ ! -e "$SSH_AUTH_BACKUP" ] && [ ! -L "$SSH_AUTH_BACKUP" ] && [ ! -e "${SSH_AUTH_BACKUP}.absent" ]; then
       if [ "$had_auth" -eq 1 ]; then
-        backup_file_atomic "$SSH_AUTH_CONF" "$SSH_AUTH_BACKUP" || { trap - INT TERM; _rollback_ssh_auth_attempt; unset -f _rollback_ssh_auth_attempt; rm -rf "$auth_tmp"; die "保存首次 SSH 认证配置备份失败"; }
+        backup_file_atomic "$SSH_AUTH_CONF" "$SSH_AUTH_BACKUP" || { trap "" INT TERM; _rollback_ssh_auth_attempt; rm -rf "$auth_tmp"; unset -f _rollback_ssh_auth_attempt; trap - INT TERM; die "保存首次 SSH 认证配置备份失败"; }
       else
-        : > "${SSH_AUTH_BACKUP}.absent" || { trap - INT TERM; _rollback_ssh_auth_attempt; unset -f _rollback_ssh_auth_attempt; rm -rf "$auth_tmp"; die "保存首次 SSH 认证配置空标记失败"; }
+        : > "${SSH_AUTH_BACKUP}.absent" || { trap "" INT TERM; _rollback_ssh_auth_attempt; rm -rf "$auth_tmp"; unset -f _rollback_ssh_auth_attempt; trap - INT TERM; die "保存首次 SSH 认证配置空标记失败"; }
       fi
       created_auth_bak=1
     fi
@@ -6875,17 +6993,18 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 EOF
     then
-      trap - INT TERM; _rollback_ssh_auth_attempt; unset -f _rollback_ssh_auth_attempt; rm -rf "$auth_tmp"
+      trap "" INT TERM; _rollback_ssh_auth_attempt; rm -rf "$auth_tmp"; unset -f _rollback_ssh_auth_attempt; trap - INT TERM
       die "写入 ${SSH_AUTH_CONF} 失败"
     fi
     if ! sshd -t 2>&1; then
-      trap - INT TERM; _rollback_ssh_auth_attempt; unset -f _rollback_ssh_auth_attempt; rm -rf "$auth_tmp"
+      trap "" INT TERM; _rollback_ssh_auth_attempt; rm -rf "$auth_tmp"; unset -f _rollback_ssh_auth_attempt; trap - INT TERM
       die "sshd 配置语法校验失败，已还原"
     fi
     auth_reloaded=1
     if ! (systemctl reload ssh 9>&- 2>/dev/null || systemctl reload sshd 9>&- 2>/dev/null || restart_ssh_daemon "$auth_sock_was_active"); then
-      trap - INT TERM; _rollback_ssh_auth_attempt; unset -f _rollback_ssh_auth_attempt; rm -rf "$auth_tmp"
+      trap "" INT TERM; _rollback_ssh_auth_attempt; rm -rf "$auth_tmp"; unset -f _rollback_ssh_auth_attempt
       (systemctl reload ssh 9>&- 2>/dev/null || systemctl reload sshd 9>&- 2>/dev/null || restart_ssh_daemon "$auth_sock_was_active") || true
+      trap - INT TERM
       die "重载 SSH 失败，已还原原配置并尝试恢复 SSH 服务"
     fi
     local eff eff_ok=1 eff_remote=""
@@ -6930,12 +7049,11 @@ EOF
         ok "密码登录已关闭，仅允许密钥登录"
       fi
     else
+      trap "" INT TERM
       _rollback_ssh_auth_attempt
       (systemctl reload ssh 9>&- 2>/dev/null || systemctl reload sshd 9>&- 2>/dev/null || restart_ssh_daemon "$auth_sock_was_active") || true
-      trap 'rm -rf "${auth_tmp:-}"; exit 130' INT
-      trap 'rm -rf "${auth_tmp:-}"; exit 143' TERM
-      unset -f _rollback_ssh_auth_attempt
       rm -rf "$auth_tmp"
+      unset -f _rollback_ssh_auth_attempt
       trap - INT TERM
       warn "生效值仍允许密码或键盘交互认证，已自动还原 ${SSH_AUTH_CONF}；请检查: LC_ALL=C grep -rniE 'PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication' /etc/ssh/"
       return 1
@@ -6995,9 +7113,11 @@ cmd_fail2ban() {
   fi
   take_snapshot
   if [ "${#pkgs[@]}" -gt 0 ]; then
-    trap 'cleanup_snapshot_if_idle; trap - EXIT' EXIT
+    trap 'cleanup_snapshot_if_idle; trap - EXIT INT TERM' EXIT
+    trap 'trap "" INT TERM; cleanup_snapshot_if_idle; exit 130' INT
+    trap 'trap "" INT TERM; cleanup_snapshot_if_idle; exit 143' TERM
     apt_install "${pkgs[@]}"
-    trap - EXIT
+    trap - EXIT INT TERM
   fi
 
   local f2b_port
@@ -7252,21 +7372,23 @@ cmd_zram() {
 
   if { [ -f "$ZRAM_CONF" ] || [ -L "$ZRAM_CONF" ]; } && [ ! -f "$ZRAM_BACKUP" ] && [ ! -L "$ZRAM_BACKUP" ] && [ ! -f "$ZRAM_OWNED" ]; then
     if ! backup_file_atomic "$ZRAM_CONF" "$ZRAM_BACKUP"; then
-      trap - INT TERM
+      trap "" INT TERM
       rm -rf "$zram_prev_tmp"
       unset -f _restore_zram_prev
       cleanup_snapshot_if_idle
+      trap - INT TERM
       die "保存首次 ${ZRAM_CONF} 备份失败，已中止"
     fi
     created_zram_bak=1
   fi
   if { [ -f "$SYSCTL_MEM" ] || [ -L "$SYSCTL_MEM" ]; } && [ ! -f "$SYSCTL_MEM_BACKUP" ] && [ ! -L "$SYSCTL_MEM_BACKUP" ] && [ ! -f "$ZRAM_OWNED" ] && [ ! -f "$SWAP_OWNED" ]; then
     if ! backup_file_atomic "$SYSCTL_MEM" "$SYSCTL_MEM_BACKUP"; then
-      trap - INT TERM
+      trap "" INT TERM
       [ "$created_zram_bak" -eq 1 ] && rm -f "$ZRAM_BACKUP"
       rm -rf "$zram_prev_tmp"
       unset -f _restore_zram_prev
       cleanup_snapshot_if_idle
+      trap - INT TERM
       die "保存首次 ${SYSCTL_MEM} 备份失败，已中止"
     fi
     created_mem_bak=1
@@ -7278,7 +7400,7 @@ cmd_zram() {
     systemctl stop dev-zram0.swap 9>&- >/dev/null 2>&1 || true
     systemctl stop 'systemd-zram-setup@zram0.service' 9>&- >/dev/null 2>&1 || true
     if swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/dev/zram0'; then
-      swapoff /dev/zram0 || { trap - INT TERM; _restore_zram_prev; unset -f _restore_zram_prev; die "无法关闭现有 /dev/zram0（可能内存不足），已中止重配以保持原状态"; }
+      swapoff /dev/zram0 || { trap "" INT TERM; _restore_zram_prev; unset -f _restore_zram_prev; trap - INT TERM; die "无法关闭现有 /dev/zram0（可能内存不足），已中止重配以保持原状态"; }
     fi
     [ -w /sys/block/zram0/reset ] && echo 1 > /sys/block/zram0/reset 2>/dev/null || true
   fi
@@ -7292,7 +7414,7 @@ swap-priority = 100
 fs-type = swap
 EOF
   then
-    trap - INT TERM; _restore_zram_prev; unset -f _restore_zram_prev
+    trap "" INT TERM; _restore_zram_prev; unset -f _restore_zram_prev; trap - INT TERM
     die "写入 ${ZRAM_CONF} 失败"
   fi
   if ! write_file_atomic "$SYSCTL_MEM" 644 << 'EOF'
@@ -7301,17 +7423,17 @@ vm.swappiness = 100
 vm.page-cluster = 0
 EOF
   then
-    trap - INT TERM; _restore_zram_prev; unset -f _restore_zram_prev
+    trap "" INT TERM; _restore_zram_prev; unset -f _restore_zram_prev; trap - INT TERM
     die "写入 ${SYSCTL_MEM} 失败"
   fi
   if ! { mkdir -p "$STATE_DIR" && : > "$ZRAM_OWNED"; }; then
-    trap - INT TERM; _restore_zram_prev; unset -f _restore_zram_prev
+    trap "" INT TERM; _restore_zram_prev; unset -f _restore_zram_prev; trap - INT TERM
     die "写入归属标记 ${ZRAM_OWNED} 失败，已回滚 ZRAM 配置"
   fi
 
   restart_zram_units
   if ! swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/dev/zram0'; then
-    trap - INT TERM
+    trap "" INT TERM
     _restore_zram_prev
     unset -f _restore_zram_prev
     if [ "$had_prev_mem_conf" -eq 1 ] && [ -f "$SYSCTL_MEM" ]; then
@@ -7319,6 +7441,7 @@ EOF
     else
       restore_vm_sysctl_from_snapshot
     fi
+    trap - INT TERM
     if [ "$was_zram_owned" -eq 1 ] && [ "$had_prev_zram_conf" -eq 1 ]; then
       die "ZRAM 新配置启用失败，已自动恢复之前的 Foxvps ZRAM 配置"
     fi
@@ -7459,29 +7582,29 @@ cmd_swap() {
     if command -v btrfs >/dev/null 2>&1; then
       btrfs filesystem mkswapfile --size "${size_mb}m" "$SWAPFILE" >/dev/null 2>&1 || {
         rm -f "$SWAPFILE"
-        install -m 600 /dev/null "$SWAPFILE" || { rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; trap - INT TERM; unset -f _cleanup_swap_interrupt; die "创建 ${SWAPFILE}（600 权限）失败"; }
+        install -m 600 /dev/null "$SWAPFILE" || { trap "" INT TERM; rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "创建 ${SWAPFILE}（600 权限）失败"; }
         command -v chattr >/dev/null 2>&1 && chattr +C "$SWAPFILE" 2>/dev/null || warn "btrfs 未能执行 chattr +C"
         btrfs property set "$SWAPFILE" compression none 2>/dev/null || true
-        dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none || { rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; trap - INT TERM; unset -f _cleanup_swap_interrupt; die "dd 创建失败"; }
+        dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none || { trap "" INT TERM; rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "dd 创建失败"; }
       }
     else
-      install -m 600 /dev/null "$SWAPFILE" || { rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; trap - INT TERM; unset -f _cleanup_swap_interrupt; die "创建 ${SWAPFILE}（600 权限）失败"; }
+      install -m 600 /dev/null "$SWAPFILE" || { trap "" INT TERM; rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "创建 ${SWAPFILE}（600 权限）失败"; }
       command -v chattr >/dev/null 2>&1 && chattr +C "$SWAPFILE" 2>/dev/null || warn "btrfs 未能执行 chattr +C"
-      dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none || { rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; trap - INT TERM; unset -f _cleanup_swap_interrupt; die "dd 创建失败"; }
+      dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none || { trap "" INT TERM; rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "dd 创建失败"; }
     fi
   else
-    install -m 600 /dev/null "$SWAPFILE" || { rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; trap - INT TERM; unset -f _cleanup_swap_interrupt; die "创建 ${SWAPFILE}（600 权限）失败"; }
+    install -m 600 /dev/null "$SWAPFILE" || { trap "" INT TERM; rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "创建 ${SWAPFILE}（600 权限）失败"; }
     fallocate -l "${size_mb}M" "$SWAPFILE" 2>/dev/null \
       || dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size_mb" status=none \
-      || { rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; trap - INT TERM; unset -f _cleanup_swap_interrupt; die "创建 swapfile 失败"; }
+      || { trap "" INT TERM; rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "创建 swapfile 失败"; }
   fi
 
-  chmod 600 "$SWAPFILE" || { rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; trap - INT TERM; unset -f _cleanup_swap_interrupt; die "设置 ${SWAPFILE} 权限 600 失败，已清理"; }
+  chmod 600 "$SWAPFILE" || { trap "" INT TERM; rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "设置 ${SWAPFILE} 权限 600 失败，已清理"; }
   if ! mkswap "$SWAPFILE" >/dev/null 2>&1; then
-    rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; trap - INT TERM; unset -f _cleanup_swap_interrupt; die "mkswap 失败，已清理"
+    trap "" INT TERM; rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "mkswap 失败，已清理"
   fi
   if ! swapon "$SWAPFILE" 2>&1; then
-    rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; trap - INT TERM; unset -f _cleanup_swap_interrupt; die "swapon 失败，已清理"
+    trap "" INT TERM; rm -f "$SWAPFILE"; [ "$created_mem_bak" -eq 1 ] && rm -f "$SYSCTL_MEM_BACKUP"; cleanup_snapshot_if_idle; unset -f _cleanup_swap_interrupt; trap - INT TERM; die "swapon 失败，已清理"
   fi
   if ! grep -qE '^/swapfile[[:space:]]' /etc/fstab 2>/dev/null; then
     if append_line_safe /etc/fstab '/swapfile none swap sw 0 0' 2>/dev/null; then
@@ -7496,13 +7619,14 @@ cmd_swap() {
 vm.swappiness = ${swappiness}
 EOF
   then
-    trap - INT TERM
+    trap "" INT TERM
     _cleanup_swap_interrupt
     unset -f _cleanup_swap_interrupt
+    trap - INT TERM
     die "写入 ${SYSCTL_MEM} 失败"
   fi
   if ! { mkdir -p "$STATE_DIR" && : > "$SWAP_OWNED"; }; then
-    trap - INT TERM; _cleanup_swap_interrupt; unset -f _cleanup_swap_interrupt
+    trap "" INT TERM; _cleanup_swap_interrupt; unset -f _cleanup_swap_interrupt; trap - INT TERM
     die "写入归属标记 ${SWAP_OWNED} 失败，已回滚本次 Swap 改动"
   fi
   trap - INT TERM
@@ -7605,9 +7729,10 @@ cmd_bbr() {
 
   if { [ -f "$SYSCTL_BBR" ] || [ -L "$SYSCTL_BBR" ]; } && [ ! -f "$SYSCTL_BBR_BACKUP" ] && [ ! -L "$SYSCTL_BBR_BACKUP" ] && [ ! -f "$BBR_OWNED" ]; then
     if ! backup_file_atomic "$SYSCTL_BBR" "$SYSCTL_BBR_BACKUP"; then
-      trap - INT TERM
+      trap "" INT TERM
       _rollback_bbr_attempt
       unset -f _rollback_bbr_attempt
+      trap - INT TERM
       die "保存首次 ${SYSCTL_BBR} 备份失败，已中止"
     fi
     created_bbr_bak=1
@@ -7620,20 +7745,22 @@ net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 EOF
   then
-    trap - INT TERM
+    trap "" INT TERM
     _rollback_bbr_attempt
     unset -f _rollback_bbr_attempt
+    trap - INT TERM
     die "写入 ${SYSCTL_BBR} 失败"
   fi
   if ! { mkdir -p "$STATE_DIR" && : > "$BBR_OWNED"; }; then
-    trap - INT TERM; _rollback_bbr_attempt; unset -f _rollback_bbr_attempt
+    trap "" INT TERM; _rollback_bbr_attempt; unset -f _rollback_bbr_attempt; trap - INT TERM
     die "写入归属标记 ${BBR_OWNED} 失败，已回滚 BBR 配置"
   fi
   sysctl -p "$SYSCTL_BBR" >/dev/null 2>&1 || sysctl -qw net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr 2>/dev/null || true
   if [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" != "bbr" ]; then
-    trap - INT TERM
+    trap "" INT TERM
     _rollback_bbr_attempt
     unset -f _rollback_bbr_attempt
+    trap - INT TERM
     die "启用 BBR 失败（可能受容器或内核权限限制），已清理/还原配置"
   fi
   trap 'rm -rf "${bbr_prev_tmp:-}"; exit 130' INT
@@ -8093,6 +8220,7 @@ write_apt_sources() {
         else
           chmod 644 "$wr_tmp" 2>/dev/null || true
         fi
+        apt_mutated=1
         mv -f "$wr_tmp" "$extra_f" || { rm -f "$wr_tmp"; _MIRROR_STAGE_TMP=""; die "写入 ${extra_f} 失败"; }
         _MIRROR_STAGE_TMP=""
         ;;
@@ -8159,6 +8287,7 @@ write_apt_sources() {
     else
       chmod 644 "$wr_tmp" 2>/dev/null || true
     fi
+    apt_mutated=1
     mv -f "$wr_tmp" "$target_deb822" || { rm -f "$wr_tmp"; _MIRROR_STAGE_TMP=""; die "写入 ${target_deb822} 失败"; }
     _MIRROR_STAGE_TMP=""
     if [ -f /etc/apt/sources.list ] && grep -qE '^[[:space:]]*deb(-src)?[[:space:]]' /etc/apt/sources.list 2>/dev/null; then
@@ -8185,6 +8314,7 @@ write_apt_sources() {
       else
         chmod 644 "$sl_tmp" 2>/dev/null || true
       fi
+      apt_mutated=1
       mv -f "$sl_tmp" /etc/apt/sources.list || { rm -f "$sl_tmp"; _MIRROR_STAGE_TMP=""; die "更新 /etc/apt/sources.list 失败"; }
       _MIRROR_STAGE_TMP=""
     fi
@@ -8248,6 +8378,7 @@ EOF
     else
       chmod 644 "$wr_tmp" 2>/dev/null || true
     fi
+    apt_mutated=1
     mv -f "$wr_tmp" /etc/apt/sources.list || { rm -f "$wr_tmp"; _MIRROR_STAGE_TMP=""; die "写入 /etc/apt/sources.list 失败"; }
     _MIRROR_STAGE_TMP=""
   fi
@@ -8374,6 +8505,8 @@ cmd_mirror() {
         if ! restore_apt_from_dir "$tmp_prev"; then
           restore_ok=0
           warn "还原临时软件源备份失败，已保留备份目录（${tmp_prev}）与原源备份以便手动恢复或重试 foxvps mirror restore"
+        else
+          info "已还原原软件源"
         fi
       fi
       if [ "$restore_ok" -eq 1 ]; then
@@ -8386,12 +8519,11 @@ cmd_mirror() {
     fi
   }
   trap 'trap "" INT TERM; _mirror_cleanup_on_exit; unset -f _mirror_cleanup_on_exit' EXIT
-  trap 'if [ "${apt_mutated:-0}" -eq 1 ]; then warn "换源已中断并还原原软件源"; else warn "换源已中断"; fi; exit 130' INT
-  trap 'if [ "${apt_mutated:-0}" -eq 1 ]; then warn "换源已中断并还原原软件源"; else warn "换源已中断"; fi; exit 143' TERM
+  trap 'trap "" INT TERM; if [ "${apt_mutated:-0}" -eq 1 ]; then warn "换源已中断，正在还原原软件源..."; else warn "换源已中断"; fi; exit 130' INT
+  trap 'trap "" INT TERM; if [ "${apt_mutated:-0}" -eq 1 ]; then warn "换源已中断，正在还原原软件源..."; else warn "换源已中断"; fi; exit 143' TERM
   if ! backup_apt_orig_once; then
     die "保存原始软件源备份失败，未修改系统软件源"
   fi
-  apt_mutated=1
   mkdir -p "${tmp_prev}/check.d" || die "创建软件源校验临时目录失败"
   write_apt_sources "$os_id" "$codename" "$arch" "$target" "$scheme" "${tmp_prev}/check.d"
 
@@ -8440,6 +8572,7 @@ cmd_mirror() {
   fi
 
   if [ "$apt_ok" -eq 1 ]; then
+    trap "" INT TERM
     mirror_committed=1
     rm -rf "$tmp_prev"
     trap - EXIT INT TERM
@@ -8447,6 +8580,7 @@ cmd_mirror() {
     APT_UPDATED=1
     ok "已切换系统软件源为 ${label}（${scheme}），apt-get update 校验通过"
   else
+    trap "" INT TERM
     local restore_ok=1
     if ! restore_apt_from_dir "$tmp_prev"; then
       restore_ok=0
@@ -8458,9 +8592,6 @@ cmd_mirror() {
         cleanup_snapshot_if_idle
       fi
       mirror_committed=1
-      trap 'rm -rf "${tmp_prev:-}"' EXIT
-      trap 'rm -rf "${tmp_prev:-}"; exit 130' INT
-      trap 'rm -rf "${tmp_prev:-}"; exit 143' TERM
       rm -rf "$tmp_prev"
       trap - EXIT INT TERM
       unset -f _mirror_cleanup_on_exit
@@ -8794,8 +8925,10 @@ cmd_rollback() {
         fi
         mkdir -p /run/sshd 2>/dev/null || true
         if [ "$rb_ufw_ok" -ne 1 ]; then
+          trap "" INT TERM
           _restore_rb_ssh_cur
         elif ! sshd -t 2>/dev/null; then
+          trap "" INT TERM
           _restore_rb_ssh_cur
           warn "还原 SSH 后语法校验失败，已恢复原现场并保留 SSH 备份，请检查 sshd -t 与端口配置"
         else
@@ -8874,18 +9007,19 @@ cmd_rollback() {
                 fi
               fi
             else
+              trap "" INT TERM
               _restore_rb_ssh_cur
               restart_ssh_daemon "$rb_sock_was_active" || warn "恢复原现场后重启 SSH 失败，请立即在控制台检查 ssh/ssh.socket 状态"
               warn "还原 SSH 后未检测到端口监听（预期: ${final_ports}），已恢复原现场并尝试重启原 SSH 服务（保留 SSH 备份）"
             fi
           else
+            trap "" INT TERM
             _restore_rb_ssh_cur
             restart_ssh_daemon "$rb_sock_was_active" || warn "恢复原现场后重启 SSH 失败，请立即在控制台检查 ssh/ssh.socket 状态"
             warn "还原 SSH 后重启失败，已恢复原现场并尝试重启原 SSH 服务（保留 SSH 备份）"
           fi
         fi
-        trap 'rm -rf "${rb_ssh_tmp:-}"; exit 130' INT
-        trap 'rm -rf "${rb_ssh_tmp:-}"; exit 143' TERM
+        trap "" INT TERM
         unset -f _restore_rb_ssh_cur
         rm -rf "$rb_ssh_tmp"
         trap - INT TERM
