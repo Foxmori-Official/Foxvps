@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/assets/foxvps-icon.svg" alt="Foxvps 图标" width="80" height="80">
   <h1>Foxvps</h1>
-  <p>面向 Debian / Ubuntu 的轻量 VPS 初始化脚本与配置手册：防火墙、SSH、内存、BBR 与双栈 IPv4 优先，全原生可回滚</p>
+  <p>Debian / Ubuntu VPS 一键配置脚本与手册 — 自动检测机器规格，防火墙、内存、原生 BBR、IPv4 优先一次配好，全原生可回滚</p>
   <p>
     <a href="#快速开始">快速开始</a> ·
     <a href="#一键初始化做什么">初始化清单</a> ·
