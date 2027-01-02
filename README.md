@@ -44,6 +44,18 @@ bash ~/foxvps.sh
   </picture>
 </p>
 
+## 狐森 AI 服务
+
+<p align="center">
+  <a href="https://foxmori.com/#models">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://foxmori.com/assets/promo/foxmori-ai-banner-zh-dark.webp">
+      <source media="(prefers-color-scheme: light)" srcset="https://foxmori.com/assets/promo/foxmori-ai-banner-zh-light.webp">
+      <img alt="狐森 Foxmori AI 服务：一份订阅，畅享 GPT 对话与 AI 绘图" src="https://foxmori.com/assets/promo/foxmori-ai-banner-zh-light.webp" width="840">
+    </picture>
+  </a>
+</p>
+
 ## 一键初始化做什么
 
 运行 `foxvps auto`（或菜单选 `1`）会先检测机器情况并列出计划，确认一次后按顺序执行，不适用的步骤自动跳过：
@@ -137,18 +149,6 @@ Foxvps 将托管标记与首次备份统一存放在 `/var/lib/foxvps/managed/`�
 
 **为什么不装 BBRv3？**
 BBRv3 尚未进入 Linux 主线内核，安装需替换内核并改写引导，存在重启失联风险。绝大多数机器用发行版自带的 BBRv1 + `fq` 更稳。
-
-## 狐森 AI 服务
-
-<p align="center">
-  <a href="https://foxmori.com/#models">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://foxmori.com/assets/promo/foxmori-ai-banner-zh-dark.webp">
-      <source media="(prefers-color-scheme: light)" srcset="https://foxmori.com/assets/promo/foxmori-ai-banner-zh-light.webp">
-      <img alt="狐森 Foxmori AI 服务：一份订阅，畅享 GPT 对话与 AI 绘图" src="https://foxmori.com/assets/promo/foxmori-ai-banner-zh-light.webp" width="840">
-    </picture>
-  </a>
-</p>
 
 ---
 
